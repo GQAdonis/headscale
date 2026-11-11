@@ -71,13 +71,51 @@ type Identifiers struct {
 	MagicDNSBaseDomain string
 }
 
-// Derive computes the identifiers for a tenant name. It does not validate the
-// name; call Validate first.
+// Derive computes the identifiers for a tenant name under BaseDomain. It
+// does not validate the name; call Validate first.
 func Derive(name string) Identifiers {
+	return DeriveFor(name, BaseDomain)
+}
+
+// DeriveFor computes the identifiers for a tenant name under baseDomain
+// (the operator's --base-domain). The hostname is <name>.<baseDomain> and
+// the MagicDNS domain <name>.ts.<baseDomain>; the reserved name "ts" keeps
+// the two from ever coinciding. It does not validate its inputs; call
+// Validate and ValidateBaseDomain first.
+func DeriveFor(name, baseDomain string) Identifiers {
 	return Identifiers{
 		Namespace:          namespacePrefix + name,
 		DatabaseName:       databasePrefix + strings.ReplaceAll(name, "-", "_"),
-		Hostname:           name + "." + BaseDomain,
-		MagicDNSBaseDomain: name + "." + magicDNSLabel + "." + BaseDomain,
+		Hostname:           name + "." + baseDomain,
+		MagicDNSBaseDomain: name + "." + magicDNSLabel + "." + baseDomain,
 	}
+}
+
+// ErrBaseDomain is returned by ValidateBaseDomain.
+var ErrBaseDomain = errors.New("base domain is not a lowercase DNS name with at least two labels")
+
+// maxBaseDomainLength leaves room for "<40-char tenant>.ts." under the
+// 253-character DNS name limit.
+const maxBaseDomainLength = 253 - MaxNameLength - len(".ts.")
+
+// ValidateBaseDomain reports whether domain can serve as the base domain:
+// a lowercase DNS name of at least two labels, short enough that every
+// derived MagicDNS domain stays a valid DNS name.
+func ValidateBaseDomain(domain string) error {
+	if len(domain) == 0 || len(domain) > maxBaseDomainLength {
+		return fmt.Errorf("%w: length %d", ErrBaseDomain, len(domain))
+	}
+
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 { //nolint:mnd // a registrable domain has at least two labels.
+		return fmt.Errorf("%w: %q", ErrBaseDomain, domain)
+	}
+
+	for _, l := range labels {
+		if len(l) > 63 || !dnsLabel.MatchString(l) { //nolint:mnd // RFC 1035 label limit.
+			return fmt.Errorf("%w: %q", ErrBaseDomain, domain)
+		}
+	}
+
+	return nil
 }

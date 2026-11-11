@@ -4,8 +4,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -36,9 +38,10 @@ const deletionNotSupportedMessage = "Tenant deletion is not supported in this re
 
 // TenantReconciler provisions the per-tenant resources this release
 // defines: the tenant namespace with its default-deny NetworkPolicy, the
-// tenant's address prefixes, and its Postgres role, database and
-// headscale-db credential Secret. It records the derived identifiers in
-// status.
+// tenant's address prefixes, its Postgres role, database and headscale-db
+// credential Secret, and its headscale instance (workload, admin API key,
+// tenant user and pre-auth key). It records the derived identifiers and
+// Secret names (never values) in status.
 //
 // The reconciler never sets owner references on tenant resources: the
 // Tenant is held by a finalizer and deletion is unsupported, and an owner
@@ -62,6 +65,20 @@ type TenantReconciler struct {
 	// MaxConcurrentReconciles bounds parallel reconciles. Allocation is safe
 	// under concurrency because the ledger uses optimistic concurrency.
 	MaxConcurrentReconciles int
+
+	// Instance holds the tenant instance settings (image, base domain,
+	// network peers, DERP region, key lifetimes).
+	Instance InstanceConfig
+	// Executor runs `headscale apikeys create` in tenant pods (decision 1a).
+	Executor PodExecutor
+	// InstanceURL maps a tenant namespace to its /api/v1 base URL; nil means
+	// http://headscale.<namespace>.svc:8080. Tests point it at a fake.
+	InstanceURL func(namespace string) string
+	// HTTPClient calls tenant instances; nil means a client with
+	// headscaleapi.DefaultTimeout.
+	HTTPClient *http.Client
+	// Clock returns the current time; nil means time.Now.
+	Clock func() time.Time
 }
 
 // stageResult is the outcome of one provisioning stage.
@@ -94,14 +111,18 @@ func (r *TenantReconciler) stages() []stage {
 		{condition: tenancyv1alpha1.ConditionNamespaceReady, run: r.ensureNamespace},
 		{condition: tenancyv1alpha1.ConditionAddressesAllocated, run: r.ensureAddresses},
 		{condition: tenancyv1alpha1.ConditionDatabaseReady, run: r.ensureDatabase},
+		{condition: tenancyv1alpha1.ConditionInstanceReady, run: r.ensureInstance},
+		{condition: tenancyv1alpha1.ConditionAdminKeyReady, run: r.ensureAdminKey},
+		{condition: tenancyv1alpha1.ConditionPreAuthKeyReady, run: r.ensurePreAuthKey},
 	}
 }
 
-// RBAC for the Tenant reconciler. pods get and pods/exec create are granted
-// here, ahead of their first use by provision-tenant-headscale-instance,
-// because decision 1a bootstraps the admin API key by exec'ing
-// `headscale apikeys create` in the tenant pod. RBAC cannot scope by
-// namespace prefix, so the grant is cluster-wide; see design.md risks.
+// RBAC for the Tenant reconciler. Decision 1a bootstraps the admin API key
+// by exec'ing `headscale apikeys create` in the tenant pod: pods get and
+// list (to find the Ready pod by the tenant's labels, read uncached) and
+// pods/exec create only. RBAC cannot scope by namespace prefix, so these
+// grants are cluster-wide; see design.md risks. The exec target is always
+// the pod selected by the tenant's labels inside tenant-<name>.
 //
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/status,verbs=get;update;patch
@@ -115,10 +136,25 @@ func (r *TenantReconciler) stages() []stage {
 // because tenant namespaces are created dynamically. The Postgres admin
 // Secret is readable only in the operator namespace (namespaced Role).
 //
+// The same applies to headscale-admin (admin API key) and tenant-preauth
+// (pre-auth key) written by the instance stages.
+//
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-db
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-db;headscale-admin;tenant-preauth
 // +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=secrets,verbs=get
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get
+//
+// Tenant instance workload: create is unrestricted (names cannot limit
+// create); reads and updates are limited to the fixed object names, except
+// Deployments, which are watched to notice availability.
+//
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=create
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;update;patch,resourceNames=headscale-config
+// +kubebuilder:rbac:groups="",resources=services,verbs=create
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;update;patch,resourceNames=headscale
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=create
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;update;patch,resourceNames=headscale-data
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=get;create;update
 // +kubebuilder:rbac:groups=coordination.k8s.io,namespace=controlplane-system,resources=leases,verbs=get;create;update
@@ -154,7 +190,7 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, r.patchStatus(ctx, before, tenant)
 	}
 
-	ids := naming.Derive(tenant.Name)
+	ids := r.identifiers(tenant.Name)
 	tenant.Status.Namespace = ids.Namespace
 	tenant.Status.DatabaseName = ids.DatabaseName
 	tenant.Status.Hostname = ids.Hostname
@@ -254,14 +290,15 @@ func (r *TenantReconciler) patchStatus(ctx context.Context, before, after *tenan
 	return nil
 }
 
-// SetupWithManager registers the reconciler. Namespaces and NetworkPolicies
-// are mapped back to their Tenant through the tenant label, because the
-// operator deliberately sets no owner references.
+// SetupWithManager registers the reconciler. Namespaces, NetworkPolicies
+// and Deployments are mapped back to their Tenant through the tenant label,
+// because the operator deliberately sets no owner references.
 func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&tenancyv1alpha1.Tenant{}).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Named("tenant").
 		Complete(r)

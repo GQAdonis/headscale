@@ -56,10 +56,23 @@ func newFakeClientWithoutAdminSecret(t *testing.T, objs ...client.Object) client
 		WithScheme(scheme).
 		WithStatusSubresource(&tenancyv1alpha1.Tenant{}).
 		WithObjects(objs...).
+		WithInterceptorFuncs(kubeletInterceptor()).
 		Build()
 }
 
+// newReconciler returns a reconciler whose instance stages talk to fresh
+// fakes (fake exec, fake /api/v1). Use newInstanceFakes and wire to share
+// fakes between reconcilers.
 func newReconciler(t *testing.T, c client.Client, opts ...ipam.Option) *TenantReconciler {
+	t.Helper()
+
+	r := newBareReconciler(t, c, opts...)
+	newInstanceFakes(t).wire(r)
+
+	return r
+}
+
+func newBareReconciler(t *testing.T, c client.Client, opts ...ipam.Option) *TenantReconciler {
 	t.Helper()
 
 	opts = append([]ipam.Option{ipam.WithBackoff(wait.Backoff{Steps: 5, Duration: time.Millisecond})}, opts...)
@@ -113,6 +126,8 @@ func TestReconcileProvisionsTenant(t *testing.T) {
 
 	tenant := getTenant(t, c, "team-a")
 	require.True(t, controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer))
+	require.Equal(t, PreAuthKeySecretName, tenant.Status.PreAuthKeySecret)
+	require.Equal(t, AdminKeySecretName, tenant.Status.AdminKeySecret)
 	require.Equal(t, "tenant-team-a", tenant.Status.Namespace)
 	require.Equal(t, "hs_team_a", tenant.Status.DatabaseName)
 	require.Equal(t, "team-a.know-me.tools", tenant.Status.Hostname)

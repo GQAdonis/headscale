@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,6 +22,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/fakeheadscale"
 	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/testenv"
 )
@@ -39,6 +41,10 @@ type envSuite struct {
 	client client.Client
 	cancel context.CancelFunc
 	done   chan error
+	// fakes stand in for the tenant instances: a fake /api/v1 per tenant
+	// namespace and a fake pods/exec. A fake kubelet makes Deployments
+	// available with a Ready pod.
+	fakes *instanceFakes
 }
 
 var (
@@ -60,6 +66,8 @@ func TestMain(m *testing.M) {
 		if err := suite.env.Stop(); err != nil {
 			fmt.Fprintln(os.Stderr, "stop envtest:", err)
 		}
+
+		suite.fakes.hs.Close()
 	}
 
 	os.Exit(code)
@@ -144,6 +152,7 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.Namespace{}:           {Label: managed},
 				&networkingv1.NetworkPolicy{}: {Label: managed},
+				&appsv1.Deployment{}:          {Label: managed},
 			},
 		},
 	})
@@ -168,7 +177,13 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 		NewProvisioner:          envProvisioner.factory,
 		MaxConcurrentReconciles: 4,
 	}
+
+	hs := fakeheadscale.New()
+	fakes := &instanceFakes{hs: hs, exec: &fakeExecutor{hs: hs}}
+	fakes.wire(r)
+
 	if err := r.SetupWithManager(mgr); err != nil {
+		hs.Close()
 		cancel()
 
 		return nil, fmt.Errorf("set up reconciler: %w", err)
@@ -180,5 +195,7 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 		done <- mgr.Start(ctx)
 	}()
 
-	return &envSuite{env: env, client: direct, cancel: cancel, done: done}, nil
+	go runFakeKubelet(ctx, direct)
+
+	return &envSuite{env: env, client: direct, cancel: cancel, done: done, fakes: fakes}, nil
 }

@@ -1,0 +1,35 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: headscale-tenants
+  # The operator namespace; namespaceSelector.any reaches every tenant.
+  namespace: controlplane-system
+  labels:
+    app.kubernetes.io/name: headscale-tenants
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: ["headscale"]
+      - key: tenant
+        operator: Exists
+      - key: tenancy.know-me.tools/tenant
+        operator: Exists
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scheme: http
+      relabelings:
+        # Every series carries the tenant it came from.
+        - sourceLabels: [__meta_kubernetes_service_label_tenant]
+          targetLabel: tenant
+          action: replace
+        # Drop targets whose tenant label is empty (defensive; the selector
+        # already requires the label).
+        - sourceLabels: [__meta_kubernetes_service_label_tenant]
+          regex: ""
+          action: drop

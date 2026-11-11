@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidate(t *testing.T) {
@@ -94,5 +96,43 @@ func TestDeriveLengthsFitLimits(t *testing.T) {
 
 	if len(ids.DatabaseName) > 63 {
 		t.Errorf("database name %d chars exceeds 63", len(ids.DatabaseName))
+	}
+}
+
+func TestDeriveForBaseDomain(t *testing.T) {
+	ids := DeriveFor("alpha", "example.org")
+	require.Equal(t, "alpha.example.org", ids.Hostname)
+	require.Equal(t, "alpha.ts.example.org", ids.MagicDNSBaseDomain)
+	require.Equal(t, Derive("alpha").Namespace, ids.Namespace)
+	require.Equal(t, DeriveFor("alpha", BaseDomain), Derive("alpha"))
+}
+
+func TestValidateBaseDomain(t *testing.T) {
+	tests := []struct {
+		name    string
+		domain  string
+		wantErr bool
+	}{
+		{name: "default", domain: BaseDomain},
+		{name: "three labels", domain: "corp.example.org"},
+		{name: "empty", domain: "", wantErr: true},
+		{name: "single label", domain: "localhost", wantErr: true},
+		{name: "uppercase", domain: "Know-Me.tools", wantErr: true},
+		{name: "trailing dot", domain: "know-me.tools.", wantErr: true},
+		{name: "scheme", domain: "https://know-me.tools", wantErr: true},
+		{name: "too long", domain: strings.Repeat("a.", 110) + "tools", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateBaseDomain(tt.domain)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrBaseDomain)
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
 	}
 }

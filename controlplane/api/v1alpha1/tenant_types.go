@@ -20,6 +20,16 @@ const (
 	// ConditionDatabaseReady reports the tenant's Postgres role and database
 	// and the headscale-db credential Secret in the tenant namespace.
 	ConditionDatabaseReady = "DatabaseReady"
+	// ConditionInstanceReady reports the tenant's headscale workload
+	// (ConfigMap, PVC, Deployment, Service, allow NetworkPolicies) and that
+	// the Deployment is available.
+	ConditionInstanceReady = "InstanceReady"
+	// ConditionAdminKeyReady reports that Secret headscale-admin holds an
+	// API key the instance accepts.
+	ConditionAdminKeyReady = "AdminKeyReady"
+	// ConditionPreAuthKeyReady reports that the tenant user exists and
+	// Secret tenant-preauth holds a pre-auth key the instance knows.
+	ConditionPreAuthKeyReady = "PreAuthKeyReady"
 	// ConditionDeleting is set when deletion has been requested. It is always
 	// False in this release, with reason DeletionNotSupported.
 	ConditionDeleting = "Deleting"
@@ -59,6 +69,28 @@ const (
 	// ReasonDatabaseRefused means the provisioner refused its input
 	// (identifier or password); retrying cannot help.
 	ReasonDatabaseRefused = "DatabaseRefused"
+)
+
+// Reasons reported on InstanceReady, AdminKeyReady and PreAuthKeyReady.
+// Messages never contain key values or command output.
+//
+//nolint:gosec // G101: condition reasons, not credentials.
+const (
+	// ReasonConfigInvalid means the headscale configuration could not be
+	// rendered (for example an unsafe server_url) or the operator's
+	// instance settings are invalid; retrying cannot help.
+	ReasonConfigInvalid = "ConfigInvalid"
+	// ReasonInstanceProgressing means the Deployment is not available yet.
+	ReasonInstanceProgressing = "InstanceProgressing"
+	// ReasonInstanceUnreachable means the instance's /api/v1 could not be
+	// reached or answered with an error other than 401.
+	ReasonInstanceUnreachable = "InstanceUnreachable"
+	// ReasonAdminKeyBootstrapFailed means `headscale apikeys create` could
+	// not be run in the tenant pod or its output was not a key.
+	ReasonAdminKeyBootstrapFailed = "AdminKeyBootstrapFailed"
+	// ReasonPreAuthKeyFailed means the instance refused to create the
+	// tenant user or pre-auth key.
+	ReasonPreAuthKeyFailed = "PreAuthKeyFailed"
 )
 
 // DeletionGuardFinalizer holds every Tenant: deletion is unsupported in this
@@ -123,6 +155,17 @@ type TenantStatus struct {
 	// Empty until allocated.
 	// +optional
 	IPv6Prefix string `json:"ipv6Prefix,omitempty"`
+
+	// AdminKeySecret names the Secret in the tenant namespace holding the
+	// instance's admin API key. Only the name is recorded, never the key.
+	// +optional
+	AdminKeySecret string `json:"adminKeySecret,omitempty"`
+
+	// PreAuthKeySecret names the Secret in the tenant namespace holding the
+	// tenant user's single-use pre-auth key. Only the name is recorded,
+	// never the key.
+	// +optional
+	PreAuthKeySecret string `json:"preAuthKeySecret,omitempty"`
 }
 
 // Tenant is one isolated headscale tailnet served by its own headscale

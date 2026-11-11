@@ -147,6 +147,7 @@ func TestEnvRestartKeepsPrefixes(t *testing.T) {
 		AdminSecret:    fakeAdminSecretKey,
 		NewProvisioner: envProvisioner.factory,
 	}
+	s.fakes.wire(restarted)
 	_, err = restarted.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "env-restart"}})
 	require.NoError(t, err)
 

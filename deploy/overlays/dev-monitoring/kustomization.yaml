@@ -1,0 +1,13 @@
+# deploy/overlays/dev-monitoring: deploy/overlays/dev plus the optional
+# monitoring component. A separate overlay rather than an edit to dev,
+# because the dev k3d cluster used by the e2e harness does not install the
+# Prometheus Operator, and applying a ServiceMonitor without its CRD fails.
+# Use this overlay on clusters that have kube-prometheus-stack (or any
+# Prometheus Operator) installed; SC-10 can then be checked through
+# Prometheus as well as by scraping the tenant Services directly.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../dev
+components:
+  - ../../components/monitoring

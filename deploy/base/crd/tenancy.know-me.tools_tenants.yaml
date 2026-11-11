@@ -75,6 +75,11 @@ spec:
           status:
             description: TenantStatus is the observed state of a Tenant.
             properties:
+              adminKeySecret:
+                description: |-
+                  AdminKeySecret names the Secret in the tenant namespace holding the
+                  instance's admin API key. Only the name is recorded, never the key.
+                type: string
               conditions:
                 description: Conditions holds Ready plus one condition per provisioning
                   stage.
@@ -167,6 +172,12 @@ spec:
                   reflects.
                 format: int64
                 type: integer
+              preAuthKeySecret:
+                description: |-
+                  PreAuthKeySecret names the Secret in the tenant namespace holding the
+                  tenant user's single-use pre-auth key. Only the name is recorded,
+                  never the key.
+                type: string
             type: object
         type: object
         x-kubernetes-validations:

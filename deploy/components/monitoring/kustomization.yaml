@@ -1,0 +1,20 @@
+# deploy/components/monitoring: optional per-tenant metrics scraping
+# (decision 6a). Requires the Prometheus Operator CRDs (ServiceMonitor) in
+# the cluster; without them, leave this component out and rely on the
+# prometheus.io/* scrape annotations the operator puts on every tenant
+# Service.
+#
+# The ServiceMonitor lives in the operator namespace and selects, across all
+# namespaces, only Services labelled app.kubernetes.io/name=headscale that
+# also carry the `tenant` label (spec "Per-tenant metrics / Non-tenant
+# Service not selected"). The tenant label is copied onto every scraped
+# series.
+#
+# Network access: tenant instances admit port 9090 only from namespaces
+# labelled tenancy.know-me.tools/metrics-scraper=true (operator flag
+# --monitoring-namespace-selector). Label your Prometheus namespace, e.g.
+#   kubectl label namespace monitoring tenancy.know-me.tools/metrics-scraper=true
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - servicemonitor.yaml
