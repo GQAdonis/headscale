@@ -1,0 +1,257 @@
+// Package controller holds the Tenant reconciler.
+package controller
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/ipam"
+	"github.com/juanfont/headscale/controlplane/internal/naming"
+)
+
+// Requeue intervals for conditions that only an operator action resolves.
+const (
+	permanentFailureRequeue = 5 * time.Minute
+	namespaceBusyRequeue    = 10 * time.Second
+)
+
+const deletionNotSupportedMessage = "Tenant deletion is not supported in this release; " +
+	"the tenant namespace, database, instance and Secrets are left in place"
+
+// TenantReconciler provisions the per-tenant resources this release
+// defines: the tenant namespace with its default-deny NetworkPolicy and the
+// tenant's address prefixes. It records the derived identifiers in status.
+//
+// The reconciler never sets owner references on tenant resources: the
+// Tenant is held by a finalizer and deletion is unsupported, and an owner
+// reference would let garbage collection destroy tenant data if the
+// finalizer were removed by hand.
+type TenantReconciler struct {
+	client.Client
+	// APIReader reads uncached. It is used where a stale or label-filtered
+	// cache would give a wrong answer: namespaces and NetworkPolicies the
+	// operator may not have created.
+	APIReader client.Reader
+	// Allocator hands out tenant prefixes.
+	Allocator *ipam.Allocator
+	// MaxConcurrentReconciles bounds parallel reconciles. Allocation is safe
+	// under concurrency because the ledger uses optimistic concurrency.
+	MaxConcurrentReconciles int
+}
+
+// stageResult is the outcome of one provisioning stage.
+type stageResult struct {
+	ok      bool
+	reason  string
+	message string
+	// requeueAfter asks for a later retry of a condition that is not an
+	// error (for example pool exhaustion).
+	requeueAfter time.Duration
+	// err is a transient error; it is returned to controller-runtime so the
+	// request is retried with backoff.
+	err error
+}
+
+func succeeded(message string) stageResult {
+	return stageResult{ok: true, reason: tenancyv1alpha1.ReasonSucceeded, message: message}
+}
+
+// stage is one provisioning step that owns one condition type. Later
+// changes (database, instance, route) append stages; Ready is True only
+// when every stage succeeded.
+type stage struct {
+	condition string
+	run       func(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult
+}
+
+func (r *TenantReconciler) stages() []stage {
+	return []stage{
+		{condition: tenancyv1alpha1.ConditionNamespaceReady, run: r.ensureNamespace},
+		{condition: tenancyv1alpha1.ConditionAddressesAllocated, run: r.ensureAddresses},
+	}
+}
+
+// RBAC for the Tenant reconciler. pods get and pods/exec create are granted
+// here, ahead of their first use by provision-tenant-headscale-instance,
+// because decision 1a bootstraps the admin API key by exec'ing
+// `headscale apikeys create` in the tenant pod. RBAC cannot scope by
+// namespace prefix, so the grant is cluster-wide; see design.md risks.
+//
+// +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get
+// +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
+// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=get;create;update
+// +kubebuilder:rbac:groups=coordination.k8s.io,namespace=controlplane-system,resources=leases,verbs=get;create;update
+// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=events,verbs=create;patch
+
+// Reconcile converges one Tenant.
+func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	tenant := &tenancyv1alpha1.Tenant{}
+	if err := r.Get(ctx, req.NamespacedName, tenant); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !tenant.DeletionTimestamp.IsZero() {
+		return r.reconcileDelete(ctx, tenant)
+	}
+
+	// The finalizer goes on before any side effect, so a Tenant can never
+	// own resources without being held.
+	if controllerutil.AddFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
+		if err := r.Update(ctx, tenant); err != nil {
+			return ctrl.Result{}, fmt.Errorf("add deletion guard finalizer: %w", err)
+		}
+	}
+
+	before := tenant.DeepCopy()
+	tenant.Status.ObservedGeneration = tenant.Generation
+
+	if err := naming.Validate(tenant.Name); err != nil {
+		// Admission (CEL) normally rejects these names; refuse to act if
+		// one slipped through rather than create resources for it.
+		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonInvalidName, err.Error())
+
+		return ctrl.Result{}, r.patchStatus(ctx, before, tenant)
+	}
+
+	ids := naming.Derive(tenant.Name)
+	tenant.Status.Namespace = ids.Namespace
+	tenant.Status.DatabaseName = ids.DatabaseName
+	tenant.Status.Hostname = ids.Hostname
+	tenant.Status.MagicDNSBaseDomain = ids.MagicDNSBaseDomain
+
+	result, stageErr := r.runStages(ctx, tenant)
+
+	if err := r.patchStatus(ctx, before, tenant); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return result, stageErr
+}
+
+// runStages runs every stage in order. After the first failing stage the
+// remaining stages are reported as Pending, and Ready is False naming the
+// failed stage.
+func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
+	var (
+		failed *stage
+		res    stageResult
+	)
+
+	for _, s := range r.stages() {
+		if failed != nil {
+			r.setCondition(tenant, s.condition, metav1.ConditionUnknown, tenancyv1alpha1.ReasonPending,
+				"waiting for "+failed.condition)
+
+			continue
+		}
+
+		res = s.run(ctx, tenant)
+		if res.ok {
+			r.setCondition(tenant, s.condition, metav1.ConditionTrue, res.reason, res.message)
+
+			continue
+		}
+
+		r.setCondition(tenant, s.condition, metav1.ConditionFalse, res.reason, res.message)
+		failed = &s
+	}
+
+	if failed == nil {
+		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded,
+			"all provisioning stages succeeded")
+
+		return ctrl.Result{}, nil
+	}
+
+	r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonStageFailed,
+		fmt.Sprintf("%s is False (%s): %s", failed.condition, res.reason, res.message))
+
+	if res.err != nil {
+		return ctrl.Result{}, res.err
+	}
+
+	return ctrl.Result{RequeueAfter: res.requeueAfter}, nil
+}
+
+// reconcileDelete keeps the Tenant and all its resources and reports that
+// deletion is unsupported. The finalizer is never removed by the operator.
+func (r *TenantReconciler) reconcileDelete(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	before := tenant.DeepCopy()
+	r.setCondition(tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionFalse,
+		tenancyv1alpha1.ReasonDeletionNotSupported, deletionNotSupportedMessage)
+
+	logf.FromContext(ctx).Info("deletion requested but not supported; tenant resources left in place")
+
+	return ctrl.Result{}, r.patchStatus(ctx, before, tenant)
+}
+
+func (r *TenantReconciler) setCondition(tenant *tenancyv1alpha1.Tenant, condType string, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&tenant.Status.Conditions, metav1.Condition{
+		Type:               condType,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: tenant.Generation,
+	})
+}
+
+// patchStatus writes status with a merge patch, skipping no-op writes so a
+// converged Tenant does not trigger an endless reconcile loop.
+func (r *TenantReconciler) patchStatus(ctx context.Context, before, after *tenancyv1alpha1.Tenant) error {
+	if equality.Semantic.DeepEqual(before.Status, after.Status) {
+		return nil
+	}
+
+	if err := r.Status().Patch(ctx, after, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("patch tenant status: %w", err)
+	}
+
+	return nil
+}
+
+// SetupWithManager registers the reconciler. Namespaces and NetworkPolicies
+// are mapped back to their Tenant through the tenant label, because the
+// operator deliberately sets no owner references.
+func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&tenancyv1alpha1.Tenant{}).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
+		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
+		Named("tenant").
+		Complete(r)
+}
+
+func tenantForObject(_ context.Context, obj client.Object) []reconcile.Request {
+	name, ok := obj.GetLabels()[tenancyv1alpha1.LabelTenant]
+	if !ok || name == "" {
+		return nil
+	}
+
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name}}}
+}

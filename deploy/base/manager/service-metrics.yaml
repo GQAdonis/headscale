@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: controlplane-operator-metrics
+  labels:
+    app.kubernetes.io/name: controlplane-operator
+spec:
+  selector:
+    app.kubernetes.io/name: controlplane-operator
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+      protocol: TCP

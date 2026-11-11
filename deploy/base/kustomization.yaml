@@ -1,0 +1,21 @@
+# deploy/base: the cloud- and environment-agnostic operator install.
+# Overlays (deploy/overlays/<env>) set the image, replicas and resources.
+#
+# crd/ and rbac/role.yaml are controller-gen output (`make manifests` in
+# controlplane/); never edit them by hand. tenant-templates/ is a reference
+# copy checked by a Go test and is deliberately not listed here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: controlplane-system
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: headscale-controlplane
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - crd/tenancy.know-me.tools_tenants.yaml
+  - rbac/service_account.yaml
+  - rbac/role.yaml
+  - rbac/role_binding.yaml
+  - manager/deployment.yaml
+  - manager/service-metrics.yaml
