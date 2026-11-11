@@ -1,0 +1,35 @@
+# Ingress to the operator pods (spec "Verify endpoint confinement"):
+#   - /verify (8081) only from the shared derper's pods
+#     (namespace controlplane-derp, app.kubernetes.io/name=derper);
+#   - metrics (8080) and health probes (8082) from anywhere, as before.
+# Any other port, and /verify from any other pod (tenant pods included), is
+# dropped. Egress is not restricted: the operator needs the API server,
+# Postgres and every tenant's headscale on 8080 (tenant namespaces admit the
+# operator there, internal/workload NetworkPolicies rule 1), and no
+# default-deny exists in this namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controlplane-operator-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: controlplane-operator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: controlplane-derp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: derper
+      ports:
+        - port: 8081
+          protocol: TCP
+    - ports:
+        - port: 8080
+          protocol: TCP
+        - port: 8082
+          protocol: TCP

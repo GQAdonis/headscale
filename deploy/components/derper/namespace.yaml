@@ -1,0 +1,9 @@
+# The derper runs alone in its namespace so its NetworkPolicies, and the
+# operator's rule admitting it to /verify, can select it by namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: controlplane-derp
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

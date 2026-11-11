@@ -1,6 +1,17 @@
 # deploy/overlays/dev: the operator (deploy/base) plus a single-instance
-# Postgres for tenant databases (decision 3a, dev only) and the shared
-# tenant Gateway with a self-signed CA issuer (route-tenant-hostnames).
+# Postgres for tenant databases (decision 3a, dev only), the shared
+# tenant Gateway with a self-signed CA issuer (route-tenant-hostnames) and
+# the shared derper (shared-derp-verify-fanout; its certificate comes from
+# the same dev CA issuer).
+#
+# derper image: components/derper/deployment.yaml carries the PLACEHOLDER
+# localhost/derper-dev@sha256:SET-BY-E2E-HARNESS (not a digest, so the pod
+# fails with InvalidImageName). The e2e harness builds
+# controlplane/hack/derper/Dockerfile as localhost/derper-dev, imports it
+# into k3d and pins it in a kustomization layered on this one:
+#   images:
+#     - name: localhost/derper-dev
+#       digest: sha256:<digest>
 #
 # Cluster prerequisites, installed first at the pinned versions in
 # deploy/components/gateway/README.md: cert-manager, then Envoy Gateway
@@ -31,5 +42,6 @@ resources:
 components:
   - ../../components/gateway
   - ../../components/gateway-issuer-dev
+  - ../../components/derper
 patches:
   - path: operator-config.yaml

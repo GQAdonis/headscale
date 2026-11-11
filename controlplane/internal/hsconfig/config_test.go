@@ -79,8 +79,11 @@ func TestRenderAlphaSemantics(t *testing.T) {
 		require.NotContains(t, key, "grpc", "gRPC is removed upstream; no grpc keys may be rendered")
 	}
 
+	// Spec "Tenant DERP map / Rendered DERP map": exactly one region, one
+	// node at derp.know-me.tools, HTTPS 443 and STUN 3478, no fixed IPs.
 	var derp map[string]map[int]map[string]any
 	require.NoError(t, yaml.Unmarshal(r.DERPMap, &derp))
+	require.Len(t, derp["regions"], 1, "the shared region is the only region")
 	region := derp["regions"][DefaultDERPRegionID]
 	require.Equal(t, DefaultDERPRegionID, region["regionid"])
 	nodes, ok := region["nodes"].([]any)
@@ -90,6 +93,12 @@ func TestRenderAlphaSemantics(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "derp.know-me.tools", node["hostname"])
 	require.Equal(t, DefaultDERPRegionID, node["regionid"], "node regionid must match its region")
+	require.Equal(t, 3478, node["stunport"])
+	require.Equal(t, 443, node["derpport"])
+	require.NotContains(t, node, "ipv4", "clients resolve the derper by DNS")
+	require.NotContains(t, node, "ipv6", "clients resolve the derper by DNS")
+
+	require.NoError(t, CheckDERPConfig(r.Files(), "derp.know-me.tools"))
 }
 
 func nested(t *testing.T, m map[string]any, path ...string) any {
@@ -221,6 +230,9 @@ func TestRenderRejectsBadInputs(t *testing.T) {
 		{name: "DERP hostname", mutate: func(p *Params) { p.DERP.Hostname = "derp know-me tools" }},
 		{name: "DERP code", mutate: func(p *Params) { p.DERP.RegionCode = "Know Me" }},
 		{name: "DERP port", mutate: func(p *Params) { p.DERP.STUNPort = 70000 }},
+		{name: "DERP STUN port unset", mutate: func(p *Params) { p.DERP.STUNPort = 0 }},
+		{name: "DERP STUN disabled", mutate: func(p *Params) { p.DERP.STUNPort = -1 }},
+		{name: "DERP HTTPS port unset", mutate: func(p *Params) { p.DERP.DERPPort = 0 }},
 	}
 
 	for _, tt := range tests {

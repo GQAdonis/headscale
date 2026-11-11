@@ -32,7 +32,13 @@ spec:
           args:
             - --leader-elect
             - --metrics-bind-address=:8080
-            - --health-probe-bind-address=:8081
+            - --health-probe-bind-address=:8082
+            # DERP client verification (POST /verify) for the shared derper's
+            # -verify-client-url; Service controlplane-verify, reachable only
+            # from derper pods (NetworkPolicy controlplane-operator-ingress).
+            # Bounds (--verify-tenant-timeout, --verify-deadline,
+            # --verify-concurrency, --verify-cache-ttl) keep their defaults.
+            - --verify-addr=:8081
             # Reference (never the data) of the Postgres admin Secret in this
             # namespace; keys host, port, user, password, sslmode, dbname.
             # deploy/overlays/dev creates it with controlplane/hack/dev-secrets.sh.
@@ -72,8 +78,11 @@ spec:
             - name: metrics
               containerPort: 8080
               protocol: TCP
-            - name: health
+            - name: verify
               containerPort: 8081
+              protocol: TCP
+            - name: health
+              containerPort: 8082
               protocol: TCP
           livenessProbe:
             httpGet:

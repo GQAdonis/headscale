@@ -8,6 +8,6 @@ regions:
       - name: 900a
         regionid: 900
         hostname: derp.know-me.tools
-        stunport: 0
+        stunport: 3478
         stunonly: false
-        derpport: 0
+        derpport: 443

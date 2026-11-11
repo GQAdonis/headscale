@@ -9,3 +9,7 @@ kind: Kustomization
 components:
   - ../../components/gateway
   - ../../components/gateway-issuer-prod
+  # The shared derper renders here too so its certificate is reviewed
+  # against the DNS-01 issuer; a production install also pins its image
+  # digest and points derp.<base-domain> at its LoadBalancer.
+  - ../../components/derper

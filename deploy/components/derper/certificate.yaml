@@ -1,0 +1,25 @@
+# The derper's own certificate for derp.know-me.tools (it does not share the
+# Gateway's wildcard key). Issued by ClusterIssuer tenant-wildcard:
+#   dev/e2e: the self-signed dev CA chain (../gateway-issuer-dev); clients
+#            trust Secret cert-manager/controlplane-dev-ca, key ca.crt;
+#   prod:    the ACME DNS-01 template (../gateway-issuer-prod), whose
+#            dnsZones selector already covers know-me.tools.
+# cert-manager writes the key pair into Secret derp-tls in this namespace;
+# no key material is committed.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: derp
+  namespace: controlplane-derp
+spec:
+  secretName: derp-tls
+  dnsNames:
+    - derp.know-me.tools # base-domain
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: tenant-wildcard

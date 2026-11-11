@@ -1,0 +1,90 @@
+package verify
+
+import (
+	"fmt"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// Decision labels: decision is "admit" or "deny"; reason says why.
+const (
+	DecisionAdmit = "admit"
+	DecisionDeny  = "deny"
+
+	// ReasonTenantAdmit: at least one tenant admitted the node key.
+	ReasonTenantAdmit = "tenant_admit"
+	// ReasonCache: an unexpired cached admit.
+	ReasonCache = "cache"
+	// ReasonAllDeny: every Ready tenant explicitly denied.
+	ReasonAllDeny = "all_deny"
+	// ReasonFailClosed: no tenant admitted and at least one call failed.
+	ReasonFailClosed = "fail_closed"
+	// ReasonNoTenants: no tenant is Ready.
+	ReasonNoTenants = "no_tenants"
+	// ReasonMalformed: the request was rejected before any fan-out.
+	ReasonMalformed = "malformed"
+)
+
+// Tenant call outcomes; the failure kinds double as fail-closed reasons.
+const (
+	OutcomeAdmit   = "admit"
+	OutcomeDeny    = "deny"
+	OutcomeTimeout = "timeout"
+	OutcomeStatus  = "status"
+	OutcomeError   = "error"
+	// OutcomeTenantList is a fail-closed reason only: Ready tenants could
+	// not be listed.
+	OutcomeTenantList = "tenant_list"
+)
+
+// Metrics are the /verify fan-out's Prometheus series. Labels are bounded
+// enums; tenant names and node keys are never labels.
+type Metrics struct {
+	// Decisions counts answers sent to the derper.
+	//
+	// sum by (decision, reason) (rate(controlplane_verify_decisions_total[5m]))
+	Decisions *prometheus.CounterVec
+	// FailClosed counts denies caused by a failed or timed-out tenant call
+	// (one per decision, labelled by the most severe failure).
+	//
+	// Alert: rate(controlplane_verify_fail_closed_total[5m]) > 0 for 10m
+	FailClosed *prometheus.CounterVec
+	// TenantCalls counts individual tenant /verify calls by outcome.
+	TenantCalls *prometheus.CounterVec
+	// Duration observes the time to decide, cache hits included.
+	//
+	// histogram_quantile(0.99, sum by (le) (rate(controlplane_verify_decision_duration_seconds_bucket[5m])))
+	Duration prometheus.Histogram
+}
+
+// NewMetrics creates the series and registers them with reg (the
+// controller-runtime registry in the operator, a fresh registry in tests).
+func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
+	m := &Metrics{
+		Decisions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "controlplane_verify_decisions_total",
+			Help: "DERP client admission decisions answered by the /verify fan-out.",
+		}, []string{"decision", "reason"}),
+		FailClosed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "controlplane_verify_fail_closed_total",
+			Help: "DERP admissions denied because a tenant /verify call failed or timed out (fail closed).",
+		}, []string{"reason"}),
+		TenantCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "controlplane_verify_tenant_calls_total",
+			Help: "Tenant headscale /verify calls made by the fan-out, by outcome.",
+		}, []string{"outcome"}),
+		Duration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "controlplane_verify_decision_duration_seconds",
+			Help:    "Time taken to answer a DERP client admission request.",
+			Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4},
+		}),
+	}
+
+	for _, c := range []prometheus.Collector{m.Decisions, m.FailClosed, m.TenantCalls, m.Duration} {
+		if err := reg.Register(c); err != nil {
+			return nil, fmt.Errorf("register verify metrics: %w", err)
+		}
+	}
+
+	return m, nil
+}

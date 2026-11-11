@@ -1,0 +1,21 @@
+# DERP client verification endpoint (shared-derp-verify-fanout, task 5.1).
+# The shared derper calls
+#   http://controlplane-verify.controlplane-system.svc:8081/verify
+# This Service is ClusterIP only and is never routed through the tenant
+# Gateway; NetworkPolicy controlplane-operator-ingress admits only derper
+# pods to the port (spec "Verify endpoint confinement").
+apiVersion: v1
+kind: Service
+metadata:
+  name: controlplane-verify
+  labels:
+    app.kubernetes.io/name: controlplane-operator
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: controlplane-operator
+  ports:
+    - name: verify
+      port: 8081
+      targetPort: verify
+      protocol: TCP

@@ -9,6 +9,9 @@
   httpUpgrade lists websocket and tailscale-control-protocol and never sets
   requestBuffer; a ClientTrafficPolicy offers ALPN http/1.1 only and no HTTP/3;
   a DNS-01 ACME ClusterIssuer references credentials only by Secret name.
+- Shared derper (shared-derp-verify-fanout): a container running derper with
+  -verify-client-url must also set -verify-client-url-fail-open=false and
+  must not set -verify-clients (local tailscaled verification).
 
 Usage: kustomize build deploy/base | check_rendered.py deploy/base
 """
@@ -87,6 +90,25 @@ def routing_violations(kind, name, doc):
     return problems
 
 
+DERPER_FAIL_CLOSED = "-verify-client-url-fail-open=false"
+
+
+def derper_violations(kind, name, doc):
+    if kind not in ("Deployment", "StatefulSet", "DaemonSet"):
+        return []
+    problems = []
+    pod = ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
+    for container in pod.get("containers") or []:
+        args = [str(a) for a in (container.get("args") or [])]
+        if not any(a.startswith("-verify-client-url=") for a in args):
+            continue
+        if DERPER_FAIL_CLOSED not in args:
+            problems.append(f"{kind}/{name}: derper must set {DERPER_FAIL_CLOSED}")
+        if any(a == "-verify-clients" or a.startswith("-verify-clients=") for a in args):
+            problems.append(f"{kind}/{name}: derper must not set -verify-clients (no local tailscaled)")
+    return problems
+
+
 def main():
     entry = sys.argv[1] if len(sys.argv) > 1 else "<stdin>"
     problems = []
@@ -107,6 +129,7 @@ def main():
                 problems.extend(rule_violations(kind, name, rule))
 
         problems.extend(routing_violations(kind, name, doc))
+        problems.extend(derper_violations(kind, name, doc))
 
     if count == 0:
         problems.append("rendered no objects")

@@ -1,0 +1,389 @@
+package verify
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/go-logr/logr"
+)
+
+// DerperVerifyTimeout is the derper's own, fixed timeout for one
+// verify-client-url call (tailscale.com/derp/derpserver). The fan-out's
+// overall deadline must stay below it so the derper always receives an
+// answer rather than timing out on its own.
+const DerperVerifyTimeout = 5 * time.Second
+
+// MaxCacheTTL bounds the admit cache TTL: a key removed from its tenant
+// keeps relay admission for at most this long.
+const MaxCacheTTL = time.Minute
+
+// Defaults for Config, used by the operator flags.
+const (
+	DefaultTenantTimeout = 2 * time.Second
+	DefaultDeadline      = 4 * time.Second
+	DefaultConcurrency   = 16
+	DefaultCacheTTL      = 10 * time.Second
+	DefaultCacheSize     = 10000
+)
+
+// Target is one Ready tenant's headscale /verify endpoint.
+type Target struct {
+	// Tenant is the tenant name (logs only).
+	Tenant string
+	// URL is the full verify URL, http://headscale.tenant-<name>.svc:8080/verify.
+	URL string
+}
+
+// TenantLister lists the Ready tenants to ask.
+type TenantLister interface {
+	ReadyTenants(ctx context.Context) ([]Target, error)
+}
+
+// Config bounds the fan-out.
+type Config struct {
+	// TenantTimeout bounds each tenant call.
+	TenantTimeout time.Duration
+	// Deadline bounds the whole decision; it must be below
+	// DerperVerifyTimeout and at least TenantTimeout.
+	Deadline time.Duration
+	// Concurrency caps simultaneous tenant calls per decision.
+	Concurrency int
+	// CacheTTL is how long an admit is remembered; 0 disables the cache.
+	CacheTTL time.Duration
+	// CacheSize caps cached admits; 0 disables the cache.
+	CacheSize int
+}
+
+// DefaultConfig returns the defaults above.
+func DefaultConfig() Config {
+	return Config{
+		TenantTimeout: DefaultTenantTimeout,
+		Deadline:      DefaultDeadline,
+		Concurrency:   DefaultConcurrency,
+		CacheTTL:      DefaultCacheTTL,
+		CacheSize:     DefaultCacheSize,
+	}
+}
+
+// ErrInvalidConfig is returned by Config.Validate.
+var ErrInvalidConfig = errors.New("verify: invalid fan-out configuration")
+
+// Validate checks the bounds the design requires.
+func (c Config) Validate() error {
+	switch {
+	case c.TenantTimeout <= 0:
+		return fmt.Errorf("%w: tenant timeout %s must be positive", ErrInvalidConfig, c.TenantTimeout)
+	case c.Deadline < c.TenantTimeout:
+		return fmt.Errorf("%w: deadline %s is shorter than the tenant timeout %s", ErrInvalidConfig, c.Deadline, c.TenantTimeout)
+	case c.Deadline >= DerperVerifyTimeout:
+		return fmt.Errorf("%w: deadline %s must be below the derper's %s verify timeout", ErrInvalidConfig, c.Deadline, DerperVerifyTimeout)
+	case c.Concurrency < 1:
+		return fmt.Errorf("%w: concurrency %d must be at least 1", ErrInvalidConfig, c.Concurrency)
+	case c.CacheTTL < 0 || c.CacheTTL > MaxCacheTTL:
+		return fmt.Errorf("%w: cache TTL %s outside 0-%s", ErrInvalidConfig, c.CacheTTL, MaxCacheTTL)
+	case c.CacheSize < 0:
+		return fmt.Errorf("%w: cache size %d must not be negative", ErrInvalidConfig, c.CacheSize)
+	}
+
+	return nil
+}
+
+// Decision is the fan-out's answer for one request.
+type Decision struct {
+	// Allow is sent to the derper.
+	Allow bool
+	// Reason is one of the Reason* constants.
+	Reason string
+	// FailReason is set when Reason is ReasonFailClosed: the most severe
+	// failure (an Outcome* failure kind).
+	FailReason string
+}
+
+// Fanout decides admit requests by asking every Ready tenant. It is safe
+// for concurrent use and serves as the /verify http.Handler.
+type Fanout struct {
+	lister  TenantLister
+	client  *http.Client
+	cfg     Config
+	cache   *admitCache
+	metrics *Metrics
+	log     logr.Logger
+	now     func() time.Time
+}
+
+// NewHTTPClient returns the client for tenant calls: no proxy (tenant
+// Services are cluster-internal and HTTP(S)_PROXY must not divert them),
+// no redirects (a 3xx is a non-200 failure) and bounded idle connections.
+// Per-call timeouts come from the request context.
+func NewHTTPClient() *http.Client {
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: DefaultTenantTimeout}).DialContext,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: DefaultDeadline,
+		DisableCompression:    true,
+	}
+
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// NewFanout validates cfg and returns a Fanout. A nil httpClient means
+// NewHTTPClient().
+func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics *Metrics, log logr.Logger) (*Fanout, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	if lister == nil || metrics == nil {
+		return nil, fmt.Errorf("%w: lister and metrics are required", ErrInvalidConfig)
+	}
+
+	if httpClient == nil {
+		httpClient = NewHTTPClient()
+	}
+
+	return &Fanout{
+		lister:  lister,
+		client:  httpClient,
+		cfg:     cfg,
+		cache:   newAdmitCache(cfg.CacheTTL, cfg.CacheSize, time.Now),
+		metrics: metrics,
+		log:     log,
+		now:     time.Now,
+	}, nil
+}
+
+// Decide applies the decision table (design decision 2):
+//
+//	at least one tenant admits          -> admit, outstanding calls cancelled
+//	no admit, any timeout/error/non-200 -> deny, fail-closed metric
+//	every tenant explicitly denies      -> deny
+//	no Ready tenant                     -> deny
+//
+// An unexpired cached admit short-circuits the fan-out. Denies are never
+// cached.
+func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
+	start := f.now()
+
+	d := f.decide(ctx, req)
+
+	f.metrics.Decisions.WithLabelValues(decisionLabel(d.Allow), d.Reason).Inc()
+
+	if d.Reason == ReasonFailClosed {
+		f.metrics.FailClosed.WithLabelValues(d.FailReason).Inc()
+	}
+
+	f.metrics.Duration.Observe(f.now().Sub(start).Seconds())
+
+	f.log.V(1).Info("verify decision",
+		"nodeKey", KeyPrefix(req.NodeKey),
+		"decision", decisionLabel(d.Allow),
+		"reason", d.Reason,
+		"failReason", d.FailReason)
+
+	return d
+}
+
+func (f *Fanout) decide(ctx context.Context, req Request) Decision {
+	if f.cache.admitted(req.NodeKey) {
+		return Decision{Allow: true, Reason: ReasonCache}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
+	defer cancel()
+
+	targets, err := f.lister.ReadyTenants(ctx)
+	if err != nil {
+		f.log.Error(err, "list Ready tenants for /verify; denying (fail closed)")
+
+		return Decision{Reason: ReasonFailClosed, FailReason: OutcomeTenantList}
+	}
+
+	if len(targets) == 0 {
+		return Decision{Reason: ReasonNoTenants}
+	}
+
+	d := f.fanOut(ctx, req, targets)
+	if d.Allow {
+		f.cache.storeAdmit(req.NodeKey)
+	}
+
+	return d
+}
+
+// fanOut calls targets with at most cfg.Concurrency calls in flight and
+// returns as soon as the outcome is decided. Every goroutine it starts has
+// exited when it returns.
+func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Decision {
+	ctx, cancel := context.WithCancel(ctx)
+
+	var wg sync.WaitGroup
+
+	// Cancel first, then wait: outstanding calls are cancelled on an early
+	// admit and no goroutine outlives the decision.
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	body := req.body()
+	// Buffered for every target so workers never block after an early return.
+	results := make(chan string, len(targets))
+	slots := make(chan struct{}, f.cfg.Concurrency)
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for _, t := range targets {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+
+			wg.Add(1)
+
+			go func(t Target) {
+				defer wg.Done()
+				defer func() { <-slots }()
+
+				results <- f.call(ctx, t, body)
+			}(t)
+		}
+	}()
+
+	var received, denies int
+
+	failures := map[string]int{}
+
+	for received < len(targets) {
+		select {
+		case outcome := <-results:
+			received++
+
+			f.metrics.TenantCalls.WithLabelValues(outcome).Inc()
+
+			switch outcome {
+			case OutcomeAdmit:
+				return Decision{Allow: true, Reason: ReasonTenantAdmit}
+			case OutcomeDeny:
+				denies++
+			default:
+				failures[outcome]++
+			}
+		case <-ctx.Done():
+			// The overall deadline (or the derper hanging up) ends the
+			// decision; tenants that have not answered count as timeouts.
+			failures[OutcomeTimeout] += len(targets) - received
+			received = len(targets)
+		}
+	}
+
+	if len(failures) > 0 {
+		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(failures)}
+	}
+
+	return Decision{Reason: ReasonAllDeny}
+}
+
+// worstFailure picks the label for a fail-closed decision.
+func worstFailure(failures map[string]int) string {
+	for _, kind := range []string{OutcomeTimeout, OutcomeStatus, OutcomeError} {
+		if failures[kind] > 0 {
+			return kind
+		}
+	}
+
+	return OutcomeError
+}
+
+// call asks one tenant and classifies the answer.
+func (f *Fanout) call(ctx context.Context, t Target, body []byte) string {
+	ctx, cancel := context.WithTimeout(ctx, f.cfg.TenantTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, bytes.NewReader(body))
+	if err != nil {
+		f.log.V(1).Info("tenant /verify request", "tenant", t.Tenant, "error", err.Error())
+
+		return OutcomeError
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return f.transportOutcome(t, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))
+		f.log.V(1).Info("tenant /verify status", "tenant", t.Tenant, "status", resp.StatusCode)
+
+		return OutcomeStatus
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
+	if err != nil {
+		return f.transportOutcome(t, err)
+	}
+
+	if len(raw) > MaxBodyBytes {
+		f.log.V(1).Info("tenant /verify response too large", "tenant", t.Tenant)
+
+		return OutcomeError
+	}
+
+	allow, err := parseResponse(raw)
+	if err != nil {
+		f.log.V(1).Info("tenant /verify response", "tenant", t.Tenant, "error", err.Error())
+
+		return OutcomeError
+	}
+
+	if allow {
+		return OutcomeAdmit
+	}
+
+	return OutcomeDeny
+}
+
+func (f *Fanout) transportOutcome(t Target, err error) string {
+	outcome := OutcomeError
+
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		outcome = OutcomeTimeout
+	}
+
+	// Transport errors name the method and URL, never the body, so the
+	// node key cannot leak through them.
+	f.log.V(1).Info("tenant /verify call failed", "tenant", t.Tenant, "outcome", outcome, "error", err.Error())
+
+	return outcome
+}
+
+func decisionLabel(allow bool) string {
+	if allow {
+		return DecisionAdmit
+	}
+
+	return DecisionDeny
+}

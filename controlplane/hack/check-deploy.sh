@@ -9,7 +9,10 @@
 #  5. overlays/prod-gateway renders an ACME DNS-01 ClusterIssuer and no
 #     Secret (spec tenant-routing, "Template renders without credentials");
 #  6. routing policy (check_rendered.py): no reserved hostname, upgrade
-#     types present, no requestBuffer, ALPN http/1.1 only.
+#     types present, no requestBuffer, ALPN http/1.1 only;
+#  7. overlays/dev renders the operator's controlplane-verify Service and
+#     the shared derper (spec shared-derp) failing closed
+#     (check_rendered.py) behind its own LoadBalancer.
 # Requires kustomize and python3 (with PyYAML) on PATH.
 set -euo pipefail
 
@@ -28,7 +31,7 @@ for d in "${entries[@]}"; do
 
 	case "$(basename "${d}")" in
 	dev)
-		for kind in StatefulSet Gateway BackendTrafficPolicy ClientTrafficPolicy ClusterIssuer; do
+		for kind in StatefulSet Gateway BackendTrafficPolicy ClientTrafficPolicy ClusterIssuer Certificate; do
 			if ! grep -q "^kind: ${kind}\$" <<<"${rendered}"; then
 				echo "${d}: expected kind ${kind}" >&2
 				exit 1
@@ -38,6 +41,13 @@ for d in "${entries[@]}"; do
 			echo "${d}: expected the dev CA ClusterIssuer" >&2
 			exit 1
 		fi
+		for want in '-verify-client-url=http://controlplane-verify.controlplane-system.svc:8081/verify' \
+			'-verify-client-url-fail-open=false' '  type: LoadBalancer' '  name: derper-egress-verify' '  name: controlplane-verify'; do
+			if ! grep -qF -- "${want}" <<<"${rendered}"; then
+				echo "${d}: expected the shared derper (${want})" >&2
+				exit 1
+			fi
+		done
 		;;
 	prod-gateway)
 		if ! grep -q 'dns01:' <<<"${rendered}"; then

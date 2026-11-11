@@ -20,3 +20,5 @@ resources:
   - manager/config.yaml
   - manager/deployment.yaml
   - manager/service-metrics.yaml
+  - manager/service-verify.yaml
+  - manager/networkpolicy.yaml

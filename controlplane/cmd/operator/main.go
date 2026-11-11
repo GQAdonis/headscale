@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -44,6 +45,7 @@ import (
 	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/naming"
 	"github.com/juanfont/headscale/controlplane/internal/podexec"
+	"github.com/juanfont/headscale/controlplane/internal/verify"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
@@ -63,6 +65,57 @@ type options struct {
 	maxConcurrentReconciles int
 	postgresAdminSecret     string
 	instance                instanceOptions
+	verify                  verifyOptions
+}
+
+// verifyOptions configure the DERP client verification fan-out
+// (shared-derp-verify-fanout task 5.1).
+type verifyOptions struct {
+	addr          string
+	tenantTimeout time.Duration
+	deadline      time.Duration
+	concurrency   int
+	cacheTTL      time.Duration
+	cacheSize     int
+}
+
+// defaultVerifyAddr is the /verify listener. It is its own port, not the
+// metrics or health server, so NetworkPolicy can admit only derper pods.
+const defaultVerifyAddr = ":8081"
+
+func bindVerifyFlags(fs *flag.FlagSet, o *verifyOptions) {
+	fs.StringVar(&o.addr, "verify-addr", defaultVerifyAddr,
+		"Address of the DERP client verification endpoint (POST /verify) the shared derper's -verify-client-url calls; \"0\" disables it.")
+	fs.DurationVar(&o.tenantTimeout, "verify-tenant-timeout", verify.DefaultTenantTimeout,
+		"Timeout of each tenant headscale /verify call.")
+	fs.DurationVar(&o.deadline, "verify-deadline", verify.DefaultDeadline,
+		"Overall deadline of one verification; must be at least --verify-tenant-timeout and below the derper's 5s timeout.")
+	fs.IntVar(&o.concurrency, "verify-concurrency", verify.DefaultConcurrency,
+		"Maximum concurrent tenant /verify calls per verification.")
+	fs.DurationVar(&o.cacheTTL, "verify-cache-ttl", verify.DefaultCacheTTL,
+		"How long an admit is cached per node key (denies are never cached); 0 disables the cache. "+
+			"A node removed from its tenant may keep relay admission this long.")
+	fs.IntVar(&o.cacheSize, "verify-cache-size", verify.DefaultCacheSize, "Maximum cached admits.")
+}
+
+// config validates the verify flags; enabled is false for --verify-addr=0.
+func (o verifyOptions) config() (cfg verify.Config, enabled bool, err error) {
+	if o.addr == "0" {
+		return verify.Config{}, false, nil
+	}
+
+	cfg = verify.Config{
+		TenantTimeout: o.tenantTimeout,
+		Deadline:      o.deadline,
+		Concurrency:   o.concurrency,
+		CacheTTL:      o.cacheTTL,
+		CacheSize:     o.cacheSize,
+	}
+	if err := cfg.Validate(); err != nil {
+		return verify.Config{}, false, fmt.Errorf("--verify-*: %w", err)
+	}
+
+	return cfg, true, nil
 }
 
 // instanceOptions are the tenant instance flags.
@@ -133,8 +186,8 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 	fs.IntVar(&o.derpRegionID, "derp-region-id", hsconfig.DefaultDERPRegionID, "Shared DERP region ID (900-999).")
 	fs.StringVar(&o.derpRegionCode, "derp-region-code", hsconfig.DefaultDERPRegionCode, "Shared DERP region code.")
 	fs.StringVar(&o.derpRegionName, "derp-region-name", hsconfig.DefaultDERPRegionName, "Shared DERP region name.")
-	fs.IntVar(&o.derpSTUNPort, "derp-stun-port", 0, "Shared derper STUN port; 0 means 3478.")
-	fs.IntVar(&o.derpPort, "derp-port", 0, "Shared derper HTTPS port; 0 means 443.")
+	fs.IntVar(&o.derpSTUNPort, "derp-stun-port", hsconfig.DefaultDERPSTUNPort, "Shared derper STUN (UDP) port advertised in the DERP map.")
+	fs.IntVar(&o.derpPort, "derp-port", hsconfig.DefaultDERPPort, "Shared derper HTTPS port advertised in the DERP map.")
 }
 
 // defaultGatewayPodSelector selects the Envoy proxy pods of the default
@@ -275,7 +328,7 @@ func run() error {
 	var opts options
 
 	flag.StringVar(&opts.metricsAddr, "metrics-bind-address", ":8080", "Address the Prometheus metrics endpoint binds to; \"0\" disables it.")
-	flag.StringVar(&opts.probeAddr, "health-probe-bind-address", ":8081", "Address the health and readiness probes bind to.")
+	flag.StringVar(&opts.probeAddr, "health-probe-bind-address", ":8082", "Address the health and readiness probes bind to.")
 	flag.BoolVar(&opts.leaderElect, "leader-elect", false, "Enable leader election so only one replica reconciles.")
 	flag.StringVar(&opts.namespace, "namespace", os.Getenv("POD_NAMESPACE"),
 		"Namespace holding the address ledger and leader-election lease (defaults to $POD_NAMESPACE).")
@@ -286,6 +339,7 @@ func run() error {
 			"Keys: host, port, user, password, sslmode, dbname. Credentials are accepted only by this reference; "+
 			"the shipped RBAC grants read access to Secrets in the operator namespace only.")
 	bindInstanceFlags(flag.CommandLine, &opts.instance)
+	bindVerifyFlags(flag.CommandLine, &opts.verify)
 
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -361,6 +415,11 @@ func start(opts options) error {
 		return err
 	}
 
+	verifyConfig, verifyEnabled, err := opts.verify.config()
+	if err != nil {
+		return err
+	}
+
 	restConfig := ctrl.GetConfigOrDie()
 
 	watchRoutes, err := gatewayAPIInstalled(restConfig)
@@ -430,6 +489,14 @@ func start(opts options) error {
 		return fmt.Errorf("set up tenant controller: %w", err)
 	}
 
+	if verifyEnabled {
+		if err := addVerifyServer(mgr, opts.verify.addr, verifyConfig); err != nil {
+			return err
+		}
+	} else {
+		ctrl.Log.WithName("setup").Info("DERP client verification disabled (--verify-addr=0); the shared derper fails closed")
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return fmt.Errorf("add health check: %w", err)
 	}
@@ -445,6 +512,30 @@ func start(opts options) error {
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		return fmt.Errorf("run manager: %w", err)
+	}
+
+	return nil
+}
+
+// addVerifyServer adds the /verify fan-out as its own Runnable. It reads
+// Ready Tenants from the manager's cache, which the Tenant controller
+// already populates, and registers its metrics with controller-runtime's
+// registry so they are served on the metrics endpoint.
+func addVerifyServer(mgr ctrl.Manager, addr string, cfg verify.Config) error {
+	metrics, err := verify.NewMetrics(ctrlmetrics.Registry)
+	if err != nil {
+		return err
+	}
+
+	log := ctrl.Log.WithName("verify")
+
+	fanout, err := verify.NewFanout(verify.KubeTenantLister{Reader: mgr.GetClient()}, nil, cfg, metrics, log)
+	if err != nil {
+		return fmt.Errorf("create /verify fan-out: %w", err)
+	}
+
+	if err := mgr.Add(verify.NewServer(addr, fanout, log)); err != nil {
+		return fmt.Errorf("add /verify server: %w", err)
 	}
 
 	return nil
