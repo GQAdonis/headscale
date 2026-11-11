@@ -1,5 +1,6 @@
-# The operator. No credentials are mounted here: later changes reference
-# operator-supplied Secrets by name through flags or env (never inline data).
+# The operator. No credentials are mounted here: operator-supplied Secrets
+# are referenced by name through flags (never inline data) and read through
+# the API at reconcile time.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,6 +33,10 @@ spec:
             - --leader-elect
             - --metrics-bind-address=:8080
             - --health-probe-bind-address=:8081
+            # Reference (never the data) of the Postgres admin Secret in this
+            # namespace; keys host, port, user, password, sslmode, dbname.
+            # deploy/overlays/dev creates it with controlplane/hack/dev-secrets.sh.
+            - --postgres-admin-secret=postgres-admin
           env:
             - name: POD_NAMESPACE
               valueFrom:

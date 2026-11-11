@@ -140,7 +140,13 @@ func TestEnvRestartKeepsPrefixes(t *testing.T) {
 	alloc, err := ipam.NewAllocator(s.client, s.client, envLedgerKey)
 	require.NoError(t, err)
 
-	restarted := &TenantReconciler{Client: s.client, APIReader: s.client, Allocator: alloc}
+	restarted := &TenantReconciler{
+		Client:         s.client,
+		APIReader:      s.client,
+		Allocator:      alloc,
+		AdminSecret:    fakeAdminSecretKey,
+		NewProvisioner: envProvisioner.factory,
+	}
 	_, err = restarted.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "env-restart"}})
 	require.NoError(t, err)
 

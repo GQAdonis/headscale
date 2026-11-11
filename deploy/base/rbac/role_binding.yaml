@@ -1,6 +1,9 @@
 # Binds the controller-gen ClusterRole and Role (rbac/role.yaml) to the
 # operator ServiceAccount. The ClusterRole includes cluster-wide pods/exec
-# (create only) required by decision 1a; see the design risks.
+# (create only) required by decision 1a, Secret create plus get/update/patch
+# limited to Secrets named headscale-db (tenant namespaces are dynamic); see
+# the design risks. The namespaced Role grants read access to the Postgres
+# admin Secret in controlplane-system only.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:

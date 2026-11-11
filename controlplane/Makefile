@@ -52,6 +52,10 @@ build:
 test: ## Unit and envtest tests; envtest is required here, never skipped.
 	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" CONTROLPLANE_REQUIRE_ENVTEST=1 go test -shuffle=on ./...
 
+.PHONY: test-postgres
+test-postgres: ## Postgres provisioner integration tests; Docker is required here, never skipped.
+	CONTROLPLANE_REQUIRE_POSTGRES=1 go test -count=1 -run Integration ./internal/pgprovision/...
+
 .PHONY: test-race
 test-race:
 	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" CONTROLPLANE_REQUIRE_ENVTEST=1 CGO_ENABLED=1 go test -race ./...
@@ -69,4 +73,4 @@ deploy-render: ## kustomize build every entry point under deploy/ and check for 
 	./hack/check-deploy.sh $(DEPLOY_DIR)
 
 .PHONY: ci
-ci: verify-generated vet build import-guard test test-race lint deploy-render
+ci: verify-generated vet build import-guard test test-postgres test-race lint deploy-render

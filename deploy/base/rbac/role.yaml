@@ -24,8 +24,19 @@ rules:
   - ""
   resources:
   - pods/exec
+  - secrets
   verbs:
   - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - headscale-db
+  resources:
+  - secrets
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -83,6 +94,12 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
 - apiGroups:
   - coordination.k8s.io
   resources:

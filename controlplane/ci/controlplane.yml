@@ -64,6 +64,9 @@ jobs:
       - name: test (unit + envtest)
         run: make test
 
+      - name: postgres integration (ephemeral container; fails if Docker is missing)
+        run: make test-postgres
+
       - name: race
         run: make test-race
 

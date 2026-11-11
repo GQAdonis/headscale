@@ -35,8 +35,10 @@ const deletionNotSupportedMessage = "Tenant deletion is not supported in this re
 	"the tenant namespace, database, instance and Secrets are left in place"
 
 // TenantReconciler provisions the per-tenant resources this release
-// defines: the tenant namespace with its default-deny NetworkPolicy and the
-// tenant's address prefixes. It records the derived identifiers in status.
+// defines: the tenant namespace with its default-deny NetworkPolicy, the
+// tenant's address prefixes, and its Postgres role, database and
+// headscale-db credential Secret. It records the derived identifiers in
+// status.
 //
 // The reconciler never sets owner references on tenant resources: the
 // Tenant is held by a finalizer and deletion is unsupported, and an owner
@@ -50,6 +52,13 @@ type TenantReconciler struct {
 	APIReader client.Reader
 	// Allocator hands out tenant prefixes.
 	Allocator *ipam.Allocator
+	// AdminSecret names the operator-supplied Secret holding the Postgres
+	// admin connection settings (decision 3a). Credentials are only ever
+	// read from it, never from flags, manifests or the Tenant.
+	AdminSecret types.NamespacedName
+	// NewProvisioner builds the database provisioner from the admin
+	// settings; nil means NewPostgresProvisioner. Tests substitute a fake.
+	NewProvisioner ProvisionerFactory
 	// MaxConcurrentReconciles bounds parallel reconciles. Allocation is safe
 	// under concurrency because the ledger uses optimistic concurrency.
 	MaxConcurrentReconciles int
@@ -84,6 +93,7 @@ func (r *TenantReconciler) stages() []stage {
 	return []stage{
 		{condition: tenancyv1alpha1.ConditionNamespaceReady, run: r.ensureNamespace},
 		{condition: tenancyv1alpha1.ConditionAddressesAllocated, run: r.ensureAddresses},
+		{condition: tenancyv1alpha1.ConditionDatabaseReady, run: r.ensureDatabase},
 	}
 }
 
@@ -98,6 +108,16 @@ func (r *TenantReconciler) stages() []stage {
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch
+//
+// Secrets: the operator never lists or watches Secrets. It creates the
+// tenant's headscale-db Secret (create cannot be limited by name) and may
+// get/update/patch only Secrets named headscale-db, in any namespace,
+// because tenant namespaces are created dynamically. The Postgres admin
+// Secret is readable only in the operator namespace (namespaced Role).
+//
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=create
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-db
+// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=secrets,verbs=get
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=get;create;update

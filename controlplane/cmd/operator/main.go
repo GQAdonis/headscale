@@ -13,12 +13,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -37,6 +39,7 @@ const (
 	defaultLedgerName       = "tenant-address-ledger"
 	leaderElectionID        = "controlplane.tenancy.know-me.tools"
 	defaultMaxConcurrentRec = 2
+	defaultAdminSecret      = "postgres-admin" //nolint:gosec // G101: a Secret name, not a credential.
 )
 
 type options struct {
@@ -46,6 +49,7 @@ type options struct {
 	namespace               string
 	ledgerName              string
 	maxConcurrentReconciles int
+	postgresAdminSecret     string
 }
 
 func main() {
@@ -65,6 +69,10 @@ func run() error {
 		"Namespace holding the address ledger and leader-election lease (defaults to $POD_NAMESPACE).")
 	flag.StringVar(&opts.ledgerName, "ledger-configmap", defaultLedgerName, "Name of the address ledger ConfigMap.")
 	flag.IntVar(&opts.maxConcurrentReconciles, "max-concurrent-reconciles", defaultMaxConcurrentRec, "Parallel Tenant reconciles.")
+	flag.StringVar(&opts.postgresAdminSecret, "postgres-admin-secret", defaultAdminSecret,
+		"Secret holding the Postgres admin connection settings, as <name> (in --namespace) or <namespace>/<name>. "+
+			"Keys: host, port, user, password, sslmode, dbname. Credentials are accepted only by this reference; "+
+			"the shipped RBAC grants read access to Secrets in the operator namespace only.")
 
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -127,10 +135,17 @@ func start(opts options) error {
 		return fmt.Errorf("create address allocator: %w", err)
 	}
 
+	adminSecret, err := parseSecretRef(opts.postgresAdminSecret, opts.namespace)
+	if err != nil {
+		return err
+	}
+
 	reconciler := &controller.TenantReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Allocator:               allocator,
+		AdminSecret:             adminSecret,
+		NewProvisioner:          controller.NewPostgresProvisioner,
 		MaxConcurrentReconciles: opts.maxConcurrentReconciles,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
@@ -145,11 +160,31 @@ func start(opts options) error {
 		return fmt.Errorf("add ready check: %w", err)
 	}
 
-	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace, "pool", allocator.Pool().Fingerprint())
+	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace,
+		"pool", allocator.Pool().Fingerprint(), "postgresAdminSecret", adminSecret.String())
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		return fmt.Errorf("run manager: %w", err)
 	}
 
 	return nil
+}
+
+// parseSecretRef parses "<name>" or "<namespace>/<name>"; a bare name is
+// resolved in defaultNamespace.
+func parseSecretRef(ref, defaultNamespace string) (types.NamespacedName, error) {
+	namespace, name, found := strings.Cut(ref, "/")
+	if !found {
+		namespace, name = defaultNamespace, ref
+	}
+
+	// The value is never echoed: if someone passed a connection string by
+	// mistake, it would carry a password.
+	for _, part := range []string{namespace, name} {
+		if len(validation.IsDNS1123Subdomain(part)) > 0 {
+			return types.NamespacedName{}, errors.New("--postgres-admin-secret must be <name> or <namespace>/<name> of a Secret")
+		}
+	}
+
+	return types.NamespacedName{Namespace: namespace, Name: name}, nil
 }

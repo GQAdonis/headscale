@@ -17,6 +17,9 @@ const (
 	ConditionNamespaceReady = "NamespaceReady"
 	// ConditionAddressesAllocated reports the IPv4 and IPv6 prefix allocation.
 	ConditionAddressesAllocated = "AddressesAllocated"
+	// ConditionDatabaseReady reports the tenant's Postgres role and database
+	// and the headscale-db credential Secret in the tenant namespace.
+	ConditionDatabaseReady = "DatabaseReady"
 	// ConditionDeleting is set when deletion has been requested. It is always
 	// False in this release, with reason DeletionNotSupported.
 	ConditionDeleting = "Deleting"
@@ -34,6 +37,28 @@ const (
 	ReasonAllocationFailed     = "AllocationFailed"
 	ReasonAPIError             = "APIError"
 	ReasonDeletionNotSupported = "DeletionNotSupported"
+)
+
+// Reasons reported on the DatabaseReady condition.
+//
+//nolint:gosec // G101: condition reasons, not credentials.
+const (
+	// ReasonAdminSecretNotConfigured means the operator was started without
+	// a Postgres admin Secret reference.
+	ReasonAdminSecretNotConfigured = "AdminSecretNotConfigured"
+	// ReasonAdminSecretMissing means the configured admin Secret does not
+	// exist.
+	ReasonAdminSecretMissing = "AdminSecretMissing"
+	// ReasonAdminSecretInvalid means the admin Secret lacks required keys or
+	// holds malformed values.
+	ReasonAdminSecretInvalid = "AdminSecretInvalid"
+	// ReasonDatabaseUnavailable means provisioning against Postgres failed,
+	// for example because the server is unreachable. It is retried with
+	// backoff.
+	ReasonDatabaseUnavailable = "DatabaseUnavailable"
+	// ReasonDatabaseRefused means the provisioner refused its input
+	// (identifier or password); retrying cannot help.
+	ReasonDatabaseRefused = "DatabaseRefused"
 )
 
 // DeletionGuardFinalizer holds every Tenant: deletion is unsupported in this

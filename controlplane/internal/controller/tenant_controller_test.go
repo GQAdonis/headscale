@@ -38,7 +38,15 @@ func twoSlotPool() ipam.Pool {
 	}
 }
 
+// newFakeClient returns a fake client holding objs plus a valid Postgres
+// admin Secret (see adminSecretFixture).
 func newFakeClient(t *testing.T, objs ...client.Object) client.Client {
+	t.Helper()
+
+	return newFakeClientWithoutAdminSecret(t, append([]client.Object{adminSecretFixture()}, objs...)...)
+}
+
+func newFakeClientWithoutAdminSecret(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 
 	scheme, err := testenv.Scheme()
@@ -58,7 +66,13 @@ func newReconciler(t *testing.T, c client.Client, opts ...ipam.Option) *TenantRe
 	alloc, err := ipam.NewAllocator(c, c, fakeLedgerKey, opts...)
 	require.NoError(t, err)
 
-	return &TenantReconciler{Client: c, APIReader: c, Allocator: alloc}
+	return &TenantReconciler{
+		Client:         c,
+		APIReader:      c,
+		Allocator:      alloc,
+		AdminSecret:    fakeAdminSecretKey,
+		NewProvisioner: (&fakeProvisioner{}).factory,
+	}
 }
 
 func newTenant(name string) *tenancyv1alpha1.Tenant {
@@ -107,6 +121,7 @@ func TestReconcileProvisionsTenant(t *testing.T) {
 	require.Equal(t, "fd7a:115c:a1e0:1::/64", tenant.Status.IPv6Prefix)
 	requireCondition(t, tenant, tenancyv1alpha1.ConditionNamespaceReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
 	requireCondition(t, tenant, tenancyv1alpha1.ConditionAddressesAllocated, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionDatabaseReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
 	requireCondition(t, tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
 
 	ns := &corev1.Namespace{}

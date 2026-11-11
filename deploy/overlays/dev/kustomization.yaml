@@ -1,0 +1,14 @@
+# deploy/overlays/dev: the operator (deploy/base) plus a single-instance
+# Postgres for tenant databases (decision 3a, dev only).
+#
+# No Secret data is committed. After applying this overlay, run
+#   controlplane/hack/dev-secrets.sh
+# once; it generates a random admin password and creates
+#   controlplane-system/postgres-admin       (read by the operator)
+#   controlplane-postgres/postgres-superuser (read by the StatefulSet)
+# The Postgres pod waits in CreateContainerConfigError until then.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - postgres

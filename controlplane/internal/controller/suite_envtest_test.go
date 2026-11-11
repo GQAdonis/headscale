@@ -28,6 +28,9 @@ import (
 // envLedgerKey is the ledger used by the envtest manager.
 var envLedgerKey = types.NamespacedName{Namespace: "controlplane-system", Name: "tenant-address-ledger"}
 
+// envProvisioner is the fake database provisioner of the envtest manager.
+var envProvisioner = &fakeProvisioner{}
+
 // envSuite is one envtest API server plus a running manager with the
 // Tenant reconciler, shared by every envtest test in this package. It is
 // started lazily so the fake-client tests run without envtest binaries.
@@ -122,6 +125,15 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 		return nil, fmt.Errorf("create operator namespace: %w", err)
 	}
 
+	// envtest has no Postgres: the database stage runs against the real
+	// admin Secret read path and a fake provisioner. The provisioner itself
+	// is covered by internal/pgprovision's integration tests.
+	if err := direct.Create(ctx, adminSecretFixture()); err != nil {
+		cancel()
+
+		return nil, fmt.Errorf("create postgres admin secret: %w", err)
+	}
+
 	managed := labels.SelectorFromSet(labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue})
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -152,6 +164,8 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Allocator:               alloc,
+		AdminSecret:             fakeAdminSecretKey,
+		NewProvisioner:          envProvisioner.factory,
 		MaxConcurrentReconciles: 4,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
