@@ -37,7 +37,8 @@ No core-engineer task: decision 1a removes the need for a seed hook.
 - [Cluster-wide `pods/exec`] → `create` only; exec targets only the pod selected by the tenant's labels in `tenant-<name>`; threat model 6.3.
 - [CLI output format changes between headscale versions] → Image pinned by digest; parser tested against a recorded output; failure sets a clear condition.
 - [API key expiry] → Expiration is an operator setting; re-mint on 401 recovers. Rotation schedule is deferred.
-- [Single-use pre-auth key consumed or expired] → Not reissued automatically this phase; operators mint more with the admin key (documented in change 7).
+- [Single-use pre-auth key consumed or expired] → Operator decision 2026-11-11: a consumed key is kept (re-minting on every join would break idempotent reconcile); a key that expired unused is re-minted, so an unused valid key exists until the first client joins. Further keys are minted with the admin key (documented in change 7).
+- [Headscale image] → Operator decision 2026-11-11: the HTTP /api/v1 that gen/client/v1 targets is unreleased (0.30.0 section of CHANGELOG.md; every published image up to 0.29.7 serves the gRPC-gateway REST API). The e2e harness builds the image from this tree and pins it by digest; `--headscale-image` must not default to a 0.29.x image. Production default is the 0.30.0 release once published.
 
 ## Migration Plan
 
