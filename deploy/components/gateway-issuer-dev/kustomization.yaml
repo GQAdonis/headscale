@@ -1,0 +1,18 @@
+# deploy/components/gateway-issuer-dev: a self-signed CA chain for the
+# wildcard tenant certificate (dev and e2e only).
+#
+#   ClusterIssuer controlplane-dev-selfsigned  (selfSigned)
+#     -> Certificate cert-manager/controlplane-dev-ca (isCA, Secret controlplane-dev-ca)
+#       -> ClusterIssuer tenant-wildcard (ca: controlplane-dev-ca)
+#         -> Certificate envoy-gateway-system/tenant-wildcard (deploy/components/gateway)
+#
+# The CA Certificate lives in the cert-manager namespace because a CA
+# ClusterIssuer reads its Secret from cert-manager's cluster resource
+# namespace (the Helm install's own namespace, cert-manager, by default).
+# Clients trust the dev CA from Secret cert-manager/controlplane-dev-ca, key
+# ca.crt; the e2e harness copies only that public certificate into client
+# pods. No key material is committed: cert-manager generates it in-cluster.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - issuers.yaml

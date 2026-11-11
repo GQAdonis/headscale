@@ -1,0 +1,16 @@
+# deploy/components/gateway-issuer-prod: ACME DNS-01 ClusterIssuer TEMPLATE
+# for the wildcard tenant certificate. UNVALIDATED: real DNS-01 issuance is
+# NOT_EXERCISED this phase (G-03 amendment); the DNS provider and its
+# credentials are not named yet.
+#
+# Before applying, replace the dns01 placeholder in clusterissuer.yaml with
+# your provider's solver. Credentials are referenced by Secret name only and
+# are created out of band (never committed), e.g.
+#   kubectl -n cert-manager create secret generic dns01-provider-credentials \
+#     --from-literal=api-token=…   # value from your secret manager
+# As shipped, `dns01: {}` names no provider, so cert-manager's webhook
+# rejects the ClusterIssuer: the template cannot be applied by accident.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - clusterissuer.yaml

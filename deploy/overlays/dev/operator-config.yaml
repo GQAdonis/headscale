@@ -1,0 +1,12 @@
+# Dev value of the required headscale image. PLACEHOLDER: "sha256:SET-BY-E2E-HARNESS"
+# is deliberately not a digest, so ValidateImage rejects it and the operator
+# exits with a clear error instead of pulling an unknown image. The e2e
+# harness (change 6) builds localhost/headscale-dev from this tree, loads it
+# into k3d, and patches this key with the image's real digest.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: controlplane-operator-config
+  namespace: controlplane-system
+data:
+  headscale-image: localhost/headscale-dev@sha256:SET-BY-E2E-HARNESS

@@ -1,0 +1,18 @@
+# Labelled exactly as the operator labels tenant namespaces, so the
+# Gateway's allowedRoutes selector and the hostname admission policy treat
+# it as tenant "spike" (hostname spike.know-me.tools).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-spike
+  labels:
+    tenancy.know-me.tools/tenant: spike
+    app.kubernetes.io/managed-by: headscale-controlplane
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# The client lives outside any tenant namespace, like a real device.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spike-client

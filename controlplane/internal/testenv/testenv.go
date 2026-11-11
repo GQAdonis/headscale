@@ -8,15 +8,19 @@
 package testenv
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 )
@@ -53,15 +57,43 @@ func SkipIfUnavailable(t *testing.T) {
 	t.Skip("KUBEBUILDER_ASSETS not set; run `make test` to install envtest binaries")
 }
 
-// New returns an envtest environment that installs the shipped CRDs.
-func New() *envtest.Environment {
-	return &envtest.Environment{
-		CRDDirectoryPaths:     []string{CRDDirectory()},
-		ErrorIfCRDPathMissing: true,
+// GatewayAPICRDDirectory is the standard-channel Gateway API CRDs of the
+// sigs.k8s.io/gateway-api version in go.mod, read from the module cache
+// (the module ships config/crd). The cluster installs the same channel
+// through the Envoy Gateway Helm chart.
+func GatewayAPICRDDirectory() (string, error) {
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/gateway-api")
+	cmd.Dir = filepath.Join(RepoRoot(), "controlplane")
+
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("locate sigs.k8s.io/gateway-api module: %w", err)
 	}
+
+	dir := strings.TrimSpace(string(out))
+	if dir == "" {
+		return "", errors.New("locate sigs.k8s.io/gateway-api module: not in the module cache (run go mod download)")
+	}
+
+	return filepath.Join(dir, "config", "crd", "standard"), nil
 }
 
-// Scheme returns a scheme with client-go and tenancy types registered.
+// New returns an envtest environment that installs the shipped CRDs and
+// the Gateway API CRDs.
+func New() (*envtest.Environment, error) {
+	gatewayCRDs, err := GatewayAPICRDDirectory()
+	if err != nil {
+		return nil, err
+	}
+
+	return &envtest.Environment{
+		CRDDirectoryPaths:     []string{CRDDirectory(), gatewayCRDs},
+		ErrorIfCRDPathMissing: true,
+	}, nil
+}
+
+// Scheme returns a scheme with client-go, tenancy and Gateway API (v1)
+// types registered, like cmd/operator's.
 func Scheme() (*k8sruntime.Scheme, error) {
 	scheme := k8sruntime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -70,6 +102,10 @@ func Scheme() (*k8sruntime.Scheme, error) {
 
 	if err := tenancyv1alpha1.AddToScheme(scheme); err != nil {
 		return nil, fmt.Errorf("register tenancy types: %w", err)
+	}
+
+	if err := gatewayv1.Install(scheme); err != nil {
+		return nil, fmt.Errorf("register gateway API types: %w", err)
 	}
 
 	return scheme, nil

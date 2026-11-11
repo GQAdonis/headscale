@@ -4,6 +4,11 @@
 - No Secret may carry `data` or `stringData` (constraint no-credentials-in-deploy).
 - No ClusterRole or Role may use a wildcard verb, resource or API group.
 - `pods/exec` may be granted only the `create` verb.
+- Gateway routing (route-tenant-hostnames): no Gateway listener or route
+  claims a reserved hostname (derp.*); a BackendTrafficPolicy that sets
+  httpUpgrade lists websocket and tailscale-control-protocol and never sets
+  requestBuffer; a ClientTrafficPolicy offers ALPN http/1.1 only and no HTTP/3;
+  a DNS-01 ACME ClusterIssuer references credentials only by Secret name.
 
 Usage: kustomize build deploy/base | check_rendered.py deploy/base
 """
@@ -25,6 +30,63 @@ def rule_violations(kind, name, rule):
     return problems
 
 
+RESERVED_HOST_LABELS = ("derp",)
+REQUIRED_UPGRADES = {"websocket", "tailscale-control-protocol"}
+
+
+def reserved(hostname):
+    return (hostname or "").split(".", 1)[0] in RESERVED_HOST_LABELS
+
+
+def routing_violations(kind, name, doc):
+    spec = doc.get("spec") or {}
+    problems = []
+
+    if kind == "Gateway":
+        for listener in spec.get("listeners") or []:
+            if reserved(listener.get("hostname")):
+                problems.append(f"Gateway/{name}: listener claims reserved hostname {listener.get('hostname')}")
+            if listener.get("protocol") == "HTTP":
+                problems.append(f"Gateway/{name}: plain HTTP listener {listener.get('name')} (tenant Gateway is HTTPS only)")
+
+    if kind in ("HTTPRoute", "GRPCRoute"):
+        for host in spec.get("hostnames") or []:
+            if reserved(host):
+                problems.append(f"{kind}/{name}: claims reserved hostname {host}")
+
+    if kind == "BackendTrafficPolicy":
+        if "requestBuffer" in spec:
+            problems.append(f"BackendTrafficPolicy/{name}: requestBuffer disables protocol upgrades")
+        if "httpUpgrade" in spec:
+            types = {u.get("type") for u in spec.get("httpUpgrade") or []}
+            missing = REQUIRED_UPGRADES - types
+            if missing:
+                problems.append(f"BackendTrafficPolicy/{name}: httpUpgrade lacks {sorted(missing)}")
+
+    if kind == "ClientTrafficPolicy":
+        alpn = ((spec.get("tls") or {}).get("alpnProtocols"))
+        if alpn is not None and alpn != ["http/1.1"]:
+            problems.append(f"ClientTrafficPolicy/{name}: ALPN {alpn}, only [http/1.1] is allowed")
+        if "http3" in spec:
+            problems.append(f"ClientTrafficPolicy/{name}: HTTP/3 must stay disabled")
+
+    if kind == "ClusterIssuer":
+        for solver in ((spec.get("acme") or {}).get("solvers")) or []:
+            dns01 = solver.get("dns01")
+            if dns01 is None:
+                continue
+            for provider in dns01.values():
+                if not isinstance(provider, dict):
+                    continue
+                for key, value in provider.items():
+                    if key.endswith("SecretRef") or isinstance(value, dict):
+                        continue
+                    if any(word in key.lower() for word in ("token", "secret", "password", "key")):
+                        problems.append(f"ClusterIssuer/{name}: dns01 field {key} carries an inline credential")
+
+    return problems
+
+
 def main():
     entry = sys.argv[1] if len(sys.argv) > 1 else "<stdin>"
     problems = []
@@ -43,6 +105,8 @@ def main():
         if kind in ("ClusterRole", "Role"):
             for rule in doc.get("rules") or []:
                 problems.extend(rule_violations(kind, name, rule))
+
+        problems.extend(routing_violations(kind, name, doc))
 
     if count == 0:
         problems.append("rendered no objects")

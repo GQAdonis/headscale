@@ -21,10 +21,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/naming"
+	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
 // Requeue intervals for conditions that only an operator action resolves.
@@ -39,8 +41,8 @@ const deletionNotSupportedMessage = "Tenant deletion is not supported in this re
 // TenantReconciler provisions the per-tenant resources this release
 // defines: the tenant namespace with its default-deny NetworkPolicy, the
 // tenant's address prefixes, its Postgres role, database and headscale-db
-// credential Secret, and its headscale instance (workload, admin API key,
-// tenant user and pre-auth key). It records the derived identifiers and
+// credential Secret, its headscale instance (workload, admin API key,
+// tenant user and pre-auth key) and its HTTPRoute on the shared Gateway. It records the derived identifiers and
 // Secret names (never values) in status.
 //
 // The reconciler never sets owner references on tenant resources: the
@@ -71,6 +73,14 @@ type TenantReconciler struct {
 	Instance InstanceConfig
 	// Executor runs `headscale apikeys create` in tenant pods (decision 1a).
 	Executor PodExecutor
+	// RouteGateway is the shared Gateway listener tenant HTTPRoutes attach
+	// to; zero means workload.DefaultGatewayRef().
+	RouteGateway workload.GatewayRef
+	// WatchRoutes registers a watch on HTTPRoutes. cmd/operator sets it when
+	// the Gateway API CRDs are installed at start; without them the watch
+	// would stop the manager from starting, and RouteReady reports
+	// GatewayAPIUnavailable instead.
+	WatchRoutes bool
 	// InstanceURL maps a tenant namespace to its /api/v1 base URL; nil means
 	// http://headscale.<namespace>.svc:8080. Tests point it at a fake.
 	InstanceURL func(namespace string) string
@@ -112,6 +122,7 @@ func (r *TenantReconciler) stages() []stage {
 		{condition: tenancyv1alpha1.ConditionAddressesAllocated, run: r.ensureAddresses},
 		{condition: tenancyv1alpha1.ConditionDatabaseReady, run: r.ensureDatabase},
 		{condition: tenancyv1alpha1.ConditionInstanceReady, run: r.ensureInstance},
+		{condition: tenancyv1alpha1.ConditionRouteReady, run: r.ensureRoute},
 		{condition: tenancyv1alpha1.ConditionAdminKeyReady, run: r.ensureAdminKey},
 		{condition: tenancyv1alpha1.ConditionPreAuthKeyReady, run: r.ensurePreAuthKey},
 	}
@@ -290,15 +301,22 @@ func (r *TenantReconciler) patchStatus(ctx context.Context, before, after *tenan
 	return nil
 }
 
-// SetupWithManager registers the reconciler. Namespaces, NetworkPolicies
-// and Deployments are mapped back to their Tenant through the tenant label,
-// because the operator deliberately sets no owner references.
+// SetupWithManager registers the reconciler. Namespaces, NetworkPolicies,
+// Deployments and (when WatchRoutes) HTTPRoutes are mapped back to their
+// Tenant through the tenant label, because the operator deliberately sets
+// no owner references.
 func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&tenancyv1alpha1.Tenant{}).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
-		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(tenantForObject))
+
+	if r.WatchRoutes {
+		b = b.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(tenantForObject))
+	}
+
+	return b.
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Named("tenant").
 		Complete(r)

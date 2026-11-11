@@ -1,0 +1,196 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/workload"
+)
+
+// HTTPRouteGroupKind identifies the Gateway API HTTPRoute (v1). cmd/operator
+// checks for it at start to decide whether to watch HTTPRoutes.
+var HTTPRouteGroupKind = schema.GroupKind{Group: gatewayv1.GroupName, Kind: "HTTPRoute"}
+
+// maxGatewayMessage bounds the Gateway controller's condition message
+// copied into the tenant's RouteReady message.
+const maxGatewayMessage = 256
+
+// gatewayRef is the shared Gateway listener; a zero RouteGateway means
+// workload.DefaultGatewayRef().
+func (r *TenantReconciler) gatewayRef() workload.GatewayRef {
+	if r.RouteGateway.IsZero() {
+		return workload.DefaultGatewayRef()
+	}
+
+	return r.RouteGateway
+}
+
+// isMissingAPI reports errors meaning the Gateway API is not served: the
+// CRD is not installed (no REST mapping), or, for a client built without
+// the Gateway API types, the kind is not registered in its scheme.
+// runtime.IsNotRegisteredError does not look through wrapping, so the chain
+// is walked here.
+func isMissingAPI(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if meta.IsNoMatchError(e) || runtime.IsNotRegisteredError(e) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// RBAC for the route stage: the tenant HTTPRoute is created in the tenant
+// namespace (create cannot be limited by name) and watched to restore drift
+// and to notice the Gateway's acceptance.
+//
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch
+
+// ensureRoute converges HTTPRoute headscale in the tenant namespace: the
+// hostname <name>.<base-domain>, attached to the shared Gateway listener,
+// forwarding to Service headscale on the http port. It succeeds once the
+// Gateway reports the route Accepted with ResolvedRefs.
+func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
+	gw := r.gatewayRef()
+	if err := gw.Validate(); err != nil {
+		return configInvalid(err)
+	}
+
+	ids := r.identifiers(tenant.Name)
+	desired := workload.HTTPRoute(tenant.Name, ids.Namespace, ids.Hostname, gw)
+	existing := &gatewayv1.HTTPRoute{}
+
+	err := r.upsert(ctx, desired, existing,
+		func() bool { return routeSpecInSync(&existing.Spec, &desired.Spec) },
+		func() { existing.Spec = desired.Spec })
+
+	switch {
+	case isMissingAPI(err):
+		return stageResult{
+			reason: tenancyv1alpha1.ReasonGatewayAPIUnavailable,
+			message: fmt.Sprintf("the Gateway API (%s, %s) is not installed; install it with Envoy Gateway",
+				HTTPRouteGroupKind, gatewayv1.GroupVersion),
+			requeueAfter: permanentFailureRequeue,
+		}
+	case err != nil:
+		return apiError("apply HTTPRoute "+workload.RouteName+" in "+ids.Namespace, err)
+	}
+
+	// upsert leaves existing empty when it created desired: a new route has
+	// no status yet.
+	route := existing
+	if route.Name == "" {
+		route = desired
+	}
+
+	return r.routeAcceptance(route, gw, ids.Hostname)
+}
+
+// routeAcceptance turns the Gateway controller's report on our parent
+// reference into the stage result.
+func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw workload.GatewayRef, hostname string) stageResult {
+	parent := findParentStatus(route.Status.Parents, gw)
+	if parent == nil {
+		return stageResult{
+			reason: tenancyv1alpha1.ReasonRouteProgressing,
+			message: fmt.Sprintf("HTTPRoute %s/%s for %s is waiting for Gateway %s to report on it",
+				route.Namespace, route.Name, hostname, gw),
+			requeueAfter: instanceProgressRequeue,
+		}
+	}
+
+	for _, condType := range []gatewayv1.RouteConditionType{gatewayv1.RouteConditionAccepted, gatewayv1.RouteConditionResolvedRefs} {
+		cond := meta.FindStatusCondition(parent.Conditions, string(condType))
+
+		switch {
+		case cond == nil:
+			return stageResult{
+				reason: tenancyv1alpha1.ReasonRouteProgressing,
+				message: fmt.Sprintf("HTTPRoute %s/%s: Gateway %s has not reported %s yet",
+					route.Namespace, route.Name, gw, condType),
+				requeueAfter: instanceProgressRequeue,
+			}
+		case cond.Status != metav1.ConditionTrue:
+			return stageResult{
+				reason: tenancyv1alpha1.ReasonRouteNotAccepted,
+				message: fmt.Sprintf("HTTPRoute %s/%s: Gateway %s reports %s=%s (%s): %s",
+					route.Namespace, route.Name, gw, condType, cond.Status, cond.Reason, truncate(cond.Message, maxGatewayMessage)),
+				requeueAfter: permanentFailureRequeue,
+			}
+		}
+	}
+
+	msg := fmt.Sprintf("https://%s routed by Gateway %s to Service %s/%s", hostname, gw, route.Namespace, workload.ServiceName)
+	if !r.WatchRoutes {
+		msg += "; HTTPRoutes are not watched (Gateway API was missing at operator start), restart the operator to restore route drift promptly"
+	}
+
+	return succeeded(msg)
+}
+
+// findParentStatus returns the status the Gateway controller wrote for our
+// parent reference, matching namespace, name and listener.
+func findParentStatus(parents []gatewayv1.RouteParentStatus, gw workload.GatewayRef) *gatewayv1.RouteParentStatus {
+	for i := range parents {
+		ref := parents[i].ParentRef
+
+		if string(ref.Name) != gw.Name {
+			continue
+		}
+
+		if ref.Namespace == nil || string(*ref.Namespace) != gw.Namespace {
+			continue
+		}
+
+		if ref.SectionName != nil && string(*ref.SectionName) != gw.Listener {
+			continue
+		}
+
+		return &parents[i]
+	}
+
+	return nil
+}
+
+// routeSpecInSync compares only the fields the operator owns: parent
+// references, hostnames and the rules' matches, filters and backends.
+// Fields the API server or a newer Gateway API version may add or default
+// (timeouts, retry, session persistence, useDefaultGateways) do not count
+// as drift, so a converged route is never rewritten in a loop.
+func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
+	if !equality.Semantic.DeepEqual(have.ParentRefs, want.ParentRefs) ||
+		!equality.Semantic.DeepEqual(have.Hostnames, want.Hostnames) ||
+		len(have.Rules) != len(want.Rules) {
+		return false
+	}
+
+	for i := range want.Rules {
+		h, w := have.Rules[i], want.Rules[i]
+
+		sameRule := equality.Semantic.DeepEqual(h.Matches, w.Matches) &&
+			equality.Semantic.DeepEqual(h.Filters, w.Filters) &&
+			equality.Semantic.DeepEqual(h.BackendRefs, w.BackendRefs)
+		if !sameRule {
+			return false
+		}
+	}
+
+	return true
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+
+	return s[:n] + "…"
+}

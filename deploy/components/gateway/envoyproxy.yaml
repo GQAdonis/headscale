@@ -1,0 +1,26 @@
+# Data-plane settings of Gateway tenants (attached through the Gateway's
+# spec.infrastructure.parametersRef).
+#
+# envoyService.name fixes the Service name of the Envoy proxies to
+# envoy-tenants (Envoy Gateway otherwise generates a hashed name). The e2e
+# harness's CoreDNS rewrite and the operator docs point *.know-me.tools at
+# envoy-tenants.envoy-gateway-system.svc. derp.know-me.tools is never
+# pointed here: the derper has its own Service/LoadBalancer.
+#
+# The proxy pods run in envoy-gateway-system with the labels
+#   gateway.envoyproxy.io/owning-gateway-name=tenants
+#   gateway.envoyproxy.io/owning-gateway-namespace=envoy-gateway-system
+# which the operator's tenant NetworkPolicy admits on :8080
+# (--gateway-namespace / --gateway-pod-selector).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: tenants
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: envoy-tenants
+        type: LoadBalancer

@@ -1,0 +1,31 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: tenant-wildcard
+spec:
+  acme:
+    # Let's Encrypt production. For trial runs use the staging directory,
+    # https://acme-staging-v02.api.letsencrypt.org/directory, to avoid the
+    # production rate limits.
+    server: https://acme-v02.api.letsencrypt.org/directory
+    # Optional ACME contact (expiry notices). Add `email: <operator contact>`
+    # in your overlay; none is committed here.
+    #
+    # The ACME account key: cert-manager generates it into this Secret in
+    # the cert-manager namespace. Not a credential you provide.
+    privateKeySecretRef:
+      name: tenant-wildcard-acme-account
+    solvers:
+      - selector:
+          dnsZones:
+            - know-me.tools # base-domain
+        # PLACEHOLDER — replace `{}` with exactly one provider block. Example
+        # for Cloudflare (any cert-manager DNS-01 provider or webhook works);
+        # only the Secret's name and key appear here:
+        #
+        #   dns01:
+        #     cloudflare:
+        #       apiTokenSecretRef:
+        #         name: dns01-provider-credentials
+        #         key: api-token
+        dns01: {}

@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/fakeheadscale"
@@ -93,7 +94,10 @@ func requireEnvSuite(t *testing.T) *envSuite {
 func startEnvSuite() (*envSuite, error) {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true), zap.WriteTo(os.Stderr)))
 
-	env := testenv.New()
+	env, err := testenv.New()
+	if err != nil {
+		return nil, err
+	}
 
 	cfg, err := env.Start()
 	if err != nil {
@@ -153,6 +157,7 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 				&corev1.Namespace{}:           {Label: managed},
 				&networkingv1.NetworkPolicy{}: {Label: managed},
 				&appsv1.Deployment{}:          {Label: managed},
+				&gatewayv1.HTTPRoute{}:        {Label: managed},
 			},
 		},
 	})
@@ -176,6 +181,8 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 		AdminSecret:             fakeAdminSecretKey,
 		NewProvisioner:          envProvisioner.factory,
 		MaxConcurrentReconciles: 4,
+		// envtest installs the Gateway API CRDs (testenv.New).
+		WatchRoutes: true,
 	}
 
 	hs := fakeheadscale.New()
@@ -196,6 +203,7 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 	}()
 
 	go runFakeKubelet(ctx, direct)
+	go runFakeGatewayController(ctx, direct)
 
 	return &envSuite{env: env, client: direct, cancel: cancel, done: done, fakes: fakes}, nil
 }

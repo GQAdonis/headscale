@@ -1,0 +1,23 @@
+# deploy/components/gateway: the shared tenant Gateway (decision 4b).
+#
+# Envoy Gateway, the Gateway API CRDs and cert-manager are cluster
+# prerequisites installed separately at pinned versions; see README.md.
+# The issuer of the wildcard certificate (ClusterIssuer tenant-wildcard) is
+# NOT in this component: add exactly one of
+#   ../gateway-issuer-dev   (self-signed CA chain, deploy/overlays/dev)
+#   ../gateway-issuer-prod  (ACME DNS-01 template, deploy/overlays/prod-gateway)
+#
+# Base domain: kustomize cannot template, so know-me.tools is written out in
+# the places marked "# base-domain" (grep -rn base-domain .). An overlay for
+# another domain patches each of them and starts the operator with the same
+# --base-domain; README.md lists the patches.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - gatewayclass.yaml
+  - envoyproxy.yaml
+  - gateway.yaml
+  - certificate.yaml
+  - clienttrafficpolicy.yaml
+  - backendtrafficpolicy.yaml
+  - route-hostname-policy.yaml

@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
 func TestParseSecretRef(t *testing.T) {
@@ -43,7 +45,13 @@ func TestParseSecretRef(t *testing.T) {
 	}
 }
 
-func defaultInstanceOptions(t *testing.T) instanceOptions {
+// testImage is a digest-pinned image reference of the shape the e2e harness
+// passes; the digest is not a real image.
+const testImage = "localhost/headscale-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// flagDefaults returns the instance options exactly as the flag defaults
+// leave them, without --headscale-image.
+func flagDefaults(t *testing.T) instanceOptions {
 	t.Helper()
 
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -55,18 +63,70 @@ func defaultInstanceOptions(t *testing.T) instanceOptions {
 	return o
 }
 
+// defaultInstanceOptions is flagDefaults plus the required image.
+func defaultInstanceOptions(t *testing.T) instanceOptions {
+	t.Helper()
+
+	o := flagDefaults(t)
+	o.image = testImage
+
+	return o
+}
+
+// Operator decision 2026-11-11: there is no default image, and the
+// operator refuses to start without one.
+func TestHeadscaleImageIsRequired(t *testing.T) {
+	o := flagDefaults(t)
+	require.Empty(t, o.image, "--headscale-image must not have a default")
+
+	_, err := o.instanceConfig("controlplane-system")
+	require.ErrorContains(t, err, "--headscale-image is required")
+}
+
 func TestInstanceFlagDefaults(t *testing.T) {
 	cfg, err := defaultInstanceOptions(t).instanceConfig("controlplane-system")
 	require.NoError(t, err)
 
 	require.Equal(t, "know-me.tools", cfg.BaseDomain)
-	require.Contains(t, cfg.Image, "@sha256:")
+	require.Equal(t, testImage, cfg.Image)
 	require.Equal(t, "derp.know-me.tools", cfg.DERP.Hostname)
 	require.Equal(t, "controlplane-system", cfg.Network.Operator.Namespace)
 	require.Equal(t, "controlplane-postgres", cfg.Network.Postgres.Namespace)
 	require.Equal(t, map[string]string{"tenancy.know-me.tools/metrics-scraper": "true"}, cfg.Network.MonitoringNamespaceLabels)
 	require.Equal(t, "90d", cfg.APIKeyExpiration)
 	require.Equal(t, 24*time.Hour, cfg.PreAuthKeyExpiration)
+
+	// The Gateway seam: only the Envoy proxy pods of envoy-gateway-system/tenants.
+	require.Equal(t, "envoy-gateway-system", cfg.Network.Gateway.Namespace)
+	require.Equal(t, map[string]string{
+		"gateway.envoyproxy.io/owning-gateway-name":      "tenants",
+		"gateway.envoyproxy.io/owning-gateway-namespace": "envoy-gateway-system",
+	}, cfg.Network.Gateway.PodLabels)
+}
+
+func TestRouteGatewayFlags(t *testing.T) {
+	ref, err := defaultInstanceOptions(t).routeGateway()
+	require.NoError(t, err)
+	require.Equal(t, workload.GatewayRef{Namespace: "envoy-gateway-system", Name: "tenants", Listener: "https"}, ref)
+
+	for _, tt := range []struct {
+		name     string
+		gateway  string
+		listener string
+	}{
+		{name: "no namespace", gateway: "tenants", listener: "https"},
+		{name: "empty name", gateway: "envoy-gateway-system/", listener: "https"},
+		{name: "bad namespace", gateway: "Envoy/tenants", listener: "https"},
+		{name: "empty listener", gateway: "envoy-gateway-system/tenants", listener: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultInstanceOptions(t)
+			o.gatewayRef, o.gatewayListener = tt.gateway, tt.listener
+
+			_, err := o.routeGateway()
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestInstanceFlagsRejectInvalid(t *testing.T) {
@@ -74,7 +134,7 @@ func TestInstanceFlagsRejectInvalid(t *testing.T) {
 		name   string
 		mutate func(*instanceOptions)
 	}{
-		{name: "unpinned image", mutate: func(o *instanceOptions) { o.image = "ghcr.io/juanfont/headscale:0.29.7" }},
+		{name: "unpinned image", mutate: func(o *instanceOptions) { o.image = "localhost/headscale-dev:latest" }},
 		{name: "base domain", mutate: func(o *instanceOptions) { o.baseDomain = "localhost" }},
 		{name: "api key expiration", mutate: func(o *instanceOptions) { o.apiKeyExpiration = "forever" }},
 		{name: "preauth expiration", mutate: func(o *instanceOptions) { o.preAuthKeyExpiration = 0 }},

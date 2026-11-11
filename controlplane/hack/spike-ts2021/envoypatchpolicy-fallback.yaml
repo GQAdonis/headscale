@@ -1,0 +1,33 @@
+# FALLBACK ONLY — not part of the kustomization and not shipped in deploy/.
+#
+# Apply it only if the primary configuration (BackendTrafficPolicy
+# tenants-upgrade) demonstrably fails to forward the upgrade, and only to
+# collect evidence for the escalation: any result of this file is reported
+# to the operator before deploy/ changes (design.md, "Spike outcome and
+# stop rule"). It requires Envoy Gateway started with
+#   --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true
+#
+# It adds tailscale-control-protocol to the HTTP connection manager's
+# upgrade_configs of the tenant listener. The listener name follows Envoy
+# Gateway's <gateway-namespace>/<gateway-name>/<listener> convention; check
+# it with `egctl config envoy-proxy listener -n envoy-gateway-system`
+# before applying.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyPatchPolicy
+metadata:
+  name: tenants-ts2021-upgrade
+  namespace: envoy-gateway-system
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: tenants
+  type: JSONPatch
+  jsonPatches:
+    - type: type.googleapis.com/envoy.config.listener.v3.Listener
+      name: envoy-gateway-system/tenants/https
+      operation:
+        op: add
+        path: /default_filter_chain/filters/0/typed_config/upgrade_configs/-
+        value:
+          upgrade_type: tailscale-control-protocol

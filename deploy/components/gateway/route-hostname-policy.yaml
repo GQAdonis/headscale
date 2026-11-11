@@ -1,0 +1,48 @@
+# Admission guard (defence in depth for spec "Host isolation" and "Reserved
+# host not routed"): an HTTPRoute in a tenant namespace may claim exactly one
+# hostname, <tenant>.know-me.tools, where <tenant> is the namespace's tenant
+# label. The operator only ever writes that; this stops anyone else with
+# write access to a tenant namespace from claiming another tenant's
+# hostname, derp.know-me.tools or a wildcard. The listener's allowedRoutes
+# already ignores routes outside tenant namespaces.
+#
+# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30+).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-route-hostnames
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["gateway.networking.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["httproutes", "grpcroutes"]
+    namespaceSelector:
+      matchExpressions:
+        - key: tenancy.know-me.tools/tenant
+          operator: Exists
+  variables:
+    - name: baseDomain
+      expression: "'know-me.tools'" # base-domain
+    - name: tenant
+      expression: "namespaceObject.metadata.labels['tenancy.know-me.tools/tenant']"
+    - name: allowedHost
+      expression: "variables.tenant + '.' + variables.baseDomain"
+  validations:
+    - expression: >-
+        has(object.spec.hostnames) && size(object.spec.hostnames) == 1 &&
+        object.spec.hostnames[0] == variables.allowedHost
+      messageExpression: >-
+        'routes in this tenant namespace may only claim the hostname ' + variables.allowedHost
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-route-hostnames
+spec:
+  policyName: tenant-route-hostnames
+  validationActions: ["Deny"]

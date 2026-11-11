@@ -24,8 +24,8 @@ const (
 	// PolicyAllowEgress lets headscale reach Postgres and cluster DNS.
 	PolicyAllowEgress = "headscale-allow-egress"
 
-	// AnnotationSeam marks a policy rule another change finalises.
-	AnnotationSeam = "tenancy.know-me.tools/seam"
+	// AnnotationPeers documents, on a policy, which flags select its peers.
+	AnnotationPeers = "tenancy.know-me.tools/peers"
 
 	labelNamespaceName = "kubernetes.io/metadata.name"
 	postgresPort       = 5432
@@ -45,9 +45,10 @@ type Peer struct {
 // NetworkConfig names the peers tenant instances talk to. Every value is
 // an operator flag; DefaultNetworkConfig holds the dev defaults.
 type NetworkConfig struct {
-	// Gateway is the Gateway data plane allowed on http. Seam for
-	// route-tenant-hostnames (change 4), which finalises the selector for
-	// the Envoy Gateway proxy pods.
+	// Gateway is the Gateway data plane allowed on http: the Envoy proxy
+	// pods of the shared Gateway. Envoy Gateway runs them in its own
+	// namespace (envoy-gateway-system) and labels them with the owning
+	// Gateway's name and namespace (route-tenant-hostnames, change 4).
 	Gateway Peer
 	// Operator is the control-plane operator, allowed on http for /api/v1
 	// calls and the /verify fan-out (change 5).
@@ -61,10 +62,35 @@ type NetworkConfig struct {
 	DNS Peer
 }
 
+// Envoy Gateway labels every proxy pod with the Gateway it serves
+// (github.com/envoyproxy/gateway internal/gatewayapi/translator.go).
+const (
+	LabelEnvoyOwningGatewayName      = "gateway.envoyproxy.io/owning-gateway-name"
+	LabelEnvoyOwningGatewayNamespace = "gateway.envoyproxy.io/owning-gateway-namespace"
+)
+
+// Defaults of the shared tenant Gateway (deploy/components/gateway).
+const (
+	DefaultGatewayNamespace = "envoy-gateway-system"
+	DefaultGatewayName      = "tenants"
+	DefaultGatewayListener  = "https"
+)
+
+// GatewayProxyLabels select the Envoy proxy pods of one Gateway.
+func GatewayProxyLabels(gatewayNamespace, gatewayName string) map[string]string {
+	return map[string]string{
+		LabelEnvoyOwningGatewayName:      gatewayName,
+		LabelEnvoyOwningGatewayNamespace: gatewayNamespace,
+	}
+}
+
 // DefaultNetworkConfig matches deploy/base and deploy/overlays/dev.
 func DefaultNetworkConfig(operatorNamespace string) NetworkConfig {
 	return NetworkConfig{
-		Gateway:  Peer{Namespace: "envoy-gateway-system"},
+		Gateway: Peer{
+			Namespace: DefaultGatewayNamespace,
+			PodLabels: GatewayProxyLabels(DefaultGatewayNamespace, DefaultGatewayName),
+		},
 		Operator: Peer{Namespace: operatorNamespace, PodLabels: map[string]string{LabelAppName: "controlplane-operator"}},
 		MonitoringNamespaceLabels: map[string]string{
 			"tenancy.know-me.tools/metrics-scraper": "true",
@@ -160,7 +186,7 @@ func NetworkPolicies(namespace, tenant string, cfg NetworkConfig) []*networkingv
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			Ingress: []networkingv1.NetworkPolicyIngressRule{
 				{
-					// Seam: route-tenant-hostnames finalises cfg.Gateway.
+					// The shared Gateway's Envoy proxy pods only.
 					From:  []networkingv1.NetworkPolicyPeer{cfg.Gateway.networkPolicyPeer()},
 					Ports: []networkingv1.NetworkPolicyPort{tcpPort(hsconfig.HTTPPort)},
 				},
@@ -172,7 +198,8 @@ func NetworkPolicies(namespace, tenant string, cfg NetworkConfig) []*networkingv
 		},
 	}
 	httpPolicy.Annotations = map[string]string{
-		AnnotationSeam: "route-tenant-hostnames: ingress rule 0 admits the Gateway data plane (--gateway-namespace, --gateway-pod-selector)",
+		AnnotationPeers: "rule 0: Envoy proxy pods of the shared Gateway (--gateway-namespace, --gateway-pod-selector); " +
+			"rule 1: the operator (--operator-pod-selector)",
 	}
 
 	metricsPolicy := &networkingv1.NetworkPolicy{

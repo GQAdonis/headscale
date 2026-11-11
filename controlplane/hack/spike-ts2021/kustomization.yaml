@@ -1,0 +1,17 @@
+# Spike 4.1: a STOCK headscale (released image, sqlite, no operator) behind
+# the exact Gateway configuration the operator ships, so the boundary run
+# proves /ts2021 through Envoy Gateway independently of generated code.
+#
+# Reuses deploy/components/gateway and deploy/components/gateway-issuer-dev
+# unchanged: what passes here is what deploy/overlays/dev runs. The tailscale
+# client (client.yaml) is applied by run.sh after the pre-auth key exists;
+# it is not part of this kustomization.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - headscale.yaml
+  - httproute.yaml
+components:
+  - ../../../deploy/components/gateway
+  - ../../../deploy/components/gateway-issuer-dev

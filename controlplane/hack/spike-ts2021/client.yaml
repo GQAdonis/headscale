@@ -1,0 +1,60 @@
+# A real tailscale client (applied by run.sh, not by the kustomization).
+# run.sh replaces ENVOY_CLUSTER_IP with the ClusterIP of Service
+# envoy-gateway-system/envoy-tenants. The pre-auth key comes from Secret
+# spike-authkey and the dev CA (public certificate only) from ConfigMap
+# spike-ca; run.sh creates both at run time. Nothing secret is committed.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tailscale
+  namespace: spike-client
+  labels:
+    app.kubernetes.io/name: spike-tailscale
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  hostAliases:
+    - ip: ENVOY_CLUSTER_IP
+      hostnames:
+        - spike.know-me.tools
+        - nosuch.know-me.tools
+  containers:
+    - name: tailscale
+      # Pinned by tag here; run.sh records the pulled digest. Tailscale
+      # v1.104.6 is the latest stable tailscale.com release at 2026-11-11.
+      image: docker.io/tailscale/tailscale:v1.104.6
+      env:
+        - name: TS_USERSPACE
+          value: "true"
+        # Keep state in the pod, not in a Kubernetes Secret (containerboot's
+        # default inside a cluster).
+        - name: TS_KUBE_SECRET
+          value: ""
+        - name: TS_STATE_DIR
+          value: /var/lib/tailscale
+        - name: TS_HOSTNAME
+          value: spike-client
+        - name: TS_EXTRA_ARGS
+          value: --login-server=https://spike.know-me.tools
+        - name: TS_AUTHKEY
+          valueFrom:
+            secretKeyRef:
+              name: spike-authkey
+              key: authkey
+        # Go reads extra roots from SSL_CERT_FILE on Linux: trust the dev CA.
+        - name: SSL_CERT_FILE
+          value: /etc/spike-ca/ca.crt
+        - name: TS_DEBUG_NOISE_DIAL
+          value: "true"
+      volumeMounts:
+        - name: state
+          mountPath: /var/lib/tailscale
+        - name: ca
+          mountPath: /etc/spike-ca
+          readOnly: true
+  volumes:
+    - name: state
+      emptyDir: {}
+    - name: ca
+      configMap:
+        name: spike-ca

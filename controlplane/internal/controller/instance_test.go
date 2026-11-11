@@ -519,7 +519,7 @@ func TestPreAuthKeyExpiryUsesClock(t *testing.T) {
 }
 
 // newFakeClientNoKubelet is a fake client where Deployments never become
-// available on their own.
+// available on their own; HTTPRoutes are still accepted.
 func newFakeClientNoKubelet(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 
@@ -530,6 +530,7 @@ func newFakeClientNoKubelet(t *testing.T, objs ...client.Object) client.Client {
 		WithScheme(scheme).
 		WithStatusSubresource(&tenancyv1alpha1.Tenant{}).
 		WithObjects(append([]client.Object{adminSecretFixture()}, objs...)...).
+		WithInterceptorFuncs(gatewayInterceptor()).
 		Build()
 }
 
@@ -588,7 +589,7 @@ func TestInstanceConfigInvalid(t *testing.T) {
 	c := newFakeClient(t, newTenant("alpha"))
 	f := newInstanceFakes(t)
 	r := newWiredReconciler(t, c, f)
-	r.Instance.Image = "ghcr.io/juanfont/headscale:0.29.7"
+	r.Instance.Image = "localhost/headscale-dev:latest"
 
 	res, err := reconcileTenant(t, r, "alpha")
 	require.NoError(t, err)

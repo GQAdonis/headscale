@@ -17,5 +17,6 @@ resources:
   - rbac/service_account.yaml
   - rbac/role.yaml
   - rbac/role_binding.yaml
+  - manager/config.yaml
   - manager/deployment.yaml
   - manager/service-metrics.yaml

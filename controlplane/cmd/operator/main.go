@@ -20,19 +20,23 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/controller"
@@ -73,6 +77,8 @@ type instanceOptions struct {
 
 	gatewayNamespace            string
 	gatewayPodSelector          string
+	gatewayRef                  string
+	gatewayListener             string
 	postgresNamespace           string
 	postgresPodSelector         string
 	dnsNamespace                string
@@ -91,8 +97,9 @@ type instanceOptions struct {
 func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 	fs.StringVar(&o.baseDomain, "base-domain", naming.BaseDomain,
 		"Base domain: tenants are served at https://<tenant>.<base-domain> with MagicDNS <tenant>.ts.<base-domain>.")
-	fs.StringVar(&o.image, "headscale-image", controller.DefaultHeadscaleImage,
-		"headscale image for tenant instances; must be pinned by digest (…@sha256:…).")
+	fs.StringVar(&o.image, "headscale-image", "",
+		"Required. headscale image for tenant instances, pinned by digest (<repo>[:tag]@sha256:<64 hex>). "+
+			"There is no default: released images up to 0.29.x do not serve the HTTP /api/v1 this operator calls.")
 	fs.StringVar(&o.apiKeyExpiration, "api-key-expiration", controller.DefaultAPIKeyExpiration,
 		"Lifetime of minted admin API keys, in headscale's duration syntax (e.g. 90d, 720h).")
 	fs.DurationVar(&o.preAuthKeyExpiration, "preauth-key-expiration", controller.DefaultPreAuthKeyExpiration,
@@ -102,10 +109,15 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 		"Size of each tenant's PersistentVolumeClaim (holds the noise key).")
 	fs.StringVar(&o.storageClass, "headscale-storage-class", "", "StorageClass of tenant PVCs; empty means the cluster default.")
 
-	fs.StringVar(&o.gatewayNamespace, "gateway-namespace", "envoy-gateway-system",
-		"Namespace of the Gateway data plane admitted to tenant instances on port 8080.")
-	fs.StringVar(&o.gatewayPodSelector, "gateway-pod-selector", "",
-		"Label selector (k=v,…) of Gateway data-plane pods; empty admits every pod in --gateway-namespace.")
+	fs.StringVar(&o.gatewayNamespace, "gateway-namespace", workload.DefaultGatewayNamespace,
+		"Namespace of the Gateway data-plane (Envoy proxy) pods admitted to tenant instances on port 8080. "+
+			"Envoy Gateway runs them in its own namespace, whatever the Gateway's namespace.")
+	fs.StringVar(&o.gatewayPodSelector, "gateway-pod-selector", defaultGatewayPodSelector,
+		"Label selector (k=v,…) of the Gateway's Envoy proxy pods; empty admits every pod in --gateway-namespace.")
+	fs.StringVar(&o.gatewayRef, "gateway", workload.DefaultGatewayNamespace+"/"+workload.DefaultGatewayName,
+		"Shared Gateway (<namespace>/<name>) tenant HTTPRoutes attach to.")
+	fs.StringVar(&o.gatewayListener, "gateway-listener", workload.DefaultGatewayListener,
+		"Listener (sectionName) of --gateway serving *.<base-domain> over HTTPS.")
 	fs.StringVar(&o.postgresNamespace, "postgres-namespace", "controlplane-postgres",
 		"Namespace of the tenant Postgres server tenant instances may reach on 5432.")
 	fs.StringVar(&o.postgresPodSelector, "postgres-pod-selector", "app.kubernetes.io/name=postgres",
@@ -125,6 +137,11 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 	fs.IntVar(&o.derpPort, "derp-port", 0, "Shared derper HTTPS port; 0 means 443.")
 }
 
+// defaultGatewayPodSelector selects the Envoy proxy pods of the default
+// Gateway envoy-gateway-system/tenants by the labels Envoy Gateway sets.
+var defaultGatewayPodSelector = labels.SelectorFromSet(
+	workload.GatewayProxyLabels(workload.DefaultGatewayNamespace, workload.DefaultGatewayName)).String()
+
 // headscaleDuration is the syntax `headscale apikeys create --expiration`
 // accepts (Prometheus model durations).
 var headscaleDuration = regexp.MustCompile(`^([0-9]+(ms|s|m|h|d|w|y))+$`)
@@ -138,10 +155,29 @@ func selector(flagName, value string) (map[string]string, error) {
 	return set, nil
 }
 
+// routeGateway validates --gateway and --gateway-listener.
+func (o instanceOptions) routeGateway() (workload.GatewayRef, error) {
+	namespace, name, found := strings.Cut(o.gatewayRef, "/")
+	if !found {
+		return workload.GatewayRef{}, fmt.Errorf("--gateway %q must be <namespace>/<name>", o.gatewayRef)
+	}
+
+	ref := workload.GatewayRef{Namespace: namespace, Name: name, Listener: o.gatewayListener}
+	if err := ref.Validate(); err != nil {
+		return workload.GatewayRef{}, fmt.Errorf("--gateway/--gateway-listener: %w", err)
+	}
+
+	return ref, nil
+}
+
 // instanceConfig validates the instance flags.
 func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.InstanceConfig, error) {
 	if err := naming.ValidateBaseDomain(o.baseDomain); err != nil {
 		return controller.InstanceConfig{}, fmt.Errorf("--base-domain: %w", err)
+	}
+
+	if o.image == "" {
+		return controller.InstanceConfig{}, errors.New("--headscale-image is required (a digest-pinned headscale image built with the HTTP /api/v1)")
 	}
 
 	if err := workload.ValidateImage(o.image); err != nil {
@@ -274,7 +310,38 @@ func newScheme() (*runtime.Scheme, error) {
 		return nil, fmt.Errorf("register tenancy types: %w", err)
 	}
 
+	if err := gatewayv1.Install(scheme); err != nil {
+		return nil, fmt.Errorf("register gateway API types: %w", err)
+	}
+
 	return scheme, nil
+}
+
+// gatewayAPIInstalled reports whether the API server serves HTTPRoute in
+// gateway.networking.k8s.io/v1. A missing group is not an error: the
+// operator still starts and RouteReady reports GatewayAPIUnavailable.
+func gatewayAPIInstalled(cfg *rest.Config) (bool, error) {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		return false, fmt.Errorf("create discovery client: %w", err)
+	}
+
+	resources, err := dc.ServerResourcesForGroupVersion(gatewayv1.GroupVersion.String())
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("discover %s: %w", gatewayv1.GroupVersion, err)
+	}
+
+	for _, r := range resources.APIResources {
+		if r.Kind == controller.HTTPRouteGroupKind.Kind {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func start(opts options) error {
@@ -289,11 +356,35 @@ func start(opts options) error {
 		return err
 	}
 
+	gateway, err := opts.instance.routeGateway()
+	if err != nil {
+		return err
+	}
+
+	restConfig := ctrl.GetConfigOrDie()
+
+	watchRoutes, err := gatewayAPIInstalled(restConfig)
+	if err != nil {
+		return err
+	}
+
 	// Only objects the operator labels are cached; the reconciler reads
 	// namespaces and NetworkPolicies it may not own through the API reader.
 	managed := labels.SelectorFromSet(labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue})
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.Namespace{}:           {Label: managed},
+		&networkingv1.NetworkPolicy{}: {Label: managed},
+		&appsv1.Deployment{}:          {Label: managed},
+	}
+	if watchRoutes {
+		byObject[&gatewayv1.HTTPRoute{}] = cache.ByObject{Label: managed}
+	} else {
+		ctrl.Log.WithName("setup").Info("Gateway API not installed; HTTPRoutes are not watched and RouteReady reports GatewayAPIUnavailable",
+			"groupVersion", gatewayv1.GroupVersion.String())
+	}
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsserver.Options{BindAddress: opts.metricsAddr},
 		HealthProbeBindAddress:        opts.probeAddr,
@@ -301,13 +392,7 @@ func start(opts options) error {
 		LeaderElectionID:              leaderElectionID,
 		LeaderElectionNamespace:       opts.namespace,
 		LeaderElectionReleaseOnCancel: true,
-		Cache: cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Namespace{}:           {Label: managed},
-				&networkingv1.NetworkPolicy{}: {Label: managed},
-				&appsv1.Deployment{}:          {Label: managed},
-			},
-		},
+		Cache:                         cache.Options{ByObject: byObject},
 	})
 	if err != nil {
 		return fmt.Errorf("create manager: %w", err)
@@ -338,6 +423,8 @@ func start(opts options) error {
 		MaxConcurrentReconciles: opts.maxConcurrentReconciles,
 		Instance:                instance,
 		Executor:                executor,
+		RouteGateway:            gateway,
+		WatchRoutes:             watchRoutes,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up tenant controller: %w", err)
@@ -353,7 +440,8 @@ func start(opts options) error {
 
 	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace,
 		"pool", allocator.Pool().Fingerprint(), "postgresAdminSecret", adminSecret.String(),
-		"baseDomain", instance.BaseDomain, "headscaleImage", instance.Image)
+		"baseDomain", instance.BaseDomain, "headscaleImage", instance.Image,
+		"gateway", gateway.String(), "watchRoutes", watchRoutes)
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		return fmt.Errorf("run manager: %w", err)

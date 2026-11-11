@@ -14,7 +14,9 @@ import (
 	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
 )
 
-const testImage = "ghcr.io/juanfont/headscale:0.29.7@sha256:11f81665e842809db9fe3006a38c56a66e968baa5abd4bac498e86445572b970"
+// testImage has the shape of the image the e2e harness builds from this
+// tree; the digest is not a real image.
+const testImage = "localhost/headscale-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 func alphaParams(t *testing.T) Params {
 	t.Helper()
@@ -43,7 +45,7 @@ func TestValidateImage(t *testing.T) {
 	require.NoError(t, ValidateImage("registry.local:5000/headscale@sha256:"+strings.Repeat("a", 64)))
 
 	for _, bad := range []string{
-		"ghcr.io/juanfont/headscale:0.29.7",
+		"localhost/headscale-dev:latest",
 		"ghcr.io/juanfont/headscale:latest",
 		"ghcr.io/juanfont/headscale@sha256:abc",
 		"ghcr.io/juanfont/headscale@sha256:" + strings.Repeat("A", 64),
@@ -198,6 +200,10 @@ func TestNetworkPolicies(t *testing.T) {
 	httpRules := byName[PolicyAllowHTTP].Spec.Ingress
 	require.Len(t, httpRules, 2)
 	require.Equal(t, "envoy-gateway-system", httpRules[0].From[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"])
+	require.Equal(t, map[string]string{
+		"gateway.envoyproxy.io/owning-gateway-name":      "tenants",
+		"gateway.envoyproxy.io/owning-gateway-namespace": "envoy-gateway-system",
+	}, httpRules[0].From[0].PodSelector.MatchLabels, "only the shared Gateway's Envoy proxy pods")
 	require.Equal(t, "controlplane-system", httpRules[1].From[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"])
 	require.Equal(t, "controlplane-operator", httpRules[1].From[0].PodSelector.MatchLabels["app.kubernetes.io/name"])
 

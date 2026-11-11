@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/fakeheadscale"
@@ -24,10 +25,14 @@ import (
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
+// testHeadscaleImage has the shape of the image the e2e harness builds
+// from this tree; the digest is not a real image.
+const testHeadscaleImage = "localhost/headscale-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 // testInstanceConfig is a valid instance configuration for tests.
 func testInstanceConfig() InstanceConfig {
 	return InstanceConfig{
-		Image:                DefaultHeadscaleImage,
+		Image:                testHeadscaleImage,
 		Network:              workload.DefaultNetworkConfig("controlplane-system"),
 		APIKeyExpiration:     DefaultAPIKeyExpiration,
 		PreAuthKeyExpiration: DefaultPreAuthKeyExpiration,
@@ -150,10 +155,17 @@ func markPodReady(p *corev1.Pod) {
 
 // kubeletInterceptor makes the fake client behave as if a Deployment
 // controller and kubelet ran: a created Deployment is immediately
-// available with one Ready pod.
+// available with one Ready pod. It also behaves as the Gateway
+// controller (gatewayInterceptor).
 func kubeletInterceptor() interceptor.Funcs {
 	return interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if route, ok := obj.(*gatewayv1.HTTPRoute); ok {
+				markRouteAccepted(route)
+
+				return c.Create(ctx, route, opts...)
+			}
+
 			d, ok := obj.(*appsv1.Deployment)
 			if !ok {
 				return c.Create(ctx, obj, opts...)

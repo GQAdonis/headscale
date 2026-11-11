@@ -1,5 +1,11 @@
 # deploy/overlays/dev: the operator (deploy/base) plus a single-instance
-# Postgres for tenant databases (decision 3a, dev only).
+# Postgres for tenant databases (decision 3a, dev only) and the shared
+# tenant Gateway with a self-signed CA issuer (route-tenant-hostnames).
+#
+# Cluster prerequisites, installed first at the pinned versions in
+# deploy/components/gateway/README.md: cert-manager, then Envoy Gateway
+# (which brings the Gateway API CRDs). Without their CRDs this overlay
+# does not apply.
 #
 # No Secret data is committed. After applying this overlay, run
 #   controlplane/hack/dev-secrets.sh
@@ -7,8 +13,23 @@
 #   controlplane-system/postgres-admin       (read by the operator)
 #   controlplane-postgres/postgres-superuser (read by the StatefulSet)
 # The Postgres pod waits in CreateContainerConfigError until then.
+#
+# headscale image: operator-config.yaml sets a PLACEHOLDER that is not a
+# digest, so the operator refuses to start (by design) until it is replaced
+# with the image built from this tree, e.g. by the e2e harness (change 6):
+#   build localhost/headscale-dev:e2e from the repository root (change 6
+#   chooses the recipe, e.g. `nix build .#headscale-docker`), push or import
+#   it into the k3d cluster mtcp-e2e and read its manifest digest,
+#   then set headscale-image=localhost/headscale-dev@sha256:<digest> with a
+#   patch of ConfigMap controlplane-operator-config in a kustomization layered
+#   on this one, and restart the operator Deployment.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../base
   - postgres
+components:
+  - ../../components/gateway
+  - ../../components/gateway-issuer-dev
+patches:
+  - path: operator-config.yaml

@@ -30,11 +30,13 @@ import (
 )
 
 // Default instance settings; cmd/operator exposes each as a flag.
+//
+// There is deliberately no default headscale image (operator decision
+// 2026-11-11): gen/client/v1 targets the HTTP /api/v1 that is unreleased
+// (CHANGELOG 0.30.0), and every published image up to 0.29.x serves the
+// older gRPC-gateway REST API instead. --headscale-image is required and
+// must be pinned by digest; the e2e harness builds the image from this tree.
 const (
-	// DefaultHeadscaleImage is the latest headscale release (CHANGELOG
-	// 0.29.7, 2026-10-30) pinned by its multi-arch index digest, resolved
-	// from ghcr.io on 2026-11-11.
-	DefaultHeadscaleImage = "ghcr.io/juanfont/headscale:0.29.7@sha256:11f81665e842809db9fe3006a38c56a66e968baa5abd4bac498e86445572b970"
 	// DefaultAPIKeyExpiration is passed to `headscale apikeys create
 	// --expiration` (headscale's own default).
 	DefaultAPIKeyExpiration = "90d"

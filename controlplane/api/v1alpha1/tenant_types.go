@@ -30,6 +30,10 @@ const (
 	// ConditionPreAuthKeyReady reports that the tenant user exists and
 	// Secret tenant-preauth holds a pre-auth key the instance knows.
 	ConditionPreAuthKeyReady = "PreAuthKeyReady"
+	// ConditionRouteReady reports that HTTPRoute headscale in the tenant
+	// namespace routes <name>.<base-domain> to the tenant Service and that
+	// the shared Gateway has accepted it with all references resolved.
+	ConditionRouteReady = "RouteReady"
 	// ConditionDeleting is set when deletion has been requested. It is always
 	// False in this release, with reason DeletionNotSupported.
 	ConditionDeleting = "Deleting"
@@ -91,6 +95,20 @@ const (
 	// ReasonPreAuthKeyFailed means the instance refused to create the
 	// tenant user or pre-auth key.
 	ReasonPreAuthKeyFailed = "PreAuthKeyFailed"
+)
+
+// Reasons reported on RouteReady.
+const (
+	// ReasonGatewayAPIUnavailable means the Gateway API CRDs (HTTPRoute
+	// gateway.networking.k8s.io/v1) are not installed. Install them (the
+	// Envoy Gateway Helm chart ships them) and the stage retries.
+	ReasonGatewayAPIUnavailable = "GatewayAPIUnavailable"
+	// ReasonRouteProgressing means the route exists but the Gateway has not
+	// reported on it yet (no Gateway controller, or not processed yet).
+	ReasonRouteProgressing = "RouteProgressing"
+	// ReasonRouteNotAccepted means the Gateway reported Accepted=False or
+	// ResolvedRefs=False for the route; the message carries its reason.
+	ReasonRouteNotAccepted = "RouteNotAccepted"
 )
 
 // DeletionGuardFinalizer holds every Tenant: deletion is unsupported in this
