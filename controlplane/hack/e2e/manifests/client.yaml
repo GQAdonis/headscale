@@ -1,0 +1,54 @@
+# One tailscale client (template; run.sh substitutes __NAME__, __TENANT__,
+# __SECRET__ and __TAILSCALE_IMAGE__). Userspace networking, DERP only
+# (TS_DEBUG_ALWAYS_USE_DERP=1, spec "Harness topology and bring-up"), the
+# dev CA trusted through SSL_CERT_FILE, state in the pod (TS_KUBE_SECRET
+# empty). The pre-auth key comes from Secret __SECRET__, which run.sh
+# creates from a private temp file and deletes after the node registered.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: __NAME__
+  namespace: e2e-clients
+  labels:
+    app.kubernetes.io/name: e2e-tailscale
+    e2e.know-me.tools/tenant: __TENANT__
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: tailscale
+      image: __TAILSCALE_IMAGE__
+      env:
+        - name: TS_USERSPACE
+          value: "true"
+        - name: TS_KUBE_SECRET
+          value: ""
+        - name: TS_STATE_DIR
+          value: /var/lib/tailscale
+        - name: TS_SOCKET
+          value: /tmp/tailscaled.sock
+        - name: TS_HOSTNAME
+          value: __NAME__
+        - name: TS_EXTRA_ARGS
+          value: --login-server=https://__TENANT__.know-me.tools
+        - name: TS_AUTHKEY
+          valueFrom:
+            secretKeyRef:
+              name: __SECRET__
+              key: authkey
+        - name: TS_DEBUG_ALWAYS_USE_DERP
+          value: "1"
+        - name: SSL_CERT_FILE
+          value: /etc/e2e-ca/ca.crt
+      volumeMounts:
+        - name: state
+          mountPath: /var/lib/tailscale
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+  volumes:
+    - name: state
+      emptyDir: {}
+    - name: ca
+      configMap:
+        name: e2e-ca

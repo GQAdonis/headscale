@@ -1,0 +1,10 @@
+# The two tenants of the isolation topology (spec "Harness topology").
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: alpha
+---
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: bravo

@@ -1,0 +1,59 @@
+# Harness namespaces and the toolbox pod (applied by run.sh).
+#
+# e2e-harness  the toolbox (curl) the harness execs into for HTTPS calls
+#              through the Gateway, metrics scrapes and the derper probe.
+#              Labelled as a metrics scraper so tenant instances admit it on
+#              :9090 (operator flag --monitoring-namespace-selector), exactly
+#              like a Prometheus namespace would be.
+# e2e-clients  the tailscale client pods: devices outside any tenant
+#              namespace.
+#
+# Nothing secret is committed: the dev CA (public certificate only) is put
+# into ConfigMap e2e-ca at run time; credentials reach the toolbox only on
+# stdin of a single exec (curl -K -), never as files or argv.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-harness
+  labels:
+    app.kubernetes.io/part-of: mtcp-e2e
+    tenancy.know-me.tools/metrics-scraper: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-clients
+  labels:
+    app.kubernetes.io/part-of: mtcp-e2e
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: toolbox
+  namespace: e2e-harness
+  labels:
+    app.kubernetes.io/name: e2e-toolbox
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Always
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: toolbox
+      image: __CURL_IMAGE__
+      command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+  volumes:
+    - name: ca
+      configMap:
+        name: e2e-ca

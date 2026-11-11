@@ -1,0 +1,46 @@
+# SC-6 probe device (template; __NAME__, __SECRET__, __TAILSCALE_IMAGE__).
+# Runs tailscaled only; run.sh execs `tailscale up --login-server
+# https://bravo.know-me.tools --auth-key=file:/etc/e2e-key/authkey`, so
+# the key is read from the mounted Secret and never appears on argv. The
+# exit status of `tailscale up` is the observation.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: __NAME__
+  namespace: e2e-clients
+  labels:
+    app.kubernetes.io/name: e2e-sc6-probe
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: tailscale
+      image: __TAILSCALE_IMAGE__
+      command:
+        - tailscaled
+        - --tun=userspace-networking
+        - --statedir=/var/lib/tailscale
+        - --socket=/tmp/tailscaled.sock
+      env:
+        - name: TS_DEBUG_ALWAYS_USE_DERP
+          value: "1"
+        - name: SSL_CERT_FILE
+          value: /etc/e2e-ca/ca.crt
+      volumeMounts:
+        - name: state
+          mountPath: /var/lib/tailscale
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+        - name: key
+          mountPath: /etc/e2e-key
+          readOnly: true
+  volumes:
+    - name: state
+      emptyDir: {}
+    - name: ca
+      configMap:
+        name: e2e-ca
+    - name: key
+      secret:
+        secretName: __SECRET__

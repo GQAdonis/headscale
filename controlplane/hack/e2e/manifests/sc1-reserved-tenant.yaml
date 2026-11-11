@@ -1,0 +1,6 @@
+# SC-1 negative control: a reserved name must be rejected at admission
+# (CEL rule on the Tenant CRD) and never become a Tenant.
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: derp

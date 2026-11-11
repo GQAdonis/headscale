@@ -1,0 +1,5 @@
+{"items": [
+  {"metadata": {"name": "sc8-1"}, "status": {"ipv4Prefix": "100.64.12.0/22", "ipv6Prefix": "fd7a:115c:a1e0:3::/64"}},
+  {"metadata": {"name": "sc8-2"}, "status": {"ipv4Prefix": "100.64.12.0/22", "ipv6Prefix": "fd7a:115c:a1e0:4::/64"}},
+  {"metadata": {"name": "sc8-3"}, "status": {"ipv4Prefix": "100.64.16.0/22", "ipv6Prefix": "fd7a:115c:a1e0:5::/64"}}
+]}
