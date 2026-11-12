@@ -68,13 +68,13 @@ spec:
             - -home=blank
             - -verify-client-url=http://controlplane-verify.controlplane-system.svc:8081/verify
             - -verify-client-url-fail-open=false
-            # Accept rate limit on the DERP listener (security review 6.4,
-            # H2): at most 100 new connections per second with a burst of
-            # 200, so a connection flood cannot turn into an unbounded
-            # stream of /verify calls. Flags of tailscale.com/cmd/derper at
-            # the version pinned in the root go.mod.
-            - -accept-connection-limit=100
-            - -accept-connection-burst=200
+            # Deliberately NO -accept-connection-limit/-accept-connection-burst.
+            # At the pinned tailscale.com/cmd/derper, the rate-limited
+            # listener returns a non-temporary error once the limit is hit,
+            # http.Server.Serve returns it and derper exits via log.Fatal, so
+            # a flood would crash the shared relay for every tenant (boundary
+            # run 2026-11-12, SEC-6). Flood bounds live in the operator's
+            # /verify instead (global in-flight cap, per-source rate limit).
           ports:
             - name: https
               containerPort: 8443

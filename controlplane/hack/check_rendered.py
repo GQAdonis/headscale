@@ -12,7 +12,9 @@
 - Shared derper (shared-derp-verify-fanout): a container running derper with
   -verify-client-url must also set -verify-client-url-fail-open=false and
   must not set -verify-clients (local tailscaled verification), and must set
-  -accept-connection-limit and -accept-connection-burst (review 6.4, H2).
+  no -accept-connection-limit/-accept-connection-burst: the pinned derper
+  exits when its accept limit trips (boundary run SEC-6); bounds live in the
+  operator /verify (review 6.4, H2).
 - Security review 6.4:
   * B1: ClusterRole controlplane-operator grants nothing on secrets,
     configmaps, services, persistentvolumeclaims, pods or pods/exec, and only
@@ -123,8 +125,8 @@ def derper_violations(kind, name, doc):
         if any(a == "-verify-clients" or a.startswith("-verify-clients=") for a in args):
             problems.append(f"{kind}/{name}: derper must not set -verify-clients (no local tailscaled)")
         for flag in DERPER_ACCEPT_LIMITS:
-            if not any(a.startswith(flag) for a in args):
-                problems.append(f"{kind}/{name}: derper must set {flag}<n> (accept rate limit)")
+            if any(a.startswith(flag) for a in args):
+                problems.append(f"{kind}/{name}: derper must not set {flag}<n>: the pinned derper exits (log.Fatal) when the accept limit trips")
     return problems
 
 

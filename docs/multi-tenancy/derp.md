@@ -64,7 +64,7 @@ or gets a non-200 answer or `Allow:false`, it refuses the client; it never falls
 | `--verify-cache-size`          | `10000` | Maximum cached admits.                                                      |
 
 Cached admits are not rate-limited. The limits cap what an unauthenticated flood of unknown keys can cost the operator;
-the deployment adds an accept limit on the derper, two operator replicas, a PodDisruptionBudget and a 512Mi memory limit.
+the deployment adds two operator replicas, a PodDisruptionBudget and a 512Mi memory limit. The derper itself runs without its accept-rate flags: at the pinned tailscale version they make derper exit when the limit trips, which would turn a flood into a relay outage.
 
 !!! warning "Clients behind one NAT share a rate limit"
 

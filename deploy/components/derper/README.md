@@ -34,9 +34,12 @@ deny. Admits are cached per node key for 10 s; denies never. The derper's own
 call times out after 5 s, and it refuses the client on a transport error
 (`-verify-client-url-fail-open=false`), on any non-200 and on `Allow:false`.
 
-Bounds (security review 6.4, H2): the derper accepts at most 100 new
-connections per second (burst 200; `-accept-connection-limit`,
-`-accept-connection-burst`). The operator runs at most 64 fan-outs at once
+Bounds (security review 6.4, H2): the derper runs WITHOUT
+`-accept-connection-limit`/`-accept-connection-burst`. At the pinned
+tailscale.com version its rate-limited listener returns a non-temporary
+error when the limit trips and derper exits (`log.Fatal`), so a flood would
+take the shared relay down for every tenant (observed in the boundary run,
+SEC-6). The operator runs at most 64 fan-outs at once
 and denies anything beyond that immediately
 (`controlplane_verify_decisions_total{decision="deny",reason="overloaded"}`),
 and allows 2 decisions per second per client address, burst 10
