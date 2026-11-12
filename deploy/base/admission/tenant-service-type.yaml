@@ -1,0 +1,47 @@
+# Tenant Service shape (re-review 6.6, NM2).
+#
+# ClusterRole controlplane-tenant-workload, bound to the operator in every
+# tenant namespace, grants services create/update. RBAC cannot restrict the
+# Service spec, so a compromised operator (or anyone else with Service
+# writes in a tenant namespace) could create a LoadBalancer or NodePort
+# Service exposing headscale's metrics port (:9090) outside the cluster, an
+# ExternalName Service, or set spec.externalIPs to intercept traffic for
+# arbitrary IPs (CVE-2020-8554 class). This policy allows only plain
+# ClusterIP Services (headless included) without externalIPs in namespaces
+# carrying the tenant label, which only the operator can set
+# (tenant-namespace-identity). The operator's headscale Service is
+# ClusterIP (internal/workload/workload.go).
+#
+# spec.type is defaulted to ClusterIP before validating admission runs, so
+# a Service that omits it is accepted.
+#
+# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30+). failurePolicy Fail.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-service-type
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+    namespaceSelector:
+      matchExpressions:
+        - key: tenancy.know-me.tools/tenant
+          operator: Exists
+  validations:
+    - expression: "has(object.spec.type) && object.spec.type == 'ClusterIP' && !has(object.spec.externalIPs)"
+      message: "services in tenant namespaces must be type ClusterIP without externalIPs"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-service-type
+spec:
+  policyName: tenant-service-type
+  validationActions: ["Deny"]

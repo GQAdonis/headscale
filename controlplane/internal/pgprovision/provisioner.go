@@ -88,11 +88,15 @@ func New(admin AdminConfig, opts ...Option) *Provisioner {
 // to connect. The database is created from template0 and stamped with
 // ownerUID (the Tenant UID).
 //
-// Order matters (security review 6.4, M4): an existing database stamped
-// with another UID is refused with ErrForeignDatabase before the role is
-// touched, so a reused tenant name cannot reset the previous owner's role
-// password. A role that does not exist yet is created only if the server's
-// connection budget has room for it (ErrCapacity).
+// Order matters (security review 6.4, M4; re-review 6.6, NM1): the role
+// and database are looked up and attributed to ownerUID (checkOwnership)
+// before anything is modified, so a reused tenant name cannot reset the
+// previous owner's role password; refusals are ErrForeignDatabase. A new
+// role is created and stamped with ownerUID in one transaction, and only
+// if the server's connection budget has room for it (ErrCapacity). The
+// database is created and then stamped; if that is interrupted, the next
+// Ensure accepts the unstamped database because its owner role carries
+// ownerUID, and stamps it.
 //
 // It is idempotent: on an existing role it re-asserts the attributes, the
 // connection limit and the password; on an existing database it re-asserts
@@ -139,11 +143,17 @@ func (p *Provisioner) Ensure(ctx context.Context, name, password, ownerUID strin
 		return scrub("ensure database "+name, err)
 	}
 
-	if err := checkOwner(db, name, ownerUID); err != nil {
+	role, err := lookupRole(ctx, c, name)
+	if err != nil {
+		return scrub("ensure role "+name, err)
+	}
+
+	if err := checkOwnership(role, db, name, ownerUID); err != nil {
 		return err
 	}
 
-	if err := ensureRole(ctx, c, name, ident, verifier, p.connectionLimit); err != nil {
+	spec := roleSpec{name: name, ident: ident, verifier: verifier, limit: p.connectionLimit, ownerUID: ownerUID}
+	if err := ensureRole(ctx, c, role, spec); err != nil {
 		return scrub("ensure role "+name, err)
 	}
 
@@ -179,6 +189,7 @@ type roleInfo struct {
 	exists         bool
 	extraPrivilege bool
 	connLimit      int
+	comment        string
 }
 
 func lookupRole(ctx context.Context, c conn, name string) (roleInfo, error) {
@@ -186,10 +197,11 @@ func lookupRole(ctx context.Context, c conn, name string) (roleInfo, error) {
 
 	err := c.QueryRow(ctx,
 		`SELECT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolcanlogin),
-		        rolconnlimit
+		        rolconnlimit,
+		        COALESCE(pg_catalog.shobj_description(oid, 'pg_authid'), '')
 		   FROM pg_catalog.pg_roles WHERE rolname = $1`,
 		name,
-	).Scan(&info.extraPrivilege, &info.connLimit)
+	).Scan(&info.extraPrivilege, &info.connLimit, &info.comment)
 
 	switch {
 	case isNoRows(err):
@@ -203,60 +215,119 @@ func lookupRole(ctx context.Context, c conn, name string) (roleInfo, error) {
 	return info, nil
 }
 
-// ensureRole creates the role or re-asserts its attributes, connection
-// limit and password. The verifier is passed as a parameter in
-// simple-protocol mode, so pgx quotes it as a literal client side; DDL
-// cannot take bind parameters. limit is a validated integer formatted with
-// %d, never user text.
-func ensureRole(ctx context.Context, c conn, name, ident, verifier string, limit int) error {
-	role, err := lookupRole(ctx, c, name)
-	if err != nil {
-		return err
-	}
+// roleSpec is the desired state of a tenant role.
+type roleSpec struct {
+	name     string
+	ident    string // name, quoted as an identifier
+	verifier string // SCRAM verifier, never the password
+	limit    int
+	ownerUID string
+}
 
+// ensureRole creates the role (stamped with the owner UID in the same
+// transaction) or re-asserts its stamp, attributes, connection limit and
+// password. role is the lookup checkOwnership accepted. The verifier is
+// passed as a parameter in simple-protocol mode, so pgx quotes it as a
+// literal client side; DDL cannot take bind parameters. limit is a
+// validated integer formatted with %d, never user text.
+func ensureRole(ctx context.Context, c conn, role roleInfo, spec roleSpec) error {
 	if !role.exists {
-		if err := checkCapacity(ctx, c, limit); err != nil {
+		if err := checkCapacity(ctx, c, spec.limit); err != nil {
 			return err
 		}
 
-		_, err := c.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", ident, roleAttributes, limit),
-			queryExecModeSimple, verifier)
-		if err == nil {
-			return nil
+		created, err := createStampedRole(ctx, c, spec)
+		if err != nil || created {
+			return err
 		}
 
-		if !hasSQLState(err, sqlStateDuplicateObject) {
-			return fmt.Errorf("create role: %w", err)
+		// Created concurrently: only a creator stamping the same UID wins.
+		if role, err = lookupRole(ctx, c, spec.name); err != nil {
+			return err
 		}
-		// Created concurrently: fall through and assert everything.
-		role = roleInfo{exists: true, extraPrivilege: true, connLimit: -1}
+
+		if role.comment != OwnerComment(spec.ownerUID) {
+			return fmt.Errorf("%w: role %s was created concurrently without stamp %s",
+				ErrForeignDatabase, spec.name, OwnerComment(spec.ownerUID))
+		}
+	}
+
+	// An unstamped role is accepted only next to a database stamped with
+	// this UID (checkOwnership); bind it to the Tenant now.
+	if role.comment == "" {
+		if err := stampRole(ctx, c, spec.ident, spec.ownerUID); err != nil {
+			return err
+		}
 	}
 
 	if role.extraPrivilege {
-		if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" WITH "+roleAttributes); err != nil {
+		if _, err := c.Exec(ctx, "ALTER ROLE "+spec.ident+" WITH "+roleAttributes); err != nil {
 			return fmt.Errorf("reset role attributes: %w", err)
 		}
 	}
 
-	if role.connLimit != limit {
-		if _, err := c.Exec(ctx, fmt.Sprintf("ALTER ROLE %s WITH CONNECTION LIMIT %d", ident, limit)); err != nil {
+	if role.connLimit != spec.limit {
+		if _, err := c.Exec(ctx, fmt.Sprintf("ALTER ROLE %s WITH CONNECTION LIMIT %d", spec.ident, spec.limit)); err != nil {
 			return fmt.Errorf("reset role connection limit: %w", err)
 		}
 	}
 
-	if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" WITH PASSWORD $1", queryExecModeSimple, verifier); err != nil {
+	if _, err := c.Exec(ctx, "ALTER ROLE "+spec.ident+" WITH PASSWORD $1", queryExecModeSimple, spec.verifier); err != nil {
 		return fmt.Errorf("set role password: %w", err)
 	}
 
 	return nil
 }
 
+// createStampedRole runs CREATE ROLE and COMMENT ON ROLE in one
+// transaction, so a role never exists without its owner stamp (NM1). It
+// reports created=false, err=nil when another creator won the race
+// (duplicate_object); the transaction is then rolled back.
+func createStampedRole(ctx context.Context, c conn, spec roleSpec) (created bool, err error) {
+	if _, err := c.Exec(ctx, "BEGIN"); err != nil {
+		return false, fmt.Errorf("begin create role: %w", err)
+	}
+
+	defer func() {
+		if created {
+			return
+		}
+
+		// A failed ROLLBACK leaves the connection unusable; the next
+		// statement on it fails and Ensure discards the connection, so the
+		// rollback error itself adds nothing.
+		_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+	}()
+
+	_, err = c.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", spec.ident, roleAttributes, spec.limit),
+		queryExecModeSimple, spec.verifier)
+
+	switch {
+	case hasSQLState(err, sqlStateDuplicateObject):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("create role: %w", err)
+	}
+
+	if err := stampRole(ctx, c, spec.ident, spec.ownerUID); err != nil {
+		return false, err
+	}
+
+	if _, err := c.Exec(ctx, "COMMIT"); err != nil {
+		return false, fmt.Errorf("commit create role: %w", err)
+	}
+
+	return true, nil
+}
+
 // ensureDatabase creates the database from template0 (never template1,
 // which a non-superuser could have planted objects in on PostgreSQL 14 and
-// older; security review 6.4, M2), owned by the role and stamped with
-// ownerUID, or re-asserts the owner of an existing database already
-// accepted by checkOwner. CREATE DATABASE has no IF NOT EXISTS, so the
-// catalog was checked first and a concurrent duplicate is re-checked.
+// older; security review 6.4, M2), owned by the role, and stamps it with
+// ownerUID; or, for an existing database accepted by checkOwnership, stamps
+// it if the stamp was lost (NM1) and re-asserts the owner. CREATE DATABASE
+// has no IF NOT EXISTS and cannot run in a transaction, so the catalog was
+// checked first and a concurrent duplicate is re-checked. It never changes
+// datallowconn (ALLOW_CONNECTIONS).
 func ensureDatabase(ctx context.Context, c conn, db databaseInfo, name, ident, ownerUID string) error {
 	if !db.exists {
 		_, err := c.Exec(ctx, "CREATE DATABASE "+ident+" OWNER "+ident+" TEMPLATE template0")
@@ -268,12 +339,20 @@ func ensureDatabase(ctx context.Context, c conn, db databaseInfo, name, ident, o
 			return fmt.Errorf("create database: %w", err)
 		}
 
-		// Created concurrently: whoever won must have stamped the same UID.
+		// Created concurrently: it must be attributable to this Tenant. The
+		// role is this Tenant's by now (ensureRole ran).
 		if db, err = lookupDatabase(ctx, c, name); err != nil {
 			return err
 		}
 
-		if err := checkOwner(db, name, ownerUID); err != nil {
+		ours := roleInfo{exists: true, comment: OwnerComment(ownerUID)}
+		if err := checkOwnership(ours, db, name, ownerUID); err != nil {
+			return err
+		}
+	}
+
+	if db.comment == "" {
+		if err := stampOwner(ctx, c, ident, ownerUID); err != nil {
 			return err
 		}
 	}

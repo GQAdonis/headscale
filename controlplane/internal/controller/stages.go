@@ -22,7 +22,10 @@ import (
 )
 
 // Pod Security Admission labels on tenant namespaces. Tenant workloads
-// (headscale) run non-root, so the restricted profile is enforced.
+// (headscale) run non-root, so the restricted profile is enforced. Admission
+// policy tenant-namespace-identity refuses any namespace write by the
+// operator without exactly these two values (re-review 6.6, NB1); keep them
+// in step with deploy/base/admission/tenant-namespace-identity.yaml.
 const (
 	labelPSAEnforce        = "pod-security.kubernetes.io/enforce"
 	labelPSAEnforceVersion = "pod-security.kubernetes.io/enforce-version"

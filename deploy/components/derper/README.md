@@ -46,6 +46,16 @@ neither is cached. Each admit is counted per admitting tenant in
 and a node key prefix, so an admit by an unexpected tenant is visible
 (review 6.4, M5).
 
+The per-source limit is keyed on the client address the derper sees
+(re-review 6.6, NL1). Clients behind one NAT or egress gateway share it: if
+more than about 10 of them reconnect at once (for example after a derper
+restart, see "Revocation bound"), the rest are denied with `rate_limited`
+and admitted on later retries at 2 per second, so a large site can take
+tens of seconds to reconnect fully. Watch
+`controlplane_verify_decisions_total{reason="rate_limited"}` after a restart;
+if large shared-address sites are expected, raise
+`--verify-per-source-burst` (and `--verify-per-source-rate`) on the operator.
+
 ## Revocation bound
 
 Admission is checked only when a client connects to the derper (security

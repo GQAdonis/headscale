@@ -23,6 +23,10 @@
     default-deny NetworkPolicy (empty podSelector, Ingress and Egress), the
     operator egress allow-lists, and an immutable controlplane-operator-config
     ConfigMap; H2: a PodDisruptionBudget and at least two replicas.
+- Re-review 6.6: when the operator Deployment is rendered, the policies
+  tenant-namespace-identity (incl. the PSA pin, NB1),
+  controlplane-operator-rolebinding-scope and tenant-service-type (NM2) are
+  rendered, each with a Deny binding (and, as above, unnamespaced).
 
 Usage: kustomize build deploy/base | check_rendered.py deploy/base
 """
@@ -129,6 +133,14 @@ FORBIDDEN_CLUSTER_RESOURCES = {"secrets", "configmaps", "services", "persistentv
 READ_ONLY_CLUSTER_RESOURCES = {"deployments", "networkpolicies", "httproutes"}
 READ_VERBS = {"get", "list", "watch"}
 CLUSTER_SCOPED_ADMISSION = ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+# Policies every render carrying the operator must include, each with its
+# binding: namespace identity and PSA pin (H1, NB1), RoleBinding scope (B1)
+# and tenant Service shape (re-review 6.6, NM2).
+REQUIRED_OPERATOR_POLICIES = (
+    "tenant-namespace-identity",
+    "controlplane-operator-rolebinding-scope",
+    "tenant-service-type",
+)
 
 
 def operator_clusterrole_violations(kind, name, doc):
@@ -188,6 +200,16 @@ def operator_namespace_violations(docs):
 
     if not any(d["metadata"]["name"] == OPERATOR for d in in_ns("PodDisruptionBudget")):
         problems.append(f"{namespace}: missing PodDisruptionBudget {OPERATOR} (H2)")
+
+    for kind in CLUSTER_SCOPED_ADMISSION:
+        rendered = {d["metadata"].get("name") for d in docs if d.get("kind") == kind}
+        for want in REQUIRED_OPERATOR_POLICIES:
+            if want not in rendered:
+                problems.append(f"missing {kind}/{want}")
+    for d in docs:
+        if d.get("kind") == "ValidatingAdmissionPolicyBinding" and d["metadata"].get("name") in REQUIRED_OPERATOR_POLICIES:
+            if "Deny" not in ((d.get("spec") or {}).get("validationActions") or []):
+                problems.append(f"ValidatingAdmissionPolicyBinding/{d['metadata']['name']}: must use validationActions Deny")
     return problems
 
 

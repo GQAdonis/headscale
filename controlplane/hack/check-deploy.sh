@@ -37,7 +37,7 @@ for d in "${entries[@]}"; do
 	case "$(basename "${d}")" in
 	base)
 		for want in 'name: tenant-namespace-identity' 'name: controlplane-operator-rolebinding-scope' \
-			'name: controlplane-tenant-workload'; do
+			'name: tenant-service-type' 'name: controlplane-tenant-workload'; do
 			if ! grep -qF -- "${want}" <<<"${rendered}"; then
 				echo "${d}: expected ${want}" >&2
 				exit 1

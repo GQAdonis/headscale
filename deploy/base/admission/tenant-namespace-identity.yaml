@@ -15,6 +15,14 @@
 #      ClusterRole keeps cluster-wide `namespaces patch` (RBAC cannot scope
 #      by name prefix), so without this it could strip pod-security labels
 #      from kube-system or default (security review 6.4, B1 residual).
+#   4. every namespace the operator creates or updates keeps Pod Security
+#      `enforce: restricted` and `enforce-version: latest`, exactly the
+#      values ensureNamespace writes (controller/stages.go namespaceLabels).
+#      The operator can patch tenant-* namespaces and write Deployments in
+#      them; without this it could relabel tenant-alpha `privileged`, run a
+#      privileged hostPath pod and read node credentials (re-review 6.6,
+#      NB1). Others' writes are not constrained here: cluster admins may
+#      still change these labels deliberately.
 # The operator is identified by its ServiceAccount username; installing it
 # under another namespace or ServiceAccount needs an overlay patching
 # variables.isOperator (and controlplane-operator-rolebinding-scope).
@@ -62,6 +70,17 @@ spec:
       reason: Forbidden
     - expression: "!variables.isOperator || object.metadata.name.startsWith('tenant-')"
       message: "the controlplane operator may only create or update tenant-* namespaces"
+      reason: Forbidden
+    # After rule 3 so a non-tenant namespace reports rule 3's message (the
+    # API server returns the first failed validation).
+    - expression: >-
+        !variables.isOperator ||
+        (has(object.metadata.labels) &&
+        'pod-security.kubernetes.io/enforce' in object.metadata.labels &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        'pod-security.kubernetes.io/enforce-version' in object.metadata.labels &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
+      message: "the controlplane operator must keep pod-security.kubernetes.io/enforce=restricted and enforce-version=latest on tenant namespaces"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

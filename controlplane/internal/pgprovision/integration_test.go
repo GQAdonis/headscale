@@ -437,3 +437,40 @@ func TestIntegration_ForeignUIDRefusedRoleUntouched(t *testing.T) {
 
 	require.NoError(t, New(s.admin).Ensure(ctx, "hs_reused", original, ownerUID("hs_reused")))
 }
+
+// Re-review 6.6 NM1: the role is stamped when created; a database whose
+// stamp was lost (interrupted between CREATE DATABASE and COMMENT) is
+// recovered because its owner role carries the UID; an unstamped role and
+// database (as left by an operator that did not stamp roles) are refused
+// until an operator stamps the role, after which the database is stamped.
+func TestIntegration_RoleStampRecoversUnstampedDatabase(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	password := GeneratePassword()
+	uid := ownerUID("hs_nm1")
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_nm1", password, uid))
+	require.Equal(t, 1, s.adminQueryInt(t,
+		`SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND shobj_description(oid, 'pg_authid') = $2`,
+		"hs_nm1", OwnerComment(uid)), "role stamped on create")
+
+	s.adminExec(t, "postgres", `COMMENT ON DATABASE hs_nm1 IS NULL`)
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_nm1", password, uid), "interrupted stamp is recovered")
+	require.Equal(t, 1, s.adminQueryInt(t,
+		`SELECT count(*) FROM pg_catalog.pg_database WHERE datname = $1 AND shobj_description(oid, 'pg_database') = $2`,
+		"hs_nm1", OwnerComment(uid)), "database re-stamped")
+
+	// Pre-stamp upgrade state: neither role nor database stamped.
+	s.adminExec(t, "postgres", `COMMENT ON DATABASE hs_nm1 IS NULL`, `COMMENT ON ROLE hs_nm1 IS NULL`)
+
+	err := New(s.admin).Ensure(ctx, "hs_nm1", GeneratePassword(), uid)
+	require.ErrorIs(t, err, ErrForeignDatabase)
+	require.NoError(t, s.ping(ctx, "hs_nm1", Password(password), "hs_nm1"), "the refused role keeps its password")
+
+	// Documented upgrade step: stamp the role by hand.
+	s.adminExec(t, "postgres", `COMMENT ON ROLE hs_nm1 IS '`+OwnerComment(uid)+`'`)
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_nm1", password, uid))
+	require.Equal(t, 1, s.adminQueryInt(t,
+		`SELECT count(*) FROM pg_catalog.pg_database WHERE datname = $1 AND shobj_description(oid, 'pg_database') = $2`,
+		"hs_nm1", OwnerComment(uid)))
+}

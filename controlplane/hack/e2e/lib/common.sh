@@ -193,6 +193,29 @@ run_with_timeout() {
 	RC=$?
 }
 
+# delete_tenant NAME: delete a Tenant the harness created (re-review 6.6,
+# NB2). The operator's deletion-guard finalizer is never removed by the
+# operator (deletion is unsupported), so a waiting delete never returns.
+# The delete is issued first, without waiting: once deletionTimestamp is
+# set the operator can no longer re-add the finalizer, which it would do
+# to a live Tenant between a finalizer patch and the delete. Then the
+# finalizer is dropped and the Tenant must be gone within 60s. Idempotent:
+# a missing Tenant succeeds. Namespace, database and other tenant
+# resources are left for the caller.
+delete_tenant() {
+	k get tenant "$1" >/dev/null 2>&1 || return 0
+	run_cmd -- kubectl --context "${KCTX}" delete tenant "$1" --ignore-not-found --wait=false
+	((RC == 0)) || return 1
+	run_cmd -- kubectl --context "${KCTX}" patch tenant "$1" --type=merge -p '{"metadata":{"finalizers":null}}'
+	if ((RC != 0)) && ! grep -q 'NotFound' "${ERR}"; then return 1; fi
+	poll 60 2 tenant_absent "$1"
+}
+
+# tenant_absent NAME: true when the Tenant no longer exists.
+tenant_absent() {
+	! k get tenant "$1" >/dev/null 2>&1
+}
+
 # k ARGS...: kubectl against the e2e cluster.
 k() { kubectl --context "${KCTX}" "$@"; }
 

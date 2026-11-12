@@ -15,6 +15,9 @@
 # (namespace identity policy), H2 (two replicas, PodDisruptionBudget, 512Mi)
 # and M7 (default-deny and egress allow-list in this namespace, metrics
 # ingress restricted, immutable generated operator ConfigMap).
+# Re-review 6.6: NB1 (namespace policy pins Pod Security restricted on
+# every namespace the operator writes) and NM2 (tenant-service-type: only
+# ClusterIP Services without externalIPs in tenant namespaces).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: controlplane-system
@@ -31,6 +34,7 @@ resources:
   - rbac/tenant-workload/role.yaml
   - admission/tenant-namespace-identity.yaml
   - admission/operator-rolebinding-scope.yaml
+  - admission/tenant-service-type.yaml
   - manager/deployment.yaml
   - manager/poddisruptionbudget.yaml
   - manager/service-metrics.yaml

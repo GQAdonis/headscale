@@ -7,12 +7,20 @@ import (
 	"regexp"
 )
 
-// Security review 6.4, M4 and H3: a tenant database is bound to the Tenant
-// object (by UID) that created it, and each tenant role holds a bounded
-// share of the server's connections.
+// Security review 6.4, M4 and H3: a tenant role and database are bound to
+// the Tenant object (by UID) that created them, and each tenant role holds
+// a bounded share of the server's connections.
+//
+// Re-review 6.6, NM1: CREATE DATABASE cannot run in a transaction, so the
+// database stamp can be lost if the operator is interrupted between CREATE
+// DATABASE and COMMENT ON DATABASE. The role is therefore stamped first, in
+// the same transaction that creates it, and an unstamped database is
+// accepted (and then stamped) only when it is owned by a role carrying this
+// Tenant's UID. See ownership rules in checkOwnership.
 
-// OwnerCommentPrefix starts the database comment that records the owning
-// Tenant UID: COMMENT ON DATABASE hs_<t> IS 'tenancy.know-me.tools/tenant-uid=<uid>'.
+// OwnerCommentPrefix starts the role and database comment that records the
+// owning Tenant UID:
+// COMMENT ON ROLE|DATABASE hs_<t> IS 'tenancy.know-me.tools/tenant-uid=<uid>'.
 const OwnerCommentPrefix = "tenancy.know-me.tools/tenant-uid="
 
 // Connection budget per tenant role (CONNECTION LIMIT).
@@ -30,10 +38,12 @@ const (
 // Errors for databases and roles the provisioner refuses to touch. Both are
 // permanent: only an operator action resolves them.
 var (
-	// ErrForeignDatabase means hs_<t> exists but is not stamped with this
-	// Tenant's UID (left over from a deleted Tenant of the same name, or
-	// created by someone else). The role is not modified.
-	ErrForeignDatabase = errors.New("database belongs to another tenant object")
+	// ErrForeignDatabase means role or database hs_<t> exists but is not
+	// provably this Tenant's (stamped with another UID, or unstamped in a
+	// way checkOwnership cannot attribute: left over from a deleted Tenant
+	// of the same name, created by someone else, or created by an operator
+	// version that did not stamp). Nothing is modified.
+	ErrForeignDatabase = errors.New("database or role belongs to another tenant object")
 	// ErrCapacity means creating one more tenant role would let tenant
 	// connection limits exceed the server's max_connections budget.
 	ErrCapacity = errors.New("postgres connection capacity exhausted")
@@ -101,14 +111,46 @@ func lookupDatabase(ctx context.Context, c conn, name string) (databaseInfo, err
 	return info, nil
 }
 
-// checkOwner refuses a database stamped with anything other than ownerUID,
-// including no stamp at all.
-func checkOwner(info databaseInfo, name, ownerUID string) error {
-	if !info.exists || info.comment == OwnerComment(ownerUID) {
-		return nil
+// checkOwnership decides, before anything is modified, whether role and
+// database name may be reconciled for ownerUID. want is OwnerComment(ownerUID).
+//
+//   - A role stamped with any other value is refused.
+//   - A database stamped with another value is refused.
+//   - A database stamped want is accepted; an unstamped role next to it is
+//     this Tenant's (created before roles were stamped) and is stamped by
+//     ensureRole.
+//   - An unstamped database is accepted only when it is owned by the role
+//     and the role is stamped want: the role is stamped in the transaction
+//     that creates it, so this is an interrupted create by this Tenant (or a
+//     pre-stamp database whose role an operator stamped by hand, see the
+//     upgrade notes in deploy/base/README.md). ensureDatabase then stamps it.
+//   - No database: an existing unstamped role is refused (it cannot be
+//     attributed to this Tenant, and reconciling it would reset its
+//     password).
+func checkOwnership(role roleInfo, db databaseInfo, name, ownerUID string) error {
+	want := OwnerComment(ownerUID)
+	roleOurs := role.exists && role.comment == want
+
+	if role.exists && role.comment != "" && !roleOurs {
+		return fmt.Errorf("%w: role %s is not stamped %s", ErrForeignDatabase, name, want)
 	}
 
-	return fmt.Errorf("%w: database %s is not stamped %s", ErrForeignDatabase, name, OwnerComment(ownerUID))
+	switch {
+	case !db.exists:
+		if role.exists && !roleOurs {
+			return fmt.Errorf("%w: role %s exists without stamp %s and has no database", ErrForeignDatabase, name, want)
+		}
+	case db.comment == want:
+	case db.comment == "":
+		if !roleOurs || db.owner != name {
+			return fmt.Errorf("%w: database %s is not stamped and is not owned by role %s stamped %s",
+				ErrForeignDatabase, name, name, want)
+		}
+	default:
+		return fmt.Errorf("%w: database %s is not stamped %s", ErrForeignDatabase, name, want)
+	}
+
+	return nil
 }
 
 // stampOwner records ownerUID on the database. COMMENT takes no bind
@@ -116,7 +158,16 @@ func checkOwner(info databaseInfo, name, ownerUID string) error {
 // client-side quoting (simple protocol), like the role password.
 func stampOwner(ctx context.Context, c conn, ident, ownerUID string) error {
 	if _, err := c.Exec(ctx, "COMMENT ON DATABASE "+ident+" IS $1", queryExecModeSimple, OwnerComment(ownerUID)); err != nil {
-		return fmt.Errorf("stamp owner uid: %w", err)
+		return fmt.Errorf("stamp database owner uid: %w", err)
+	}
+
+	return nil
+}
+
+// stampRole records ownerUID on the role, quoted like stampOwner.
+func stampRole(ctx context.Context, c conn, ident, ownerUID string) error {
+	if _, err := c.Exec(ctx, "COMMENT ON ROLE "+ident+" IS $1", queryExecModeSimple, OwnerComment(ownerUID)); err != nil {
+		return fmt.Errorf("stamp role owner uid: %w", err)
 	}
 
 	return nil

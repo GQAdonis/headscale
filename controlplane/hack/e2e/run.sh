@@ -477,6 +477,10 @@ run_scenario SC-3 "Bravo is populated" sc3
 run_scenario SC-4 "No cross-tenant netmap entries" sc4
 run_scenario SC-5 "No cross-tenant reachability" sc5
 run_scenario SC-6 "Credentials are tenant-bound" sc6
+# SEC-6's negative control judges verify deny counters as deltas from here
+# (re-review 6.6, NL4): bursts during bring-up and client joins are not
+# held against it.
+if [[ ${STOP} == false ]]; then sec6_baseline; fi
 run_scenario SC-7 "Shared derper relays only verified nodes" sc7
 run_scenario SC-8 "Concurrent creates get disjoint prefixes" sc8
 run_scenario SC-9 "State survives restart" sc9

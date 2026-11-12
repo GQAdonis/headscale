@@ -55,6 +55,7 @@ var securityManifests = []string{
 	"deploy/base/rbac/tenant-workload/role.yaml",
 	"deploy/base/admission/tenant-namespace-identity.yaml",
 	"deploy/base/admission/operator-rolebinding-scope.yaml",
+	"deploy/base/admission/tenant-service-type.yaml",
 	"deploy/components/gateway/route-hostname-policy.yaml",
 }
 
@@ -309,6 +310,43 @@ func TestNamespaceIdentityPolicy(t *testing.T) {
 		require.NoError(t, s.operator.Patch(ctx, patched, client.MergeFrom(ns)))
 	})
 
+	// Re-review 6.6 NB1: the operator may not weaken Pod Security on its
+	// own tenant namespace (privileged would let it run a hostPath pod
+	// through its Deployment writes).
+	t.Run("operator relabels its tenant namespace privileged", func(t *testing.T) {
+		ns := &corev1.Namespace{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-nsid"}, ns))
+
+		privileged := ns.DeepCopy()
+		privileged.Labels[labelPSAEnforce] = "privileged"
+		requireDenied(t, s.operator.Patch(ctx, privileged, client.MergeFrom(ns), client.DryRunAll),
+			"must keep pod-security.kubernetes.io/enforce=restricted")
+
+		removed := ns.DeepCopy()
+		delete(removed.Labels, labelPSAEnforce)
+		requireDenied(t, s.operator.Update(ctx, removed, client.DryRunAll),
+			"must keep pod-security.kubernetes.io/enforce=restricted")
+
+		pinned := ns.DeepCopy()
+		pinned.Labels[labelPSAEnforceVersion] = "v1.29"
+		requireDenied(t, s.operator.Patch(ctx, pinned, client.MergeFrom(ns), client.DryRunAll),
+			"must keep pod-security.kubernetes.io/enforce=restricted")
+
+		restricted := ns.DeepCopy()
+		restricted.Labels[labelPSAEnforce] = psaRestricted
+		restricted.Labels[labelPSAEnforceVersion] = psaLatest
+		restricted.Labels["team"] = "operator-again"
+		require.NoError(t, s.operator.Patch(ctx, restricted, client.MergeFrom(ns), client.DryRunAll),
+			"a patch keeping restricted/latest is allowed")
+	})
+
+	t.Run("operator creates a tenant namespace without restricted", func(t *testing.T) {
+		ns := tenantNamespace("tenant-nspriv", "nspriv", string(testTenantUID("nspriv")))
+		ns.Labels[labelPSAEnforce] = "baseline"
+		requireDenied(t, s.operator.Create(ctx, ns, client.DryRunAll),
+			"must keep pod-security.kubernetes.io/enforce=restricted")
+	})
+
 	t.Run("non-operator changes the uid or removes the label", func(t *testing.T) {
 		ns := &corev1.Namespace{}
 		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-nsid"}, ns))
@@ -380,6 +418,82 @@ func TestRoutePolicy_NamespaceMustMatchLabel(t *testing.T) {
 	otherGateway := testRoute("tenant-rpbravo", "rpbravo.know-me.tools")
 	otherGateway.Spec.ParentRefs[0].Name = "attacker"
 	requireDenied(t, s.admin.Create(ctx, otherGateway, client.DryRunAll), "Gateway envoy-gateway-system/tenants")
+
+	// Re-review 6.6 NL2: a mirror (or any) filter would copy decrypted
+	// /api/v1 traffic elsewhere, so filters are refused on rules and on
+	// backendRefs.
+	mirror := gatewayv1.HTTPRouteFilter{
+		Type: gatewayv1.HTTPRouteFilterRequestMirror,
+		RequestMirror: &gatewayv1.HTTPRequestMirrorFilter{
+			BackendRef: gatewayv1.BackendObjectReference{
+				Name:      "attacker",
+				Namespace: ptr.To(gatewayv1.Namespace("default")),
+				Port:      ptr.To(gatewayv1.PortNumber(80)),
+			},
+		},
+	}
+
+	ruleFilter := testRoute("tenant-rpbravo", "rpbravo.know-me.tools")
+	ruleFilter.Spec.Rules[0].Filters = []gatewayv1.HTTPRouteFilter{mirror}
+	requireDenied(t, s.admin.Create(ctx, ruleFilter, client.DryRunAll), "may not use filters")
+
+	backendFilter := testRoute("tenant-rpbravo", "rpbravo.know-me.tools")
+	backendFilter.Spec.Rules[0].BackendRefs[0].Filters = []gatewayv1.HTTPRouteFilter{mirror}
+	requireDenied(t, s.admin.Create(ctx, backendFilter, client.DryRunAll), "may not use filters")
+}
+
+// Re-review 6.6 NM2: in a tenant-labelled namespace only ClusterIP
+// Services without externalIPs are admitted, whoever writes them; the
+// operator's headscale Service shape passes.
+func TestServiceTypePolicy(t *testing.T) {
+	s := requireSecuritySuite(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.operator.Create(ctx, tenantNamespace("tenant-svcpol", "svcpol", string(testTenantUID("svcpol")))))
+
+	svc := func(mutate func(*corev1.ServiceSpec)) *corev1.Service {
+		out := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-svcpol", Name: "probe"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "probe"},
+				Ports:    []corev1.ServicePort{{Name: "http", Port: 8080}},
+			},
+		}
+		mutate(&out.Spec)
+
+		return out
+	}
+
+	const want = "must be type ClusterIP without externalIPs"
+
+	for name, mutate := range map[string]func(*corev1.ServiceSpec){
+		"LoadBalancer": func(sp *corev1.ServiceSpec) { sp.Type = corev1.ServiceTypeLoadBalancer },
+		"NodePort":     func(sp *corev1.ServiceSpec) { sp.Type = corev1.ServiceTypeNodePort },
+		"ExternalName": func(sp *corev1.ServiceSpec) {
+			sp.Type = corev1.ServiceTypeExternalName
+			sp.ExternalName = "attacker.example.com"
+			sp.Selector = nil
+		},
+		"ClusterIP with externalIPs": func(sp *corev1.ServiceSpec) {
+			sp.Type = corev1.ServiceTypeClusterIP
+			sp.ExternalIPs = []string{"198.51.100.7"}
+		},
+	} {
+		t.Run(name+" refused", func(t *testing.T) {
+			requireDenied(t, s.admin.Create(ctx, svc(mutate), client.DryRunAll), want)
+		})
+	}
+
+	t.Run("ClusterIP accepted", func(t *testing.T) {
+		require.NoError(t, s.admin.Create(ctx, svc(func(sp *corev1.ServiceSpec) { sp.Type = corev1.ServiceTypeClusterIP }), client.DryRunAll))
+		require.NoError(t, s.admin.Create(ctx, svc(func(*corev1.ServiceSpec) {}), client.DryRunAll), "type defaults to ClusterIP")
+	})
+
+	t.Run("outside tenant namespaces not constrained", func(t *testing.T) {
+		lb := svc(func(sp *corev1.ServiceSpec) { sp.Type = corev1.ServiceTypeLoadBalancer })
+		lb.Namespace = "default"
+		require.NoError(t, s.admin.Create(ctx, lb, client.DryRunAll))
+	})
 }
 
 // Review 6.4 B1 (boundary R6): as the operator ServiceAccount, writes

@@ -1,13 +1,15 @@
-# SEC-6 flood (template; __DERPFLOOD_IMAGE__): derpflood opens 300
-# concurrent DERP connections per wave to derp.know-me.tools, each with a
-# fresh node key that no tenant registered, so every one costs the shared
-# derper a /verify call to the operator. The harness judges the operator
-# (memory, restarts, overloaded/rate_limited counters) and a concurrent
-# alpha DERP ping, not derpflood's own summary.
+# SEC-6 flood (template; __NAME__, __WAVES__, __DERPFLOOD_IMAGE__):
+# derpflood opens 300 concurrent DERP connections per wave to
+# derp.know-me.tools, each with a fresh node key that no tenant registered,
+# so every one costs the shared derper a /verify call to the operator. The
+# harness runs several of these pods at once (each pod is its own client
+# address, the operator's per-source key; re-review 6.6, NM5) and judges the
+# operator (memory, restarts, overloaded and rate_limited counters) and a
+# fresh alpha client's DERP ping, not derpflood's own summary.
 apiVersion: v1
 kind: Pod
 metadata:
-  name: derpflood
+  name: __NAME__
   namespace: e2e-harness
   labels:
     app.kubernetes.io/name: e2e-derpflood
@@ -25,7 +27,7 @@ spec:
       args:
         - -url=https://derp.know-me.tools/derp
         - -n=300
-        - -waves=3
+        - -waves=__WAVES__
         - -hold=10s
         - -timeout=20s
       env:

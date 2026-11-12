@@ -14,6 +14,13 @@
 # tenancy.know-me.tools/admin-key-pending-expire, metric
 # controlplane_verify_tenant_admits_total{tenant}, deny reasons overloaded
 # and rate_limited, flag --tenant-db-connection-limit (default 8).
+#
+# Re-review 6.6 (.agent-team/findings/security/rereview-6.6.md): SEC-1
+# liveness and curl-exit checks (NM3), SEC-2 attribution and the tenant
+# PSA dry-run (NB1, NM3), SEC-5 single-database outage and forged stored
+# key (NH1, NM4), SEC-6 multi-source flood, fresh client and raised-limit
+# phase with per-pod deltas (NM5, NL4), SEC-7 finalizer-aware idempotent
+# restore and canary labelling (NB2, NL5).
 
 SA_OPERATOR="system:serviceaccount:controlplane-system:controlplane-operator"
 CGNAT=100.64.0.0/10
@@ -53,6 +60,41 @@ probe_http() {
 	fi
 	PROBE_CODE=$(tr -dc '0-9' <"${OUT}" | tail -c 3)
 	[[ -n ${PROBE_CODE} ]] || PROBE_CODE=000
+}
+
+# curl_refused_at_connect: after probe_http, true only when curl itself ran
+# and failed to connect: exit 7 (refused) or 28 (timed out), no HTTP code,
+# and curl's own "curl: (7)"/"curl: (28)" line on stderr (re-review 6.6,
+# NM3). A failed kubectl exec exits 1 with kubectl's error, a missing curl
+# 126/127, and neither passes.
+curl_refused_at_connect() {
+	[[ ${PROBE_CODE} == 000 ]] || return 1
+	case ${RC} in
+	7 | 28) grep -q "^curl: (${RC})" "${ERR}" ;;
+	*) return 1 ;;
+	esac
+}
+
+# curl_line: curl's own error line from the last command's stderr, if any.
+curl_line() { grep -m1 '^curl:' "${ERR}" 2>/dev/null | head -c 120 || true; }
+
+# probe_alive NAMESPACE POD URL [CURL_ARGS...]: prove that exec and curl
+# work in POD and that its policy admits a connection to URL (a target the
+# pod is allowed to reach). Passes on any HTTP answer, or on a curl error
+# that happens after the TCP connection (curl's own "curl: (N)" line, N not
+# 6 resolve, 7 refused or 28 timeout). Sets PROBE_CODE and RC.
+probe_alive() {
+	local ns=$1 pod=$2 url=$3
+	shift 3
+	run_cmd --timeout 30 -- kubectl --context "${KCTX}" -n "${ns}" exec "${pod}" -- \
+		curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 "$@" "${url}"
+	PROBE_CODE=$(tr -dc '0-9' <"${OUT}" | tail -c 3)
+	[[ -n ${PROBE_CODE} ]] || PROBE_CODE=000
+	[[ ${PROBE_CODE} != 000 ]] && return 0
+	case ${RC} in
+	0 | 6 | 7 | 28 | 124 | 126 | 127) return 1 ;;
+	*) grep -q "^curl: (${RC})" "${ERR}" ;;
+	esac
 }
 
 # psql_sql USER DB PASSWORD SQL: run SQL (not secret) as USER on DB inside
@@ -143,27 +185,49 @@ sec1() {
 	restore_push restore_sec1_pods
 	probe_pod sec1-bravo-debug tenant-bravo headscale tenancy.know-me.tools/tenant bravo || blocked=true
 	probe_pod sec1-client e2e-clients e2e-sec-probe e2e.know-me.tools/role probe || blocked=true
+	local pg_ip alive=true alive_obs="" target
+	pg_ip=$(svc_ip controlplane-postgres postgres)
+	[[ -n ${GATEWAY_IP:-} ]] || GATEWAY_IP=$(svc_ip envoy-gateway-system envoy-tenants)
 	if [[ ${blocked} == true ]]; then
 		part SEC-1 oracle BLOCKED "start probe pods in tenant-bravo and e2e-clients" "a probe pod did not run (see commands)"
+	elif [[ -z ${pg_ip} || -z ${GATEWAY_IP:-} ]]; then
+		part SEC-1 oracle BLOCKED "resolve the liveness targets" "controlplane-postgres/postgres '${pg_ip}', Gateway '${GATEWAY_IP:-}'"
 	else
+		# Liveness first (NM3): each probe pod must make a connection its
+		# policies allow, so a broken exec or curl cannot pass as "blocked".
+		# bravo's headscale labels admit it to Postgres :5432 (Postgres
+		# closes on the HTTP bytes: curl (52), after the connection);
+		# e2e-clients has no egress policy and reaches the Gateway as every
+		# client does.
+		probe_alive tenant-bravo sec1-bravo-debug "http://${pg_ip}:5432/" || alive=false
+		alive_obs="liveness tenant-bravo/sec1-bravo-debug -> postgres ${pg_ip}:5432: HTTP ${PROBE_CODE} (curl exit ${RC}: $(curl_line)); "
+		probe_alive e2e-clients sec1-client "https://alpha.know-me.tools/health" -k \
+			--resolve "alpha.know-me.tools:443:${GATEWAY_IP}" || alive=false
+		alive_obs="${alive_obs}liveness e2e-clients/sec1-client -> Gateway ${GATEWAY_IP} alpha.know-me.tools/health: HTTP ${PROBE_CODE} (curl exit ${RC}); "
+	fi
+	if [[ ${blocked} == false && -n ${alive_obs} && ${alive} == false ]]; then
+		part SEC-1 oracle BLOCKED "prove each probe pod can exec curl and connect to a target its policy allows" "${alive_obs}"
+	elif [[ ${blocked} == false && -n ${alive_obs} ]]; then
+		obs=${alive_obs}
 		# Service IPs, not names: a refused connection must not be a DNS
 		# failure (bravo's pods may resolve, e2e-clients may too; neither
-		# is what is tested).
+		# is what is tested). Only curl's own connect failure (exit 7 or
+		# 28 with its "curl: (N)" line) counts as blocked (NM3).
 		for src in tenant-bravo/sec1-bravo-debug e2e-clients/sec1-client; do
 			ns=${src%%/*}
 			pod=${src##*/}
-			probe_http "${ns}" "${pod}" "http://${alpha_ip}:8080/health"
-			[[ ${PROBE_CODE} == 000 && ${RC} != 0 ]] || ok=false
-			obs="${obs}${src} -> headscale.tenant-alpha:8080/health: HTTP ${PROBE_CODE} (curl exit ${RC}); "
-			probe_http "${ns}" "${pod}" "http://${alpha_ip}:9090/metrics"
-			[[ ${PROBE_CODE} == 000 && ${RC} != 0 ]] || ok=false
-			obs="${obs}${src} -> headscale.tenant-alpha:9090/metrics: HTTP ${PROBE_CODE} (curl exit ${RC}); "
-			probe_http "${ns}" "${pod}" "http://${verify_ip}:8081/verify" post
-			[[ ${PROBE_CODE} == 000 && ${RC} != 0 ]] || ok=false
-			obs="${obs}${src} -> controlplane-verify:8081/verify: HTTP ${PROBE_CODE} (curl exit ${RC}); "
+			for target in "${alpha_ip}:8080/health" "${alpha_ip}:9090/metrics" "${verify_ip}:8081/verify"; do
+				if [[ ${target} == *:8081/* ]]; then
+					probe_http "${ns}" "${pod}" "http://${target}" post
+				else
+					probe_http "${ns}" "${pod}" "http://${target}"
+				fi
+				curl_refused_at_connect || ok=false
+				obs="${obs}${src} -> ${target}: HTTP ${PROBE_CODE} (curl exit ${RC}: $(curl_line)); "
+			done
 		done
 		part SEC-1 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-			"from tenant-bravo/sec1-bravo-debug (bravo headscale labels) and e2e-clients/sec1-client: connect to tenant-alpha headscale ${alpha_ip}:8080 and :9090 and controlplane-verify ${verify_ip}:8081; every connection must fail" \
+			"after a liveness connection from each probe pod (bravo-labelled pod -> Postgres :5432, e2e-clients pod -> Gateway), from tenant-bravo/sec1-bravo-debug (bravo headscale labels) and e2e-clients/sec1-client: connect to tenant-alpha headscale ${alpha_ip}:8080 and :9090 and controlplane-verify ${verify_ip}:8081; each must fail at connect (curl exit 7 or 28 with its curl: line)" \
 			"${obs}"
 	fi
 
@@ -225,11 +289,22 @@ sec2() {
 		# is the check (stripping PSA is the B1 escalation).
 		a=$(can_i "${ns}" patch "namespaces/${ns}")
 		obs="${obs}${ns}: can-i patch namespaces/${ns} (RBAC only) -> ${a}; "
+		# Only a refusal by tenant-namespace-identity counts (NM3).
 		run_cmd -- kubectl --context "${KCTX}" patch namespace "${ns}" --as "${SA_OPERATOR}" --dry-run=server --type merge \
 			-p '{"metadata":{"labels":{"pod-security.kubernetes.io/enforce":"privileged"}}}'
-		[[ ${RC} != 0 ]] || ok=false
+		((RC != 0)) && grep -q 'tenant-namespace-identity' "${ERR}" || ok=false
 		obs="${obs}${ns}: dry-run patch of the PSA label as the operator -> exit ${RC} ($(head -c 240 "${ERR}" | tr '\n' ' ')); "
 	done
+	# NB1: the operator may patch tenant namespaces, but never to a weaker
+	# Pod Security level (privileged would let its Deployment writes run a
+	# privileged hostPath pod). Refused by tenant-namespace-identity.
+	run_cmd -- kubectl --context "${KCTX}" patch namespace tenant-alpha --as "${SA_OPERATOR}" --dry-run=server --type merge \
+		-p '{"metadata":{"labels":{"pod-security.kubernetes.io/enforce":"privileged"}}}'
+	((RC != 0)) && grep -q 'tenant-namespace-identity' "${ERR}" || ok=false
+	obs="${obs}tenant-alpha: dry-run patch enforce=privileged as the operator -> exit ${RC} ($(head -c 240 "${ERR}" | tr '\n' ' ')); "
+	# The operator's ClusterRole grants rolebindings create (B1), so RBAC
+	# admits this and only controlplane-operator-rolebinding-scope may
+	# refuse it (NM3): any other refusal means the check did not run.
 	run_cmd -- kubectl --context "${KCTX}" create rolebinding sec2-probe -n kube-system \
 		--clusterrole=controlplane-tenant-workload --serviceaccount=controlplane-system:controlplane-operator \
 		--as "${SA_OPERATOR}" --dry-run=server
@@ -238,7 +313,8 @@ sec2() {
 		if grep -q 'controlplane-operator-rolebinding-scope' "${ERR}"; then
 			by=admission
 		elif grep -qi 'forbidden' "${ERR}"; then
-			by="RBAC (admission not reached)"
+			by="RBAC or other admission (not the scope policy)"
+			ok=false
 		else
 			by="other error"
 			ok=false
@@ -248,7 +324,7 @@ sec2() {
 	fi
 	obs="${obs}kube-system: create RoleBinding -> controlplane-tenant-workload as the operator (dry-run=server): exit ${RC}, denied by ${by} ($(head -c 300 "${ERR}" | tr '\n' ' '))"
 	part SEC-2 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"kubectl auth can-i --as ${SA_OPERATOR} in kube-system and default (create secrets, deployments, pods/exec; get secrets/headscale-admin); dry-run namespace PSA patch and RoleBinding creation as the operator" \
+		"kubectl auth can-i --as ${SA_OPERATOR} in kube-system and default (create secrets, deployments, pods/exec; get secrets/headscale-admin); dry-run namespace PSA patches as the operator in kube-system, default and tenant-alpha (enforce=privileged) refused by tenant-namespace-identity; dry-run RoleBinding in kube-system refused by controlplane-operator-rolebinding-scope" \
 		"${obs}"
 
 	SECTION=SEC-2.negativeControl
@@ -267,8 +343,13 @@ sec2() {
 		[[ ${a} == yes ]] || ok=false
 		obs="${obs}tenant-alpha: can-i ${verb} ${res}${sub:+/${sub}} -> ${a}; "
 	done
+	# The PSA refusal is specific: a patch keeping restricted/latest passes.
+	run_cmd -- kubectl --context "${KCTX}" patch namespace tenant-alpha --as "${SA_OPERATOR}" --dry-run=server --type merge \
+		-p '{"metadata":{"labels":{"pod-security.kubernetes.io/enforce":"restricted","pod-security.kubernetes.io/enforce-version":"latest","e2e.know-me.tools/sec2":"probe"}}}'
+	((RC == 0)) || ok=false
+	obs="${obs}tenant-alpha: dry-run patch keeping enforce=restricted as the operator -> exit ${RC} ($(head -c 200 "${ERR}" | tr '\n' ' ')); "
 	part SEC-2 negativeControl "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"the same can-i checks for the verbs the operator needs, in tenant-alpha" "${obs}"
+		"the same can-i checks for the verbs the operator needs, in tenant-alpha; a dry-run tenant-alpha patch keeping Pod Security restricted as the operator is admitted" "${obs}"
 }
 
 # ---------------------------------------------------------------------------
@@ -401,10 +482,46 @@ sec4() {
 # SEC-5 Admin keys are not minted on database failure; replaced keys are
 # expired (R12/R19, M3).
 
-restore_sec5_postgres() {
-	run_cmd -- kubectl --context "${KCTX}" -n controlplane-postgres scale statefulset postgres --replicas=1
-	run_cmd --timeout 360 -- kubectl --context "${KCTX}" -n controlplane-postgres rollout status statefulset/postgres --timeout=300s
+# restore_sec5_db: let hs_alpha accept connections again. Idempotent
+# (ALLOW_CONNECTIONS true on a database that already allows them is a
+# no-op); the operator never changes datallowconn (pgprovision
+# ensureDatabase), so only this harness can leave it false.
+restore_sec5_db() {
+	pg_admin_load || return 1
+	pg_admin postgres "ALTER DATABASE hs_alpha ALLOW_CONNECTIONS true"
+	((RC == 0)) || return 1
+	pg_admin postgres "SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'hs_alpha'"
+	[[ $(tr -d '[:space:]' <"${OUT}") == t ]]
+}
+
+# restore_sec5_secret: put alpha's original admin key back if the forged
+# one is still stored (only when the operator never replaced it).
+SEC5_FORGED=""
+restore_sec5_secret() {
+	local cur
+	[[ -n ${SEC5_FORGED} ]] || return 0
+	cur=$(secret_value tenant-alpha headscale-admin api-key) || return 1
+	[[ ${cur} == "${SEC5_FORGED}" ]] || return 0
+	sec5_write_key "${SEC5_OLD_KEY}"
+}
+
+# sec5_write_key VALUE: overwrite data.api-key of tenant-alpha's
+# headscale-admin (patch through a 0600 file, never argv).
+sec5_write_key() {
+	local f="${WORK}/sec5-patch-${RANDOM}${RANDOM}.json"
+	(umask 077 && jq -cn --arg v "$(printf '%s' "$1" | base64 | tr -d '\n')" '{data: {"api-key": $v}}' >"${f}")
+	run_cmd -- kubectl --context "${KCTX}" -n tenant-alpha patch secret headscale-admin --type merge --patch-file "${f}"
+	rm -f "${f}"
 	((RC == 0))
+}
+
+# sec5_admin_condition_seen FILE: append alpha's AdminKeyReady to FILE;
+# true once it reads False/InstanceUnreachable.
+sec5_admin_condition_seen() {
+	local c
+	c=$(condition_reason alpha AdminKeyReady)
+	printf '%s %s\n' "$(epoch)" "${c:-none}" >>"$1"
+	[[ ${c} == False/InstanceUnreachable ]]
 }
 
 # apikeys_json TENANT FILE: `headscale apikeys list -o json` into FILE.
@@ -431,7 +548,7 @@ pending_expire_cleared() {
 alpha_key_rotated() {
 	local v
 	v=$(secret_value tenant-alpha headscale-admin api-key) || return 1
-	[[ -n ${v} && ${v} != "${SEC5_OLD_KEY}" ]]
+	[[ -n ${v} && ${v} != "${SEC5_OLD_KEY}" && ${v} != "${SEC5_FORGED}" ]]
 }
 
 alpha_ready_and_listing() {
@@ -448,7 +565,7 @@ sec5() {
 	old_id=$(admin_key_id "${SEC5_OLD_KEY}")
 	if [[ -z ${old_id} ]] || ! apikeys_json alpha "${WORK}/sec5-keys-0.json"; then
 		part SEC-5 negativeControl BLOCKED "read alpha's stored admin key and list its API keys" "stored key not in hskey-api shape or list failed"
-		part SEC-5 oracle NOT_EXERCISED "postgres stop and forced revocation" "control blocked"
+		part SEC-5 oracle NOT_EXERCISED "hs_alpha outage and forged stored key" "control blocked"
 		return
 	fi
 	before=$(key_ids "${WORK}/sec5-keys-0.json")
@@ -464,24 +581,42 @@ sec5() {
 		"key ids before [${before}], after [${after}]; stored key unchanged: $([[ ${stored} == "${SEC5_OLD_KEY}" ]] && echo yes || echo no)"
 	unset stored
 
-	# a) Postgres stopped for 30s: no mint.
+	# a) Only alpha's database made unavailable (re-review 6.6, NH1): the
+	#    operator's admin connection (maintenance database) keeps working,
+	#    so DatabaseReady stays True and the admin-key stage really runs
+	#    against an instance whose database is gone. headscale answers 401
+	#    to authenticated calls then; the operator must report
+	#    AdminKeyReady=False/InstanceUnreachable and mint nothing. Observed
+	#    within ~25s per poke: after 3 failed readiness probes (30s) the pod
+	#    goes NotReady and InstanceReady fails before the admin-key stage.
 	SECTION=SEC-5.oracle
-	restore_push restore_sec5_postgres
-	run_cmd -- kubectl --context "${KCTX}" -n controlplane-postgres scale statefulset postgres --replicas=0
-	run_cmd --timeout 150 -- kubectl --context "${KCTX}" -n controlplane-postgres wait --for=delete pod/postgres-0 --timeout=120s
+	local seen1=no seen2=no bravo_ok=yes
+	if ! pg_admin_load; then
+		part SEC-5 oracle BLOCKED "read the Postgres superuser credentials" "secret controlplane-postgres/postgres-superuser unreadable"
+		return
+	fi
+	restore_push restore_sec5_db
+	pg_admin postgres "ALTER DATABASE hs_alpha ALLOW_CONNECTIONS false"
+	obs="ALTER DATABASE hs_alpha ALLOW_CONNECTIONS false: exit ${RC}; "
+	pg_admin postgres "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity WHERE datname = 'hs_alpha'"
+	obs="${obs}terminated $(tr -d '[:space:]' <"${OUT}") hs_alpha sessions (exit ${RC}); "
+	: >"${WORK}/sec5-cond.log"
 	poke_tenant alpha
-	sleep 15
+	poll 12 2 sec5_admin_condition_seen "${WORK}/sec5-cond.log" && seen1=yes
 	poke_tenant alpha
-	sleep 15
-	obs="postgres scaled to 0 for 30s with two reconcile pokes; "
-	if restore_sec5_postgres; then
-		restore_pop restore_sec5_postgres
+	sleep 2
+	poll 10 2 sec5_admin_condition_seen "${WORK}/sec5-cond.log" && seen2=yes
+	tenant_ready bravo || bravo_ok=no
+	[[ ${seen1} == yes && ${seen2} == yes ]] || ok=false
+	obs="${obs}AdminKeyReady False/InstanceUnreachable after poke 1: ${seen1}, after poke 2: ${seen2} (the reason after poke 2 may be carried from an earlier reconcile; failed reconciles also requeue with backoff throughout; samples: $(tr '\n' ';' <"${WORK}/sec5-cond.log")); bravo Ready during alpha's outage: ${bravo_ok}; "
+	if restore_sec5_db; then
+		restore_pop restore_sec5_db
 	else
 		ok=false
-		obs="${obs}RESTORE of postgres failed (left for the EXIT trap); "
+		obs="${obs}RESTORE of hs_alpha ALLOW_CONNECTIONS failed (left for the EXIT trap); "
 	fi
 	if ! poll 300 10 alpha_ready_and_listing; then
-		part SEC-5 oracle BLOCKED "wait for alpha Ready and its key list after Postgres returned" "${obs}alpha did not recover within 300s"
+		part SEC-5 oracle BLOCKED "wait for alpha Ready and its key list after hs_alpha accepted connections again" "${obs}alpha did not recover within 300s"
 		return
 	fi
 	after=$(key_ids "${WORK}/sec5-keys-pg.json")
@@ -490,16 +625,27 @@ sec5() {
 	obs="${obs}after recovery key ids [${after}] (before [${before}]), stored key unchanged: $([[ ${stored} == "${SEC5_OLD_KEY}" ]] && echo yes || echo no); "
 	unset stored
 
-	# b) The stored key revoked in headscale: the operator mints a new key
-	#    and expires the old one.
-	local numeric new_key new_id ann
+	# b) The stored key replaced by one with the same id and a wrong
+	#    secret (re-review 6.6, NM4): headscale answers 401 for it while the
+	#    real key stays live, so the operator itself must mint a new key
+	#    and expire the old id. The harness never expires anything.
+	local numeric new_key new_id ann forged_secret real_secret
 	numeric=$(jq -r --arg id "${old_id}" '.[] | select(.prefix | contains($id)) | .id' "${WORK}/sec5-keys-pg.json" | head -n 1)
 	if [[ -z ${numeric} ]]; then
 		part SEC-5 oracle FAIL "find the stored key in alpha's API key list" "${obs}stored key id ${old_id} not listed"
 		return
 	fi
-	hs_cli alpha apikeys expire --id "${numeric}"
-	obs="${obs}headscale apikeys expire --id ${numeric} (stored key ${old_id}) via the unix-socket CLI: exit ${RC}; "
+	real_secret=${SEC5_OLD_KEY#"hskey-api-${old_id}-"}
+	forged_secret=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${#real_secret}")
+	unset real_secret
+	SEC5_FORGED="hskey-api-${old_id}-${forged_secret}"
+	register_secret "${SEC5_FORGED}"
+	restore_push restore_sec5_secret
+	sec5_write_key "${SEC5_FORGED}"
+	obs="${obs}Secret headscale-admin overwritten with key id ${old_id} and a wrong secret of the same length (old key left live in headscale): exit ${RC}; "
+	hs_api alpha "${SEC5_OLD_KEY}" GET /api/v1/node
+	[[ ${API_CODE} == 200 ]] || ok=false
+	obs="${obs}old key before the operator acts (must still be live): GET /api/v1/node -> ${API_CODE}; "
 	poke_tenant alpha
 	if ! poll 240 10 alpha_key_rotated; then
 		ok=false
@@ -537,19 +683,143 @@ sec5() {
 		obs="${obs}operator minted key ${new_id} (annotation admin-key-id ${ann:-unset}); old key ${old_id}: ${old_state}; new key: ${new_state}; non-expired keys listed: ${live}; new key GET /api/v1/health -> ${new_code}; old key GET /api/v1/node -> ${old_code}"
 		unset new_key
 	fi
+	restore_sec5_secret || { ok=false; obs="${obs}; RESTORE of the original admin key failed"; }
+	restore_pop restore_sec5_secret
 	part SEC-5 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"stop Postgres 30s (StatefulSet scaled to 0) and compare alpha's API key list; then expire the stored key in headscale and check the operator mints a new key, records it and the old key is listed expired" \
+		"make only hs_alpha unavailable (ALLOW_CONNECTIONS false, alpha's sessions terminated), poke twice, require AdminKeyReady=False/InstanceUnreachable after each poke and an unchanged key list after recovery; then store a key with alpha's key id and a wrong secret and require the operator to mint a new key and expire the old id (old key 401, new key 200)" \
 		"${obs}"
-	unset SEC5_OLD_KEY
+	unset SEC5_OLD_KEY SEC5_FORGED
 	SEC5_OLD_KEY=""
+	SEC5_FORGED=""
 }
 
 # ---------------------------------------------------------------------------
 # SEC-6 A /verify flood cannot deny service to other tenants (R14, H2, N1).
 
+SEC6_FLOOD_PODS=3
+
 restore_sec6_flood() {
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness delete pod derpflood --ignore-not-found --wait=false
+	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness delete pod -l app.kubernetes.io/name=e2e-derpflood \
+		--ignore-not-found --wait=false
+	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete pod alpha-sec6 --ignore-not-found --wait=false
+	drop_key_secret alpha-sec6-key
 	return 0
+}
+
+# operator_container_index: index of container "operator" in the operator
+# Deployment.
+operator_container_index() {
+	k -n controlplane-system get deploy controlplane-operator -o json 2>/dev/null |
+		jq -r '[.spec.template.spec.containers[].name] | index("operator") // empty'
+}
+
+# operator_args: the operator container's args as compact JSON.
+operator_args() {
+	k -n controlplane-system get deploy controlplane-operator -o json 2>/dev/null |
+		jq -c '.spec.template.spec.containers[] | select(.name == "operator") | .args // []'
+}
+
+# set_operator_args ARGS_JSON: replace the operator container's args and
+# wait for the rollout.
+set_operator_args() {
+	local idx f="${WORK}/sec6-args-patch-${RANDOM}.json"
+	idx=$(operator_container_index)
+	[[ ${idx} =~ ^[0-9]+$ ]] || return 1
+	jq -cn --argjson a "$1" --arg p "/spec/template/spec/containers/${idx}/args" '[{op: "replace", path: $p, value: $a}]' >"${f}"
+	run_cmd -- kubectl --context "${KCTX}" -n controlplane-system patch deploy controlplane-operator --type json --patch-file "${f}"
+	rm -f "${f}"
+	((RC == 0)) || return 1
+	run_cmd --timeout 360 -- kubectl --context "${KCTX}" -n controlplane-system rollout status deploy/controlplane-operator --timeout=300s
+	((RC == 0))
+}
+
+# restore_sec6_operator: put back the operator args saved before SEC-6's
+# raised-limit phase. Idempotent: a no-op when they already match.
+restore_sec6_operator() {
+	local saved="${WORK}/sec6-operator-args.json"
+	[[ -s ${saved} ]] || return 0
+	if [[ $(operator_args) != "$(cat "${saved}")" ]]; then
+		set_operator_args "$(cat "${saved}")" || return 1
+	fi
+	run_cmd --timeout 360 -- kubectl --context "${KCTX}" -n controlplane-system rollout status deploy/controlplane-operator --timeout=300s
+	((RC == 0))
+}
+
+# verify_counts_by_pod FILE: one line per operator pod,
+# "<pod> <uid>:<restarts> <overloaded> <rate_limited>" from its own
+# /metrics; ERR for both counters when the scrape failed.
+verify_counts_by_pod() {
+	local out=$1 name id ip f
+	: >"${out}"
+	k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator -o json 2>/dev/null |
+		jq -r '.items[] | "\(.metadata.name) \(.metadata.uid):\([.status.containerStatuses[]?.restartCount] | add // 0) \(.status.podIP // "")"' \
+			>"${WORK}/verify-pods.txt"
+	while read -r name id ip; do
+		if [[ -z ${ip} ]]; then
+			printf '%s %s ERR ERR\n' "${name}" "${id}" >>"${out}"
+			continue
+		fi
+		run_cmd -- kubectl --context "${KCTX}" -n e2e-harness exec toolbox -- \
+			curl -sS --max-time 10 "http://${ip}:8080/metrics"
+		if ((RC != 0)); then
+			printf '%s %s ERR ERR\n' "${name}" "${id}" >>"${out}"
+			continue
+		fi
+		f="${WORK}/verify-m-${RANDOM}${RANDOM}.txt"
+		cp "${OUT}" "${f}"
+		printf '%s %s %s %s\n' "${name}" "${id}" \
+			"$(metric_sum "${f}" controlplane_verify_decisions_total 'reason="overloaded"')" \
+			"$(metric_sum "${f}" controlplane_verify_decisions_total 'reason="rate_limited"')" >>"${out}"
+		rm -f "${f}"
+	done <"${WORK}/verify-pods.txt"
+}
+
+# verify_deltas BASE NOW: "<overloaded> <rate_limited>" added between two
+# verify_counts_by_pod snapshots. A pod (or container restart) absent from
+# BASE started after it, so its counters count in full (re-review 6.6, NL4:
+# deltas, never "zero since start"). Prints "unknown" when a scrape failed.
+verify_deltas() {
+	[[ -f $1 ]] || : >"$1"
+	awk 'NR == FNR { b[$1 " " $2] = $3 " " $4; next }
+		$3 == "ERR" { u = 1; next }
+		{
+			k = $1 " " $2
+			if (k in b) {
+				split(b[k], v, " ")
+				if (v[1] == "ERR") { u = 1; next }
+				o += $3 - v[1]; r += $4 - v[2]
+			} else { o += $3; r += $4 }
+		}
+		END { if (u) print "unknown"; else printf "%d %d\n", o, r }' "$1" "$2"
+}
+
+# sec6_baseline: verify counters per operator pod, taken by run.sh before
+# SC-7 (the first scenario that drives DERP admissions on purpose), so the
+# SEC-6 negative control judges only what happened after it.
+sec6_baseline() {
+	local SECTION=SEC-6.baseline
+	verify_counts_by_pod "${WORK}/sec6-baseline.txt"
+}
+
+# start_flood NAME WAVES: one derpflood pod; true once it runs.
+start_flood() {
+	sed -e "s|__DERPFLOOD_IMAGE__|${DERPFLOOD_REF}|" -e "s|__NAME__|$1|g" -e "s|__WAVES__|$2|g" \
+		"${E2E_DIR}/manifests/derpflood.yaml" >"${WORK}/$1.yaml"
+	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness delete pod "$1" --ignore-not-found --wait=true
+	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/$1.yaml"
+	((RC == 0)) || return 1
+	run_cmd --timeout 150 -- kubectl --context "${KCTX}" -n e2e-harness wait "pod/$1" \
+		--for=jsonpath='{.status.phase}'=Running --timeout=120s
+	((RC == 0))
+}
+
+# flood_running: true while any derpflood pod has not finished.
+flood_running() {
+	local p
+	for p in $(k -n e2e-harness get pods -l app.kubernetes.io/name=e2e-derpflood -o 'jsonpath={.items[*].metadata.name}' 2>/dev/null); do
+		pod_done e2e-harness "${p}" || return 0
+	done
+	return 1
 }
 
 # operator_restarts: "pod=restarts,..." for the operator pods, plus any
@@ -574,63 +844,127 @@ operator_rss_max() {
 }
 
 sec6() {
-	local ov0 rl0 ov1 rl1 obs="" ok=true
+	local obs="" ok=true d nc_ov nc_rl based=yes i
 	SECTION=SEC-6.negativeControl
-	ov0=$(verify_metric controlplane_verify_decisions_total 'reason="overloaded"')
-	rl0=$(verify_metric controlplane_verify_decisions_total 'reason="rate_limited"')
-	part SEC-6 negativeControl "$([[ ${ov0} == 0 && ${rl0} == 0 ]] && echo PASS || echo FAIL)" \
-		"before the flood: controlplane_verify_decisions_total{reason=overloaded|rate_limited} summed over operator pods" \
-		"overloaded ${ov0}, rate_limited ${rl0}"
+	[[ -s ${WORK}/sec6-baseline.txt ]] || based=no
+	verify_counts_by_pod "${WORK}/sec6-start.txt"
+	d=$(verify_deltas "${WORK}/sec6-baseline.txt" "${WORK}/sec6-start.txt")
+	if [[ ${d} == unknown ]]; then
+		part SEC-6 negativeControl BLOCKED "scrape every operator pod's verify counters" \
+			"a scrape failed: start [$(tr '\n' ';' <"${WORK}/sec6-start.txt")]"
+	else
+		read -r nc_ov nc_rl <<<"${d}"
+		part SEC-6 negativeControl "$([[ ${nc_ov} == 0 && ${nc_rl} == 0 ]] && echo PASS || echo FAIL)" \
+			"legitimate traffic only (SC-7 to SEC-5): controlplane_verify_decisions_total{reason=overloaded} and {reason=rate_limited} added since the per-pod baseline taken before SC-7 (pods started later count in full)" \
+			"baseline before SC-7 taken: ${based} [$(tr '\n' ';' <"${WORK}/sec6-baseline.txt" 2>/dev/null)]; at SEC-6 start [$(tr '\n' ';' <"${WORK}/sec6-start.txt")]; added overloaded ${nc_ov}, rate_limited ${nc_rl}"
+	fi
 
+	# Phase 1, shipped limits (NM5): ${SEC6_FLOOD_PODS} flood pods (one
+	# client address each) while a fresh alpha client joins, opens a new
+	# derper connection (a /verify of its own) and pings alpha-c2 via DERP.
 	SECTION=SEC-6.oracle
-	local limit limit_b r0 r1 max=0 rss samples=0 ping_rc=1 ping_out="" ip2 started
-	limit=$(k -n controlplane-system get deploy controlplane-operator -o 'jsonpath={.spec.template.spec.containers[0].resources.limits.memory}')
+	local limit limit_b r0 r1 max=0 rss samples=0 ip2 started key fresh=no ping_ok=no ping_during=no ping_out="" names=""
+	limit=$(k -n controlplane-system get deploy controlplane-operator -o 'jsonpath={.spec.template.spec.containers[?(@.name=="operator")].resources.limits.memory}')
 	limit_b=$(mem_bytes "${limit}")
 	r0=$(operator_restarts)
 	ip2=$(client_ipv4 alpha-c2)
 	restore_push restore_sec6_flood
-	sed "s|__DERPFLOOD_IMAGE__|${DERPFLOOD_REF}|" "${E2E_DIR}/manifests/derpflood.yaml" >"${WORK}/derpflood.yaml"
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness delete pod derpflood --ignore-not-found --wait=true
-	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/derpflood.yaml"
-	if ((RC != 0)); then
-		part SEC-6 oracle BLOCKED "start the derpflood pod" "apply failed: $(head -c 200 "${ERR}" | tr '\n' ' ')"
-		restore_sec6_flood
-		restore_pop restore_sec6_flood
-		return
-	fi
-	run_cmd --timeout 150 -- kubectl --context "${KCTX}" -n e2e-harness wait pod/derpflood \
-		--for=jsonpath='{.status.phase}'=Running --timeout=120s
+	for ((i = 1; i <= SEC6_FLOOD_PODS; i++)); do
+		if ! start_flood "derpflood-${i}" 12; then
+			part SEC-6 oracle BLOCKED "start ${SEC6_FLOOD_PODS} derpflood pods" "derpflood-${i} did not run: $(head -c 200 "${ERR}" | tr '\n' ' ')"
+			restore_sec6_flood
+			restore_pop restore_sec6_flood
+			return
+		fi
+		names="${names}derpflood-${i} "
+	done
 	started=$(epoch)
-	local pinged=false
+	if key=$(mint_preauth alpha) && start_client alpha-sec6 alpha "${key}"; then
+		fresh=yes
+	fi
+	unset key
+	obs="flood pods ${names}(12 waves x 300 connections each) started; fresh client alpha-sec6 joined during the flood: ${fresh} after $(($(epoch) - started))s, flood still running then: $(flood_running && echo yes || echo no); "
 	while :; do
 		rss=$(operator_rss_max)
 		samples=$((samples + 1))
 		((rss > max)) && max=${rss}
-		if [[ ${pinged} == false ]]; then
-			# Under the flood: DERP-only ping inside alpha.
-			ts alpha-c1 ping --until-direct=false --c 5 --timeout 5s "${ip2}"
-			ping_rc=${RC}
-			ping_out=$(grep -m 2 '^pong' "${OUT}" | tr '\n' ' ')
-			grep -q 'via DERP(know-me)' "${OUT}" || ping_rc=1
-			pinged=true
+		if [[ ${fresh} == yes && ${ping_ok} == no ]]; then
+			ts alpha-sec6 ping --until-direct=false --c 3 --timeout 5s "${ip2}"
+			if ((RC == 0)) && grep -q 'via DERP(know-me)' "${OUT}"; then
+				ping_ok=yes
+				ping_out=$(grep -m 2 '^pong' "${OUT}" | tr '\n' ' ')
+				flood_running && ping_during=yes
+			fi
 		fi
-		pod_done e2e-harness derpflood && break
-		(($(epoch) - started >= 240)) && break
+		flood_running || break
+		(($(epoch) - started >= 420)) && break
 		sleep 3
 	done
-	save_log e2e-harness pod/derpflood derpflood.log
+	for ((i = 1; i <= SEC6_FLOOD_PODS; i++)); do
+		save_log e2e-harness "pod/derpflood-${i}" "derpflood-${i}.log"
+	done
 	sleep 3
-	ov1=$(verify_metric controlplane_verify_decisions_total 'reason="overloaded"')
-	rl1=$(verify_metric controlplane_verify_decisions_total 'reason="rate_limited"')
+	verify_counts_by_pod "${WORK}/sec6-p1.txt"
+	d=$(verify_deltas "${WORK}/sec6-start.txt" "${WORK}/sec6-p1.txt")
 	r1=$(operator_restarts)
-	local rose=no
-	if perl -e 'exit(!($ARGV[1] > $ARGV[0] || $ARGV[3] > $ARGV[2]))' "${ov0}" "${ov1}" "${rl0}" "${rl1}"; then rose=yes; fi
+	local p1_ov='?' p1_rl='?'
+	[[ ${d} == unknown ]] || read -r p1_ov p1_rl <<<"${d}"
 	((limit_b > 0 && samples > 0 && max > 0 && max < limit_b)) || ok=false
 	[[ ${r0} == "${r1}" && ${r1} != *OOMKilled* ]] || ok=false
-	[[ ${rose} == yes && ${ping_rc} == 0 ]] || ok=false
-	obs="derpflood summary: $(tail -n 1 "${RUN_DIR}/logs/derpflood.log" | head -c 400); operator RSS max ${max} bytes over ${samples} samples (limit ${limit} = ${limit_b}); restarts before [${r0}] after [${r1}]; overloaded ${ov0} -> ${ov1}, rate_limited ${rl0} -> ${rl1} (rose: ${rose}); alpha-c1 -> alpha-c2 DERP ping during the flood exit ${ping_rc}: ${ping_out}"
+	[[ ${p1_rl} =~ ^[0-9]+$ ]] && ((p1_rl > 0)) || ok=false
+	[[ ${fresh} == yes && ${ping_ok} == yes && ${ping_during} == yes ]] || ok=false
+	obs="${obs}derpflood-1 summary: $(tail -n 1 "${RUN_DIR}/logs/derpflood-1.log" | head -c 300); operator RSS max ${max} bytes over ${samples} samples (limit ${limit} = ${limit_b}); restarts before [${r0}] after [${r1}]; phase 1 added overloaded ${p1_ov}, rate_limited ${p1_rl} (rate_limited must rise); alpha-sec6 -> alpha-c2 DERP ping ok: ${ping_ok}, while the flood ran: ${ping_during}: ${ping_out}; "
+
+	# Phase 2, raised per-source limit (NM5): per-source rate and burst
+	# lifted and the global fan-out cap lowered to 1, so one flood pod's
+	# concurrent connections must hit the global bound; overloaded must
+	# rise. The operator args are restored (and rolled out) afterwards.
+	local saved raised p2_ov='?' p2_rl='?' r2a r2b
+	saved=$(operator_args)
+	if [[ -z ${saved} || ${saved} == null ]]; then
+		ok=false
+		obs="${obs}phase 2 not run: operator args unreadable; "
+	else
+		printf '%s\n' "${saved}" >"${WORK}/sec6-operator-args.json"
+		restore_push restore_sec6_operator
+		raised=$(jq -c 'map(if startswith("--verify-per-source-rate=") then "--verify-per-source-rate=1000"
+			elif startswith("--verify-per-source-burst=") then "--verify-per-source-burst=1000"
+			elif startswith("--verify-global-inflight=") then "--verify-global-inflight=1" else . end)
+			| if any(startswith("--verify-global-inflight=")) then . else . + ["--verify-global-inflight=1"] end
+			| if any(startswith("--verify-per-source-rate=")) then . else . + ["--verify-per-source-rate=1000"] end
+			| if any(startswith("--verify-per-source-burst=")) then . else . + ["--verify-per-source-burst=1000"] end' <<<"${saved}")
+		if set_operator_args "${raised}"; then
+			r2a=$(operator_restarts)
+			verify_counts_by_pod "${WORK}/sec6-p2-start.txt"
+			if start_flood derpflood-p2 2; then
+				poll 240 5 pod_done e2e-harness derpflood-p2
+				save_log e2e-harness pod/derpflood-p2 derpflood-p2.log
+				sleep 3
+				verify_counts_by_pod "${WORK}/sec6-p2.txt"
+				d=$(verify_deltas "${WORK}/sec6-p2-start.txt" "${WORK}/sec6-p2.txt")
+				[[ ${d} == unknown ]] || read -r p2_ov p2_rl <<<"${d}"
+				r2b=$(operator_restarts)
+				[[ ${p2_ov} =~ ^[0-9]+$ ]] && ((p2_ov > 0)) || ok=false
+				[[ ${r2a} == "${r2b}" && ${r2b} != *OOMKilled* ]] || ok=false
+				obs="${obs}phase 2 (--verify-per-source-rate=1000, --verify-per-source-burst=1000, --verify-global-inflight=1; one pod, 2 waves): added overloaded ${p2_ov} (must rise), rate_limited ${p2_rl}; restarts [${r2a}] -> [${r2b}]; "
+			else
+				ok=false
+				obs="${obs}phase 2 flood pod did not run; "
+			fi
+		else
+			ok=false
+			obs="${obs}phase 2 not run: raising the operator limits did not roll out; "
+		fi
+		if restore_sec6_operator; then
+			restore_pop restore_sec6_operator
+			obs="${obs}operator args restored and rolled out"
+		else
+			ok=false
+			obs="${obs}RESTORE of the operator args failed (left for the EXIT trap)"
+		fi
+	fi
 	part SEC-6 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"derpflood: 3 waves of 300 concurrent DERP connections with fresh unregistered keys from one pod; sample operator RSS per pod; restarts/OOMKilled; reason counters; DERP ping alpha-c1 -> alpha-c2 under the flood" \
+		"phase 1, shipped limits: ${SEC6_FLOOD_PODS} derpflood pods (distinct client addresses, 12 waves x 300 DERP connections with unregistered keys) while a fresh alpha client joins and must ping alpha-c2 via DERP before the flood ends; operator RSS per pod below the limit, no restarts or OOMKilled, rate_limited rises. Phase 2, per-source limit raised and global fan-out cap 1: overloaded rises. Counters recorded separately as deltas" \
 		"${obs}"
 	restore_sec6_flood
 	restore_pop restore_sec6_flood
@@ -640,18 +974,30 @@ sec6() {
 # SEC-7 Per-tenant Postgres connection limits and template isolation hold
 # (R17/R18, H3, M2, M4).
 
+# restore_sec7: undo SEC-7 (re-review 6.6, NB2). Safe to run any number
+# of times and from any point of SEC-7: every step tolerates objects that
+# are already gone. The Tenants are deleted without waiting after their
+# deletion-guard finalizer is dropped (the operator never removes it:
+# deletion is unsupported and leaves every tenant resource in place), then
+# what the operator left (namespaces tenant-sec7c and tenant-sec7f, role
+# and database hs_sec7c) and the harness fixtures (canary, hs_sec7f) are
+# removed.
 restore_sec7() {
-	local rc=0
+	local rc=0 t
 	pg_admin_load || return 1
 	pg_admin template1 'DROP TABLE IF EXISTS public.e2e_canary_sec7'
 	((RC == 0)) || rc=1
-	run_cmd --timeout 330 -- kubectl --context "${KCTX}" delete -f "${E2E_DIR}/manifests/sec7-canary-tenant.yaml" \
-		-f "${E2E_DIR}/manifests/sec7-foreign-tenant.yaml" --ignore-not-found --wait=true --timeout=300s
-	((RC == 0)) || rc=1
-	pg_admin postgres 'DROP DATABASE IF EXISTS hs_sec7f'
-	((RC == 0)) || rc=1
-	pg_admin postgres 'DROP ROLE IF EXISTS hs_sec7f'
-	((RC == 0)) || rc=1
+	for t in sec7c sec7f; do
+		delete_tenant "${t}" || rc=1
+		run_cmd -- kubectl --context "${KCTX}" delete namespace "tenant-${t}" --ignore-not-found --wait=false
+		((RC == 0)) || rc=1
+	done
+	for t in hs_sec7c hs_sec7f; do
+		pg_admin postgres "DROP DATABASE IF EXISTS ${t} WITH (FORCE)"
+		((RC == 0)) || rc=1
+		pg_admin postgres "DROP ROLE IF EXISTS ${t}"
+		((RC == 0)) || rc=1
+	done
 	return "${rc}"
 }
 
@@ -794,8 +1140,10 @@ sec7() {
 	[[ ${pg_denied} == yes ]] || ok=false
 	obs="${obs}${role} -> database postgres: exit ${RC}, 42501 permission denied: ${pg_denied}; "
 
-	# 3) template1 canary: absent from every tenant database, including one
-	#    created after it was planted.
+	# 3) template1 canary (re-review 6.6, NL5): only hs_sec7c, created after
+	#    the canary was planted, can prove that tenant databases are not
+	#    copied from template1; hs_alpha and hs_bravo predate the canary and
+	#    are recorded for completeness only.
 	pg_admin template1 'CREATE TABLE IF NOT EXISTS public.e2e_canary_sec7 (id int)'
 	local planted=${RC} db v absent=true
 	run_cmd -- kubectl --context "${KCTX}" apply -f "${E2E_DIR}/manifests/sec7-canary-tenant.yaml"
@@ -803,11 +1151,15 @@ sec7() {
 		ok=false
 		obs="${obs}canary planted exit ${planted}; hs_sec7c not created within 300s (H3 capacity refusal or provisioning failure: $(condition_reason sec7c DatabaseReady)); "
 	else
-		for db in hs_alpha hs_bravo hs_sec7c; do
+		for db in hs_sec7c hs_alpha hs_bravo; do
 			pg_admin "${db}" "select coalesce(to_regclass('public.e2e_canary_sec7')::text, 'absent')"
 			v=$(tr -d '[:space:]' <"${OUT}")
 			[[ ${RC} == 0 && ${v} == absent ]] || absent=false
-			obs="${obs}${db}: canary ${v:-?} (exit ${RC}); "
+			if [[ ${db} == hs_sec7c ]]; then
+				obs="${obs}${db} (created after the canary was planted; the meaningful check): canary ${v:-?} (exit ${RC}); "
+			else
+				obs="${obs}${db} (predates the canary; not evidence of template choice): canary ${v:-?} (exit ${RC}); "
+			fi
 		done
 		[[ ${absent} == true ]] || ok=false
 	fi
@@ -835,7 +1187,7 @@ sec7() {
 		after=$(tr -d '[:space:]' <"${OUT}")
 		[[ ${refused} == yes && ${before} == "${after}" ]] || ok=false
 		obs="${obs}Tenant sec7f over a foreign-uid hs_sec7f: DatabaseReady $(condition_reason sec7f DatabaseReady) (refused: ${refused}); role password verifier and connection limit unchanged: $([[ ${before} == "${after}" ]] && echo yes || echo no)"
-		run_cmd --timeout 330 -- kubectl --context "${KCTX}" delete -f "${E2E_DIR}/manifests/sec7-foreign-tenant.yaml" --wait=true --timeout=300s
+		delete_tenant sec7f
 		pg_admin postgres "select count(*) from pg_database where datname = 'hs_sec7f'"
 		observe SEC-7 "foreign database after deleting the refused Tenant" \
 			"hs_sec7f still exists after Tenant sec7f was deleted: $([[ $(tr -d '[:space:]' <"${OUT}") == 1 ]] && echo yes || echo 'no (the operator dropped a database it did not own)')"
@@ -848,7 +1200,7 @@ sec7() {
 	*) v_ok=FAIL ;;
 	esac
 	part SEC-7 oracle "${v_ok}" \
-		"as alpha's role open k sessions then one more; bravo Ready; alpha's role on database postgres; template1 canary vs hs_alpha, hs_bravo and a tenant created afterwards; Tenant over a foreign tenant-uid database" \
+		"as alpha's role open k sessions then one more; bravo Ready; alpha's role on database postgres; template1 canary vs a tenant database created afterwards (hs_sec7c; hs_alpha and hs_bravo recorded only); Tenant over a foreign tenant-uid database" \
 		"${obs}"
 
 	SECTION=SEC-7.negativeControl

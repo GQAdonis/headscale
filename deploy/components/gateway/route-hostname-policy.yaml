@@ -15,7 +15,11 @@
 #     (an overlay using another --gateway patches this expression);
 #   - every backendRef is Service headscale in the route's own namespace,
 #     so a route cannot send a tenant's traffic (or a longer PathPrefix such
-#     as /key) anywhere else.
+#     as /key) anywhere else;
+#   - no rule and no backendRef carries filters (re-review 6.6, NL2): a
+#     RequestMirror filter would copy decrypted /api/v1 traffic, bearer
+#     tokens included, to any backend, and ExtensionRef or header rewrites
+#     would step around the backendRef check. The operator's route has none.
 #
 # Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
 # Kubernetes 1.30+).
@@ -69,6 +73,12 @@ spec:
             (!has(b.__namespace__) || b.__namespace__ == request.namespace) &&
             b.name == 'headscale'))
       message: "tenant routes may only send traffic to Service headscale in their own namespace"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.rules) ||
+        object.spec.rules.all(r, !has(r.filters) &&
+          (!has(r.backendRefs) || r.backendRefs.all(b, !has(b.filters))))
+      message: "tenant routes may not use filters (rule or backendRef)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

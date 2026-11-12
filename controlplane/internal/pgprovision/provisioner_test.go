@@ -88,6 +88,7 @@ type fakeConn struct {
 
 	roleExists     bool
 	roleExtra      bool
+	roleComment    string
 	roleConnLimit  int
 	maxConnections int
 	reserved       int
@@ -118,6 +119,8 @@ func (f *fakeConn) Exec(_ context.Context, sql string, args ...any) (pgconn.Comm
 		f.dbOwner = strings.Trim(strings.Fields(sql)[2], `"`)
 	case strings.HasPrefix(sql, "COMMENT ON DATABASE"):
 		f.dbComment, _ = args[1].(string)
+	case strings.HasPrefix(sql, "COMMENT ON ROLE"):
+		f.roleComment, _ = args[1].(string)
 	}
 
 	return pgconn.CommandTag{}, nil
@@ -138,7 +141,7 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 			return fakeRow{err: pgx.ErrNoRows}
 		}
 
-		return fakeRow{vals: []any{f.roleExtra, f.roleConnLimit}}
+		return fakeRow{vals: []any{f.roleExtra, f.roleConnLimit, f.roleComment}}
 	}
 
 	return fakeRow{err: fmt.Errorf("fake conn: unexpected query %q", sql)}
@@ -159,7 +162,7 @@ func (f *fakeConn) executed(prefix string) bool {
 
 // touchedRole reports whether any statement changed a role.
 func (f *fakeConn) touchedRole() bool {
-	return f.executed("CREATE ROLE") || f.executed("ALTER ROLE")
+	return f.executed("CREATE ROLE") || f.executed("ALTER ROLE") || f.executed("COMMENT ON ROLE")
 }
 
 type fakeRow struct {
@@ -205,7 +208,7 @@ func TestEnsure_CreateRoleSetsConnectionLimit(t *testing.T) {
 // Review 6.4 H3: a limit changed by hand is reset; a correct one is left.
 func TestEnsure_ResetsDriftedConnectionLimit(t *testing.T) {
 	fc := newFakeConn()
-	fc.roleExists, fc.roleConnLimit = true, -1 // unlimited
+	fc.roleExists, fc.roleConnLimit, fc.roleComment = true, -1, OwnerComment(testOwnerUID) // unlimited
 	p := newTestProvisioner(t, fc.dialer())
 	p.connectionLimit = 8
 
@@ -232,7 +235,7 @@ func TestEnsure_RefusesNewRoleBeyondCapacity(t *testing.T) {
 	require.False(t, fc.touchedRole())
 	require.False(t, fc.executed("CREATE DATABASE"))
 
-	fc.roleExists, fc.roleConnLimit = true, 8
+	fc.roleExists, fc.roleConnLimit, fc.roleComment = true, 8, OwnerComment(testOwnerUID)
 	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID),
 		"the capacity check applies to new roles only")
 }
@@ -296,7 +299,81 @@ func TestEnsure_RefusesDatabaseWithOtherUID_RoleUntouched(t *testing.T) {
 	}
 }
 
-// Review 6.4 M4: the owning Tenant's own database is reconciled normally.
+// Re-review 6.6 NM1: a new role is created and stamped in one
+// transaction, before the database is created.
+func TestEnsure_StampsRoleInCreateTransaction(t *testing.T) {
+	fc := newFakeConn()
+	p := newTestProvisioner(t, fc.dialer())
+
+	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
+	require.Equal(t, OwnerComment(testOwnerUID), fc.roleComment)
+
+	index := func(prefix string) int {
+		for i, sql := range fc.execs {
+			if strings.HasPrefix(sql, prefix) {
+				return i
+			}
+		}
+
+		return -1
+	}
+
+	begin, create, stamp, commit, db := index("BEGIN"), index("CREATE ROLE"), index("COMMENT ON ROLE"), index("COMMIT"), index("CREATE DATABASE")
+	require.True(t, begin >= 0 && begin < create && create < stamp && stamp < commit && commit < db,
+		"want BEGIN < CREATE ROLE < COMMENT ON ROLE < COMMIT < CREATE DATABASE: %v", fc.execs)
+	require.False(t, fc.executed("ROLLBACK"), fc.execs)
+}
+
+// Re-review 6.6 NM1: interrupted between CREATE DATABASE and COMMENT ON
+// DATABASE, the next Ensure accepts the unstamped database because its
+// owner role carries this UID, and stamps it.
+func TestEnsure_RecoversUnstampedDatabaseOwnedByStampedRole(t *testing.T) {
+	fc := newFakeConn()
+	fc.roleExists, fc.roleConnLimit, fc.roleComment = true, DefaultConnectionLimit, OwnerComment(testOwnerUID)
+	fc.dbExists, fc.dbOwner = true, "hs_alpha"
+	p := newTestProvisioner(t, fc.dialer())
+
+	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
+	require.Equal(t, OwnerComment(testOwnerUID), fc.dbComment)
+	require.False(t, fc.executed("CREATE DATABASE"))
+}
+
+// Re-review 6.6 NM1: everything that cannot be attributed to this Tenant
+// is refused before any statement runs.
+func TestEnsure_RefusesUnattributableRoleOrDatabase(t *testing.T) {
+	other := OwnerComment("11111111-2222-4333-8444-555555555555")
+	ours := OwnerComment(testOwnerUID)
+
+	for name, fc := range map[string]*fakeConn{
+		"role stamped other, no database": {roleExists: true, roleComment: other},
+		"role unstamped, no database":     {roleExists: true},
+		"role stamped other, database ours": {
+			roleExists: true, roleComment: other,
+			dbExists: true, dbOwner: "hs_alpha", dbComment: ours,
+		},
+		"unstamped database owned by another role": {
+			roleExists: true, roleComment: ours,
+			dbExists: true, dbOwner: "mallory",
+		},
+		"unstamped database, unstamped role": {
+			roleExists: true,
+			dbExists:   true, dbOwner: "hs_alpha",
+		},
+		"unstamped database, no role": {dbExists: true, dbOwner: "hs_alpha"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc.maxConnections, fc.reserved, fc.roleConnLimit = 100, 3, DefaultConnectionLimit
+			p := newTestProvisioner(t, fc.dialer())
+
+			err := p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID)
+			require.ErrorIs(t, err, ErrForeignDatabase)
+			require.Empty(t, fc.execs, "nothing may be modified")
+		})
+	}
+}
+
+// Review 6.4 M4: the owning Tenant's own database is reconciled normally;
+// a role predating role stamps is stamped (re-review 6.6 NM1).
 func TestEnsure_AcceptsSameUID(t *testing.T) {
 	fc := newFakeConn()
 	fc.dbExists, fc.dbOwner, fc.dbComment = true, "hs_alpha", OwnerComment(testOwnerUID)
@@ -307,4 +384,9 @@ func TestEnsure_AcceptsSameUID(t *testing.T) {
 	require.False(t, fc.executed("CREATE DATABASE"))
 	require.False(t, fc.executed("COMMENT ON DATABASE"), "an existing stamp is not rewritten")
 	require.True(t, fc.executed(`ALTER ROLE "hs_alpha" WITH PASSWORD $1`))
+	require.Equal(t, OwnerComment(testOwnerUID), fc.roleComment, "the unstamped role is stamped")
+
+	fc.execs = nil
+	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
+	require.False(t, fc.executed("COMMENT ON ROLE"), "an existing role stamp is not rewritten")
 }
