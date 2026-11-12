@@ -214,6 +214,13 @@ pin_upstream_images() {
 # Cluster prerequisites at the pinned versions.
 
 install_prereqs() {
+	# Isolate helm from the operator's personal repositories: helm 4 loads every
+	# configured repo index even with --repo, and a stale entry fails the install.
+	export HELM_REPOSITORY_CONFIG="${WORK}/helm/repositories.yaml"
+	export HELM_REPOSITORY_CACHE="${WORK}/helm/cache"
+	export HELM_REGISTRY_CONFIG="${WORK}/helm/registry.json"
+	mkdir -p "${WORK}/helm/cache"
+	: >"${HELM_REPOSITORY_CONFIG}"
 	run_cmd --timeout 900 -- helm --kube-context "${KCTX}" upgrade --install cert-manager cert-manager \
 		--repo https://charts.jetstack.io --version "${CERT_MANAGER_VERSION}" \
 		-n cert-manager --create-namespace --set crds.enabled=true --wait --timeout 10m
