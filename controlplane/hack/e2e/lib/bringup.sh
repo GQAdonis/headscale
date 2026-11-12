@@ -248,6 +248,7 @@ run_spike() {
 	(umask 077 && : >"${WORK}/spike-secrets")
 	run_cmd --timeout 1800 -- env "KUBECTL=kubectl --context ${KCTX}" "SPIKE_SECRETS_FILE=${WORK}/spike-secrets" \
 		bash "${REPO}/controlplane/hack/spike-ts2021/run.sh" "${sdir}"
+	local spike_rc=${RC}
 	SPIKE_VERDICT=$(cat "${sdir}/verdict" 2>/dev/null || echo UNKNOWN)
 	local line
 	while IFS= read -r line; do register_secret "${line}"; done <"${WORK}/spike-secrets"
@@ -263,8 +264,12 @@ run_spike() {
 	# objects stay; the dev overlay applies the identical objects, so the
 	# Envoy Service (and its ClusterIP) and the dev CA are not recreated.
 	run_cmd --timeout 300 -- kubectl --context "${KCTX}" delete namespace tenant-spike spike-client --ignore-not-found --wait=true
+	if [[ ${SPIKE_VERDICT} == FAIL ]]; then
+		STEP_NOTE="spike-ts2021 verdict FAIL (exit ${spike_rc}): Envoy did not carry the /ts2021 upgrade; BLOCKED-escalate to the operator per controlplane/hack/spike-ts2021/README.md"
+		return 1
+	fi
 	if [[ ${SPIKE_VERDICT} != PASS ]]; then
-		STEP_NOTE="spike-ts2021 verdict ${SPIKE_VERDICT} (exit ${RC}); BLOCKED-escalate to the operator per controlplane/hack/spike-ts2021/README.md"
+		STEP_NOTE="spike-ts2021 verdict ${SPIKE_VERDICT} (exit ${spike_rc}): spike setup did not complete, so the upgrade was not exercised (see spike-ts2021/run.log and apply.txt)"
 		return 1
 	fi
 	return 0

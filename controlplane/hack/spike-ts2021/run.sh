@@ -38,7 +38,7 @@ k -n envoy-gateway-system get deploy envoy-gateway -o jsonpath='{.spec.template.
 	>"${evidence}/envoy-gateway-image.txt" || precondition "envoy-gateway controller not found"
 
 log "apply spike manifests"
-k apply -k "${here}" | tee "${evidence}/apply.txt"
+k apply -k "${here}" >"${evidence}/apply.txt" 2>&1 || { cat "${evidence}/apply.txt" >&2; precondition "kubectl apply of the spike manifests failed (see apply.txt)"; }
 
 log "wait for the dev CA, the wildcard certificate and the Gateway"
 k -n cert-manager wait certificate/controlplane-dev-ca --for=condition=Ready --timeout=180s

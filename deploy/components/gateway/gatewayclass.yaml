@@ -6,4 +6,4 @@ metadata:
   name: headscale-tenants
 spec:
   controllerName: gateway.envoyproxy.io/gatewayclass-controller
-  description: Shared HTTPS Gateway for per-tenant headscale instances (<tenant>.know-me.tools).
+  description: Shared HTTPS Gateway for per-tenant headscale instances
