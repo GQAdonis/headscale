@@ -10,7 +10,7 @@ ENVOY_GATEWAY_VERSION=v1.9.3
 # Kubernetes >= 1.30 (ValidatingAdmissionPolicy v1). Digest read from
 # Docker Hub on 2026-11-11.
 K3S_IMAGE_DEFAULT="docker.io/rancher/k3s:v1.35.10-k3s1@sha256:8262ca99a558dca0c0437443421986480b2359f9118f2371359f88a41514522f"
-TAILSCALE_IMAGE_TAG="docker.io/tailscale/tailscale:v1.104.6"
+TAILSCALE_IMAGE_TAG="docker.io/tailscale/tailscale:v1.104.4"
 CURL_IMAGE_TAG="docker.io/curlimages/curl:8.11.1"
 
 REQUIRED_TOOLS="docker k3d kubectl helm kustomize go jq curl perl git shasum base64"

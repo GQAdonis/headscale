@@ -37,7 +37,7 @@ relies on it.
 | `namespace.yaml` | `tenant-spike`, labelled like an operator tenant namespace; `spike-client` for the device |
 | `headscale.yaml` | headscale 0.29.7 (released image, digest-pinned), sqlite, `server_url https://spike.know-me.tools` |
 | `httproute.yaml` | Same shape as the operator's route (`internal/workload/httproute.go`) |
-| `client.yaml` | `tailscale/tailscale:v1.104.6` in userspace mode; `hostAliases` → Envoy Service ClusterIP; `SSL_CERT_FILE` → dev CA |
+| `client.yaml` | `tailscale/tailscale:v1.104.4` in userspace mode; `hostAliases` → Envoy Service ClusterIP; `SSL_CERT_FILE` → dev CA |
 | `run.sh` | The procedure; writes evidence and a `verdict` file |
 | `envoypatchpolicy-fallback.yaml` | Documented fallback, never applied by `run.sh` |
 
@@ -55,7 +55,7 @@ helm install eg oci://docker.io/envoyproxy/gateway-helm \
 ```
 
 Images: `ghcr.io/juanfont/headscale:0.29.7@sha256:11f8…b970`,
-`docker.io/tailscale/tailscale:v1.104.6`, `docker.io/curlimages/curl:8.11.1`,
+`docker.io/tailscale/tailscale:v1.104.4`, `docker.io/curlimages/curl:8.11.1`,
 plus Envoy Gateway's own images. Host tools: `kubectl`, `jq`, `curl`.
 
 ## Run

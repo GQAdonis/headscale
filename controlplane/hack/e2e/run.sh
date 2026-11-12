@@ -400,7 +400,7 @@ finish() {
 		    "operator started with --zap-log-level=debug (generated overlay) so /verify decisions are logged per node key (SC-7)",
 		    "images pinned by k3d registry digest through a generated overlay; committed overlays unchanged",
 		    "headscale-image set through configMapGenerator behavior: replace (immutable operator config) in the generated overlay",
-		    "operator egress to the API server: NetworkPolicy controlplane-operator-apiserver-egress patched to this cluster's kubernetes Service IP and endpoint IPs (replaces the dev overlay's 0.0.0.0/0 on 443/6443)"
+		    "operator egress to the API server: NetworkPolicy controlplane-operator-apiserver-egress patched to the cluster kubernetes Service IP and endpoint IPs (replaces the dev overlay 0.0.0.0/0 on 443/6443)"
 		  ],
 		  bringup: {verdict: $bringup, reason: $bringupReason, steps: $steps[0]},
 		  spikeTs2021: {verdict: $spike, evidence: "spike-ts2021/"},

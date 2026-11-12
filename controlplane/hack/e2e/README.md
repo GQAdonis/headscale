@@ -32,7 +32,7 @@ sc8-1..sc8-5), Postgres, the operator, the derper, Envoy and cert-manager.
 |---|---|---|
 | preflight | infra (BLOCKED) | tools, versions, Docker daemon |
 | cluster | infra (BLOCKED) | deletes any previous `mtcp-e2e` and its registry, then `k3d registry create mtcp-e2e-registry.localhost --port 127.0.0.1:<port>` (`docker port` must show loopback-only bindings, recorded in `registry-binding.json`) and `k3d cluster create` (k3s v1.35.10 pinned by digest, Traefik disabled, 1 server + 1 agent, `--registry-use`) |
-| upstream-images | infra (BLOCKED) | pulls `tailscale/tailscale:v1.104.6` and `curlimages/curl:8.11.1`, pins them by digest, recorded `pinnedBy: tofu-tag` in `images-upstream.jsonl` |
+| upstream-images | infra (BLOCKED) | pulls `tailscale/tailscale:v1.104.4` and `curlimages/curl:8.11.1`, pins them by digest, recorded `pinnedBy: tofu-tag` in `images-upstream.jsonl` |
 | build-images | product (FAIL) | builds from this tree and pushes to the k3d registry: headscale (`images/headscale.Dockerfile`, official-image layout), operator (`controlplane/Dockerfile`), derper (`controlplane/hack/derper/Dockerfile`), derpprobe (`images/derpprobe.Dockerfile`); derper and derpprobe at the root `go.mod`'s `tailscale.com` version; and derpflood (`images/derpflood.Dockerfile`, SEC-6); each pinned by digest only when the local push digest (`RepoDigests`) equals the registry's manifest digest (both recorded) |
 | build-tools | product (FAIL) | `go build` of `hack/e2e/assert` and `hack/checkderpmap` |
 | prerequisites | infra (BLOCKED) | Helm: cert-manager v1.21.3, Envoy Gateway v1.9.3 |
