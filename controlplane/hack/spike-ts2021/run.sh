@@ -10,6 +10,9 @@
 # Usage: run.sh <evidence-dir>
 #   KUBECTL   kubectl command (default: kubectl), e.g. "kubectl --context k3d-mtcp-e2e"
 #   SPIKE_SOAK  optional soak duration in seconds after registration (default 0)
+#   SPIKE_SECRETS_FILE  optional private file (mode 600) the minted pre-auth
+#               key is appended to, so the caller (the e2e harness) can
+#               register it for redaction; never printed or put on argv
 #
 # Exit codes: 0 PASS; 1 FAIL (upgrade not forwarded or client not online:
 # the change is BLOCKED and escalated, see README.md); 2 precondition error.
@@ -62,7 +65,7 @@ k -n envoy-gateway-system get pod "${proxy}" -o jsonpath='{.spec.containers[*].i
 # The Envoy admin interface listens on localhost:19000 inside the proxy pod.
 k -n envoy-gateway-system port-forward "pod/${proxy}" 19000:19000 >"${evidence}/port-forward.log" 2>&1 &
 pf=$!
-trap 'kill ${pf} 2>/dev/null || true' EXIT
+trap 'kill ${pf} 2>/dev/null || true; rm -f "${keyfile:-}"' EXIT
 sleep 3
 curl -fsS 'http://127.0.0.1:19000/config_dump?resource=dynamic_route_configs' >"${evidence}/route-config-dump.json" ||
 	fail "could not read the Envoy config dump"
@@ -86,9 +89,17 @@ user_id=$(hs users list -o json | jq -r '.[] | select(.name=="spike") | .id')
 [[ -n "${user_id}" ]] || fail "could not create or find user spike"
 authkey=$(hs preauthkeys create --user "${user_id}" --expiration 1h -o json | jq -r '.key')
 [[ -n "${authkey}" && "${authkey}" != null ]] || fail "could not create a pre-auth key"
-# The key goes straight into a Secret; it is never written to the evidence.
-k -n spike-client create secret generic spike-authkey --from-literal=authkey="${authkey}" --dry-run=client -o yaml | k apply -f - >/dev/null
+# The key goes into a Secret from a mode-600 temp file (never argv, review
+# 6.4 N5) and is never written to the evidence.
+keyfile=$(mktemp "${TMPDIR:-/tmp}/spike-authkey.XXXXXX")
+chmod 600 "${keyfile}" # removed below and by the EXIT trap set above
+printf '%s' "${authkey}" >"${keyfile}"
+if [[ -n ${SPIKE_SECRETS_FILE:-} ]]; then
+	printf '%s\n' "${authkey}" >>"${SPIKE_SECRETS_FILE}"
+fi
 unset authkey
+k -n spike-client create secret generic spike-authkey --from-file=authkey="${keyfile}" --dry-run=client -o yaml | k apply -f - >/dev/null
+rm -f "${keyfile}"
 
 log "start the tailscale client"
 k -n spike-client delete pod tailscale --ignore-not-found --wait=true

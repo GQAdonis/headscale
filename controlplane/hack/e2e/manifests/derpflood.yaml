@@ -1,0 +1,46 @@
+# SEC-6 flood (template; __DERPFLOOD_IMAGE__): derpflood opens 300
+# concurrent DERP connections per wave to derp.know-me.tools, each with a
+# fresh node key that no tenant registered, so every one costs the shared
+# derper a /verify call to the operator. The harness judges the operator
+# (memory, restarts, overloaded/rate_limited counters) and a concurrent
+# alpha DERP ping, not derpflood's own summary.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: derpflood
+  namespace: e2e-harness
+  labels:
+    app.kubernetes.io/name: e2e-derpflood
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: derpflood
+      image: __DERPFLOOD_IMAGE__
+      args:
+        - -url=https://derp.know-me.tools/derp
+        - -n=300
+        - -waves=3
+        - -hold=10s
+        - -timeout=20s
+      env:
+        - name: SSL_CERT_FILE
+          value: /etc/e2e-ca/ca.crt
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+  volumes:
+    - name: ca
+      configMap:
+        name: e2e-ca

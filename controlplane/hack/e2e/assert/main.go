@@ -13,6 +13,7 @@
 //	same-nodes      SC-9  nodes kept their identity across an instance restart
 //	monitor-select  SC-10 Services a ServiceMonitor's selector picks
 //	prefix          SC-1/SC-2 prefix containment and an unassigned address
+//	outside         SEC-4 cluster prefixes and addresses outside a range (CGNAT)
 //
 // It prints no credential: its inputs carry node keys and prefixes, which
 // are public within the cluster.
@@ -49,6 +50,7 @@ func subcommands() map[string]subcommand {
 		"same-nodes":     runSameNodes,
 		"monitor-select": runMonitorSelect,
 		"prefix":         runPrefix,
+		"outside":        runOutside,
 	}
 }
 
@@ -58,7 +60,7 @@ func main() {
 
 func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: assert <netmap-clean|disjoint|same-nodes|monitor-select|prefix> [flags]")
+		fmt.Fprintln(stderr, "usage: assert <netmap-clean|disjoint|same-nodes|monitor-select|prefix|outside> [flags]")
 
 		return exitUsage
 	}

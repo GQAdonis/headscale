@@ -156,3 +156,26 @@ func TestPrefix(t *testing.T) {
 	require.Equal(t, exitHolds, code)
 	require.Equal(t, "100.64.7.253\n", stdout)
 }
+
+func TestOutside(t *testing.T) {
+	tests := []struct {
+		name     string
+		prefixes string
+		expected int
+	}{
+		{name: "k3s defaults are outside cgnat", prefixes: "10.42.0.0/24,10.42.1.0/24,10.43.0.0/16,172.18.0.2,172.18.0.3", expected: exitHolds},
+		{name: "pod range inside cgnat", prefixes: "10.42.0.0/24,100.64.0.0/16", expected: exitViolated},
+		{name: "node address inside cgnat", prefixes: "172.18.0.2,100.100.1.7", expected: exitViolated},
+		{name: "range enclosing cgnat", prefixes: "100.0.0.0/8", expected: exitViolated},
+		{name: "ipv6 node address", prefixes: "fd00::1", expected: exitHolds},
+		{name: "unparsable entry", prefixes: "10.42.0.0/24,nope", expected: exitUsage},
+		{name: "empty list", prefixes: "", expected: exitUsage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, _, _ := run(t, "", "outside", "-cidr", "100.64.0.0/10", "-prefixes", tt.prefixes)
+			require.Equal(t, tt.expected, code)
+		})
+	}
+}

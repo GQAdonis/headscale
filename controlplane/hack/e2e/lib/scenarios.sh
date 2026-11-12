@@ -40,7 +40,7 @@ sc1() {
 	if [[ ${ok} == true ]]; then
 		for t in alpha bravo; do
 			run_cmd -- kubectl --context "${KCTX}" get tenant "${t}" -o json
-			cp "${OUT}" "${RUN_DIR}/tenant-${t}.json"
+			save_evidence "${OUT}" "${RUN_DIR}/tenant-${t}.json"
 			j=${OUT}
 			[[ $(jq -r '.status.hostname' "$j") == "${t}.know-me.tools" ]] || { ok=false; obs="${obs}${t} hostname $(jq -r .status.hostname "$j"); "; }
 			[[ -n $(jq -r '.status.preAuthKeySecret // empty' "$j") ]] || { ok=false; obs="${obs}${t} preAuthKeySecret unset; "; }
@@ -159,7 +159,7 @@ sc4() {
 		if [[ ${c} == alpha-c1 ]]; then other=alpha-c2; else other=alpha-c1; fi
 		key=$(client_key "${other}")
 		ts "${c}" status --json
-		cp "${OUT}" "${RUN_DIR}/sc4-${c}-status.json"
+		save_evidence "${OUT}" "${RUN_DIR}/sc4-${c}-status.json"
 		assert_run --stdin "${RUN_DIR}/sc4-${c}-status.json" -- "${ASSERT}" netmap-clean \
 			-forbidden-file "${forbidden}" -require "${key}"
 		obs="${obs}${c}: exit ${RC} $(cat "${OUT}" "${ERR}" | head -c 300 | tr '\n' ' '); "
@@ -272,19 +272,33 @@ sc6() {
 	unset key
 
 	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete pod sc6-alpha-on-bravo sc6-bravo-on-bravo --ignore-not-found --wait=false
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete secret sc6-alpha-on-bravo-key sc6-bravo-on-bravo-key --ignore-not-found
+	drop_key_secret sc6-alpha-on-bravo-key
+	drop_key_secret sc6-bravo-on-bravo-key
 }
 
 # ---------------------------------------------------------------------------
 # SC-7 Shared derper relays only verified nodes.
 
-# verify_metric NAME LABELS: value of an operator counter (0 if absent).
+# verify_metric NAME [FILTER...]: an operator counter summed over every
+# operator pod (0 if absent). The Service load-balances across the two
+# replicas, so it is never read through it.
 verify_metric() {
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness exec toolbox -- \
-		curl -sS --max-time 10 http://controlplane-operator-metrics.controlplane-system.svc:8080/metrics
-	local v
-	v=$(grep "^$1{" "${OUT}" | grep -F "$2" | grep -F "$3" | awk '{print $NF}' | head -n 1)
-	printf '%s\n' "${v:-0}"
+	local f="${WORK}/opmetrics-${RANDOM}${RANDOM}.txt"
+	operator_metrics "${f}"
+	metric_sum "${f}" "$@"
+	rm -f "${f}"
+}
+
+# restore_sc7_policy: re-apply NetworkPolicy derper-egress-verify and
+# restart the derper. Pushed before SC-7's control deletes the policy, so an
+# abort in between still restores it (review 6.4 N6).
+restore_sc7_policy() {
+	local rc
+	run_cmd -- kubectl --context "${KCTX}" apply -f "${REPO}/deploy/components/derper/networkpolicy.yaml"
+	rc=${RC}
+	run_cmd -- kubectl --context "${KCTX}" -n controlplane-derp rollout restart deployment/derper
+	run_cmd --timeout 200 -- kubectl --context "${KCTX}" -n controlplane-derp rollout status deployment/derper --timeout=180s
+	((rc == 0 && RC == 0))
 }
 
 derper_log_since() {
@@ -309,8 +323,9 @@ sc7() {
 	done
 
 	# b) a verify call per connecting node: the operator logs each decision
-	#    (V(1), enabled for the run) with the node-key prefix.
-	save_log controlplane-system deployment/controlplane-operator operator-sc7.log
+	#    (V(1), enabled for the run) with the node-key prefix. Both operator
+	#    replicas serve /verify, so the logs of every pod are read.
+	save_operator_logs operator-sc7.log
 	for c in alpha-c1 alpha-c2 bravo-c1 bravo-c2; do
 		key=$(client_key "${c}")
 		hex=${key#nodekey:}
@@ -322,6 +337,15 @@ sc7() {
 			ok=false
 			obs="${obs}NO verify allow logged for ${c} (nodekey:${hex}…); "
 		fi
+	done
+
+	#    M5 (review 6.4): any-admit-wins is observable per tenant: each of
+	#    alpha and bravo admitted at least its two clients.
+	local admits
+	for t in alpha bravo; do
+		admits=$(verify_metric controlplane_verify_tenant_admits_total "tenant=\"${t}\"")
+		if ((admits < 2)); then ok=false; fi
+		obs="${obs}controlplane_verify_tenant_admits_total{tenant=\"${t}\"} summed over operator pods = ${admits} (need >= 2); "
 	done
 
 	# c) every tenant's rendered DERP map: only derp.know-me.tools, no derp.urls.
@@ -351,12 +375,13 @@ sc7() {
 	fi
 	obs="${obs}GET https://derp.know-me.tools/derp/probe -> ${pcode} from ${pip}, derper headers $(grep -ci '^access-control-allow-origin' "${OUT}"), envoy server header $(grep -ci '^server: envoy' "${OUT}")"
 	part SC-7 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"DERP-only pings alpha-c1->alpha-c2 and bravo-c1->bravo-c2 via DERP(know-me); operator verify decisions per node; checkderpmap per tenant; DNS and /derp/probe from client pods" "${obs}"
+		"DERP-only pings alpha-c1->alpha-c2 and bravo-c1->bravo-c2 via DERP(know-me); operator verify decisions per node; per-tenant admits >= 2 for alpha and bravo; checkderpmap per tenant; DNS and /derp/probe from client pods" "${obs}"
 
 	# e) Negative control 1: /verify unreachable -> fail closed.
 	SECTION=SC-7.negativeControl
 	ok=true
 	obs=""
+	restore_push restore_sc7_policy
 	run_cmd -- kubectl --context "${KCTX}" -n controlplane-derp delete networkpolicy derper-egress-verify
 	((RC == 0)) || ok=false
 	# Pooled keep-alive connections can outlive the policy change: restart
@@ -383,13 +408,11 @@ sc7() {
 	unset key
 
 	# Restore the policy and the derper before anything else runs.
-	run_cmd -- kubectl --context "${KCTX}" apply -f "${REPO}/deploy/components/derper/networkpolicy.yaml"
-	local restore_rc=${RC}
-	run_cmd -- kubectl --context "${KCTX}" -n controlplane-derp rollout restart deployment/derper
-	run_cmd --timeout 200 -- kubectl --context "${KCTX}" -n controlplane-derp rollout status deployment/derper --timeout=180s
-	if ((restore_rc != 0 || RC != 0)); then
+	if restore_sc7_policy; then
+		restore_pop restore_sc7_policy
+	else
 		ok=false
-		obs="${obs}RESTORE of derper-egress-verify failed (exit ${restore_rc}/${RC}); "
+		obs="${obs}RESTORE of derper-egress-verify failed (left for the EXIT trap); "
 	fi
 	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete pod alpha-c3 --ignore-not-found --wait=false
 
@@ -411,6 +434,41 @@ sc7() {
 	obs="${obs}unregistered derpprobe keys: derper 'rejected: admission controller' lines: ${denied}; all_deny decisions ${before} -> ${after}"
 	part SC-7 negativeControl "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
 		"delete NetworkPolicy derper-egress-verify, restart derper, start alpha-c3 and DERP-ping alpha-c1; then restore and run derpprobe with fresh unregistered node keys" "${obs}"
+
+	sc7_session_persistence
+}
+
+# sc7_session_persistence: R4 second half (review 6.4 M1, risk acceptance
+# A4). Recorded, never a verdict: a node removed from its tenant keeps an
+# established DERP session until it disconnects; expected to persist.
+sc7_session_persistence() {
+	SECTION=SC-7.r4
+	local key ip1 nodeid pkey obs="" since closed persisted
+	key=$(mint_preauth alpha) || key=""
+	if [[ -z ${key} ]] || ! start_client alpha-c4 alpha "${key}"; then
+		unset key
+		observe SC-7 "R4 session persistence (A4)" "not observed: alpha-c4 could not join"
+		return 0
+	fi
+	unset key
+	ip1=$(client_ipv4 alpha-c1)
+	ts alpha-c4 ping --until-direct=false --c 3 --timeout 3s "${ip1}"
+	obs="before removal: alpha-c4 DERP ping to alpha-c1 exit ${RC}; "
+	pkey=$(client_key alpha-c4)
+	nodes alpha
+	nodeid=$(jq -r '.nodes[] | select(.name == "alpha-c4") | .id' "${API_BODY}" | head -n 1)
+	since=$(now)
+	hs_api alpha "${ALPHA_ADMIN}" DELETE "/api/v1/node/${nodeid}"
+	obs="${obs}DELETE /api/v1/node/${nodeid} (alpha-c4) -> HTTP ${API_CODE}; "
+	sleep 15
+	derper_log_since "${since}" >"${RUN_DIR}/logs/derper-sc7-r4.log"
+	closed=no
+	if grep -F "${pkey}" "${RUN_DIR}/logs/derper-sc7-r4.log" | grep -Eqi 'closed|disconnect|removing'; then closed=yes; fi
+	ts alpha-c4 ping --until-direct=false --c 3 --timeout 3s "${ip1}"
+	persisted=$([[ ${closed} == no ]] && echo yes || echo no)
+	obs="${obs}15s after removal: derper logged a close for alpha-c4's key: ${closed}; alpha-c4 DERP ping to alpha-c1 exit ${RC}; session persisted (expected, accepted A4): ${persisted}"
+	observe SC-7 "R4 session persistence after node removal (expected to persist; accepted A4, review 6.4 M1)" "${obs}"
+	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete pod alpha-c4 --ignore-not-found --wait=false
 }
 
 # ---------------------------------------------------------------------------
@@ -430,8 +488,10 @@ sc8() {
 		ok=false
 		obs="not all of sc8-1..sc8-5 Ready within 1200s: $(k get tenants 2>&1 | tr '\n' ';'); "
 	fi
+	local t
+	for t in sc8-1 sc8-2 sc8-3 sc8-4 sc8-5; do register_tenant_secrets "${t}"; done
 	run_cmd -- kubectl --context "${KCTX}" get tenants -o json
-	cp "${OUT}" "${RUN_DIR}/sc8-tenants.json"
+	save_evidence "${OUT}" "${RUN_DIR}/sc8-tenants.json"
 	assert_run --stdin "${RUN_DIR}/sc8-tenants.json" -- "${ASSERT}" disjoint -require alpha,bravo,sc8-1,sc8-2,sc8-3,sc8-4,sc8-5
 	((RC == 0)) || ok=false
 	obs="${obs}disjoint: exit ${RC} $(cat "${OUT}" "${ERR}" | head -c 300 | tr '\n' ' '); prefixes: $(jq -c '[.items[] | {n: .metadata.name, v4: .status.ipv4Prefix, v6: .status.ipv6Prefix}]' "${RUN_DIR}/sc8-tenants.json")"
@@ -456,7 +516,7 @@ sc8() {
 
 alpha_same_nodes() {
 	nodes alpha
-	cp "${API_BODY}" "${RUN_DIR}/sc9-nodes-after.json"
+	save_evidence "${API_BODY}" "${RUN_DIR}/sc9-nodes-after.json"
 	[[ ${API_CODE} == 200 ]] || return 1
 	assert_run -- "${ASSERT}" same-nodes -before "${RUN_DIR}/sc9-nodes-before.json" \
 		-after "${RUN_DIR}/sc9-nodes-after.json" -names alpha-c1,alpha-c2
@@ -467,7 +527,7 @@ sc9() {
 	local verdict=FAIL obs
 	SECTION=SC-9.oracle
 	nodes alpha
-	cp "${API_BODY}" "${RUN_DIR}/sc9-nodes-before.json"
+	save_evidence "${API_BODY}" "${RUN_DIR}/sc9-nodes-before.json"
 	run_cmd -- kubectl --context "${KCTX}" -n tenant-alpha delete pod -l app.kubernetes.io/name=headscale --wait=true
 	run_cmd --timeout 360 -- kubectl --context "${KCTX}" -n tenant-alpha rollout status deployment/headscale --timeout=300s
 	if poll 240 10 alpha_same_nodes; then verdict=PASS; fi

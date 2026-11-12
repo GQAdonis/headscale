@@ -1,0 +1,8 @@
+# SEC-7: a tenant whose database hs_sec7f (and role) the admin created
+# beforehand with a foreign tenancy.know-me.tools/tenant-uid comment; the
+# operator must refuse it (DatabaseRefused) without touching the role
+# (review 6.4 M4).
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sec7f

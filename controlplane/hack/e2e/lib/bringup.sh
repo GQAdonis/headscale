@@ -72,10 +72,36 @@ delete_cluster_and_registry() {
 	fi
 }
 
+# registry_bound_to_loopback: every published port of the registry
+# container is bound to 127.0.0.1 (review 6.4 N4/R15: k3d defaults the host
+# side to 0.0.0.0, and the registry is plain HTTP without authentication).
+# Writes registry-binding.json.
+registry_bound_to_loopback() {
+	run_cmd -- docker port "k3d-${REGISTRY_NAME}"
+	local ok=true line bindings=""
+	if ((RC != 0)) || [[ ! -s ${OUT} ]]; then ok=false; fi
+	while IFS= read -r line; do
+		[[ -n ${line} ]] || continue
+		bindings="${bindings}${line};"
+		case ${line##*-> } in
+		127.0.0.1:*) ;;
+		*) ok=false ;;
+		esac
+	done <"${OUT}"
+	jq -n --arg r "k3d-${REGISTRY_NAME}" --arg b "${bindings}" --argjson ok "${ok}" --arg p "${REGISTRY_PORT}" \
+		'{registry: $r, hostPort: $p, bindings: ($b | split(";") | map(select(. != ""))), loopbackOnly: $ok}' \
+		>"${RUN_DIR}/registry-binding.json"
+	[[ ${ok} == true ]]
+}
+
 cluster_up() {
 	delete_cluster_and_registry
-	run_cmd --timeout 120 -- k3d registry create "${REGISTRY_NAME}" --port "${REGISTRY_PORT}"
+	run_cmd --timeout 120 -- k3d registry create "${REGISTRY_NAME}" --port "127.0.0.1:${REGISTRY_PORT}"
 	if ((RC != 0)); then STEP_NOTE="k3d registry create failed"; return 1; fi
+	if ! registry_bound_to_loopback; then
+		STEP_NOTE="registry k3d-${REGISTRY_NAME} is not bound to 127.0.0.1 only (registry-binding.json)"
+		return 1
+	fi
 	run_cmd --timeout 600 -- k3d cluster create "${CLUSTER}" \
 		--image "${K3S_IMAGE}" \
 		--servers 1 --agents 1 \
@@ -86,7 +112,7 @@ cluster_up() {
 	if ((RC != 0)); then STEP_NOTE="k3d cluster create failed"; return 1; fi
 	run_cmd -- kubectl --context "${KCTX}" version -o json
 	if ((RC != 0)); then STEP_NOTE="cluster API unreachable"; return 1; fi
-	cp "${OUT}" "${RUN_DIR}/kubernetes-version.json"
+	save_evidence "${OUT}" "${RUN_DIR}/kubernetes-version.json"
 	return 0
 }
 
@@ -103,24 +129,40 @@ registry_digest() {
 		tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}'
 }
 
+# local_push_digest NAME: the digest the local Docker daemon recorded for
+# localhost:${REGISTRY_PORT}/NAME when it pushed it (RepoDigests).
+local_push_digest() {
+	docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "localhost:${REGISTRY_PORT}/$1:e2e" 2>/dev/null |
+		sed -n "s|^localhost:${REGISTRY_PORT}/$1@\(sha256:[a-f0-9]\{64\}\)\$|\1|p" | head -n 1
+}
+
 # build_push NAME CONTEXT DOCKERFILE [BUILD-ARGS...]: sets IMG_REF to the
-# in-cluster reference pinned by digest.
+# in-cluster reference pinned by digest. The digest is the one the local
+# push produced; the registry must serve the same digest for the tag, or
+# the step fails (review 6.4 N4: a digest read back from the tag alone
+# would pin whatever another writer pushed in between). Both digests are
+# recorded.
 build_push() {
-	local name=$1 ctx=$2 file=$3 digest
+	local name=$1 ctx=$2 file=$3 digest local_digest
 	shift 3
 	local host_ref="localhost:${REGISTRY_PORT}/${name}:e2e"
 	run_cmd --timeout 2400 -- docker build -f "${file}" "$@" -t "${host_ref}" "${ctx}"
 	if ((RC != 0)); then STEP_NOTE="docker build ${name} failed"; return 1; fi
 	run_cmd --timeout 600 -- docker push "${host_ref}"
 	if ((RC != 0)); then STEP_NOTE="docker push ${name} failed"; return 1; fi
+	local_digest=$(local_push_digest "${name}")
 	digest=$(registry_digest "${name}" e2e)
-	if [[ ! ${digest} =~ ^sha256:[a-f0-9]{64}$ ]]; then
-		STEP_NOTE="no manifest digest for ${name} from the registry"
+	if [[ ! ${local_digest} =~ ^sha256:[a-f0-9]{64}$ || ! ${digest} =~ ^sha256:[a-f0-9]{64}$ || ${digest} != "${local_digest}" ]]; then
+		jq -cn --arg n "${name}" --arg l "${local_digest}" --arg d "${digest}" --arg f "${file}" \
+			'{name: $n, localDigest: $l, registryDigest: $d, digestsMatch: false, dockerfile: $f, builtFrom: "this tree"}' \
+			>>"${RUN_DIR}/images-built.jsonl"
+		STEP_NOTE="${name}: local push digest '${local_digest}' and registry digest '${digest}' are missing or differ"
 		return 1
 	fi
 	IMG_REF="k3d-${REGISTRY_NAME}:${REGISTRY_PORT}/${name}@${digest}"
-	jq -cn --arg n "${name}" --arg r "${IMG_REF}" --arg d "${digest}" --arg f "${file}" \
-		'{name: $n, ref: $r, digest: $d, dockerfile: $f, builtFrom: "this tree"}' >>"${RUN_DIR}/images-built.jsonl"
+	jq -cn --arg n "${name}" --arg r "${IMG_REF}" --arg d "${digest}" --arg l "${local_digest}" --arg f "${file}" \
+		'{name: $n, ref: $r, digest: $d, localDigest: $l, registryDigest: $d, digestsMatch: true,
+		  pinnedBy: "local-push-digest==registry-digest", dockerfile: $f, builtFrom: "this tree"}' >>"${RUN_DIR}/images-built.jsonl"
 	return 0
 }
 
@@ -138,11 +180,17 @@ build_images() {
 	build_push derpprobe-dev "${E2E_DIR}/images" "${E2E_DIR}/images/derpprobe.Dockerfile" \
 		--build-arg "TAILSCALE_VERSION=${TAILSCALE_GO_VERSION}" || return 1
 	DERPPROBE_REF=${IMG_REF}
+	# SEC-6 /verify flood client (images/derpflood, its own Go module).
+	build_push derpflood-dev "${E2E_DIR}/images" "${E2E_DIR}/images/derpflood.Dockerfile" \
+		--build-arg "TAILSCALE_VERSION=${TAILSCALE_GO_VERSION}" || return 1
+	DERPFLOOD_REF=${IMG_REF}
 	return 0
 }
 
 # pin_upstream TAG: pull an upstream image and print it pinned by its
-# registry digest (repo@sha256:...). Infra step: failure => BLOCKED.
+# registry digest (repo@sha256:...). Infra step: failure => BLOCKED. The
+# pin is trust-on-first-use of the tag at pull time (review 6.4 N4) and is
+# recorded as such in images-upstream.jsonl.
 pin_upstream() {
 	local tag=$1 repo digest
 	run_cmd --timeout 600 -- docker pull "${tag}"
@@ -151,6 +199,8 @@ pin_upstream() {
 	digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${tag}" 2>/dev/null |
 		sed -n 's/^.*@\(sha256:[a-f0-9]\{64\}\)$/\1/p' | head -n 1)
 	[[ -n ${digest} ]] || return 1
+	jq -cn --arg t "${tag}" --arg r "${repo}@${digest}" --arg d "${digest}" \
+		'{tag: $t, ref: $r, digest: $d, pinnedBy: "tofu-tag"}' >>"${RUN_DIR}/images-upstream.jsonl"
 	printf '%s@%s\n' "${repo}" "${digest}"
 }
 
@@ -172,7 +222,7 @@ install_prereqs() {
 		--version "${ENVOY_GATEWAY_VERSION}" -n envoy-gateway-system --create-namespace --wait --timeout 10m
 	if ((RC != 0)); then STEP_NOTE="helm install Envoy Gateway ${ENVOY_GATEWAY_VERSION} failed"; return 1; fi
 	run_cmd -- helm --kube-context "${KCTX}" list -A -o json
-	cp "${OUT}" "${RUN_DIR}/helm-releases.json"
+	save_evidence "${OUT}" "${RUN_DIR}/helm-releases.json"
 	return 0
 }
 
@@ -185,13 +235,22 @@ SPIKE_VERDICT=NOT_EXERCISED
 run_spike() {
 	local sdir="${RUN_DIR}/spike-ts2021"
 	mkdir -p "${sdir}"
-	run_cmd --timeout 1800 -- env "KUBECTL=kubectl --context ${KCTX}" bash "${REPO}/controlplane/hack/spike-ts2021/run.sh" "${sdir}"
+	# The spike appends the pre-auth key it mints to this private file (mode
+	# 600 inside ${WORK}) so the harness can register it for redaction; the
+	# key never travels on argv (review 6.4 N5).
+	(umask 077 && : >"${WORK}/spike-secrets")
+	run_cmd --timeout 1800 -- env "KUBECTL=kubectl --context ${KCTX}" "SPIKE_SECRETS_FILE=${WORK}/spike-secrets" \
+		bash "${REPO}/controlplane/hack/spike-ts2021/run.sh" "${sdir}"
 	SPIKE_VERDICT=$(cat "${sdir}/verdict" 2>/dev/null || echo UNKNOWN)
-	# The spike's own evidence may hold logs; redact in place.
+	local line
+	while IFS= read -r line; do register_secret "${line}"; done <"${WORK}/spike-secrets"
+	rm -f "${WORK}/spike-secrets"
+	# The spike's own evidence (logs, policy and route YAML, config dumps)
+	# is redacted in place; only the public CA certificate is left as is.
 	local f
-	for f in "${sdir}"/*.log "${sdir}"/*.txt "${sdir}"/*.json; do
-		[[ -f $f ]] || continue
-		redact <"$f" >"$f.r" && mv "$f.r" "$f"
+	for f in "${sdir}"/*; do
+		[[ -f $f && $(basename "$f") != dev-ca.crt ]] || continue
+		redact_in_place "$f"
 	done
 	# Remove only the spike-specific namespaces. The shared Gateway
 	# objects stay; the dev overlay applies the identical objects, so the
@@ -210,11 +269,65 @@ run_spike() {
 # controlplane/hack/e2e/.work/<run-id>/overlay (gitignored) and is copied
 # into the evidence.
 
+# apiserver_egress_policy FILE: a patch of NetworkPolicy
+# controlplane-operator-apiserver-egress narrowing the operator's egress to
+# this cluster's API server (the kubernetes Service IP on 443 and its
+# endpoints on their port). deploy/base puts controlplane-system under
+# default-deny with a TEST-NET placeholder and deploy/overlays/dev widens it
+# to 0.0.0.0/0 on 443/6443 (review 6.4 M7); NetworkPolicies are additive, so
+# the harness replaces that policy's egress list (strategic merge: the list
+# has no merge key) rather than adding a second policy.
+apiserver_egress_policy() {
+	local out=$1 svc eps ports ip port
+	svc=$(k -n default get svc kubernetes -o 'jsonpath={.spec.clusterIP}' 2>/dev/null)
+	eps=$(k -n default get endpointslices -l kubernetes.io/service-name=kubernetes \
+		-o 'jsonpath={range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}' 2>/dev/null | sort -u)
+	ports=$(k -n default get endpointslices -l kubernetes.io/service-name=kubernetes \
+		-o 'jsonpath={range .items[*].ports[*]}{.port}{"\n"}{end}' 2>/dev/null | sort -u)
+	[[ -n ${svc} && -n ${eps} && -n ${ports} ]] || return 1
+	{
+		printf '# Generated by controlplane/hack/e2e/run.sh for run %s: operator egress\n' "${RUN_ID}"
+		printf '# to the API server of this k3d cluster (Service IP and endpoints).\n'
+		printf 'apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n'
+		printf '  name: controlplane-operator-apiserver-egress\n  namespace: controlplane-system\n'
+		printf 'spec:\n  egress:\n    - to:\n'
+		for ip in ${svc} ${eps}; do
+			printf '        - ipBlock:\n            cidr: %s/32\n' "${ip}"
+		done
+		printf '      ports:\n        - port: 443\n          protocol: TCP\n'
+		for port in ${ports}; do
+			[[ ${port} == 443 ]] && continue
+			printf '        - port: %s\n          protocol: TCP\n' "${port}"
+		done
+	} >"${out}"
+}
+
+# base_uses_config_generator: deploy/base renders the operator config with
+# a configMapGenerator (immutable since review 6.4 M7). The generated
+# overlay then replaces it (behavior: replace); a plain ConfigMap is
+# patched instead.
+base_uses_config_generator() {
+	grep -q 'configMapGenerator' "${REPO}/deploy/base/kustomization.yaml"
+}
+
 write_overlay() {
 	OVERLAY="${E2E_DIR}/.work/${RUN_ID}/overlay"
 	mkdir -p "${OVERLAY}"
 	local op_name=${OPERATOR_REF%@*} op_digest=${OPERATOR_REF#*@}
 	local derp_name=${DERPER_REF%@*} derp_digest=${DERPER_REF#*@}
+	apiserver_egress_policy "${OVERLAY}/apiserver-egress.yaml" || return 1
+	local config_block="" config_patch="  - path: operator-config.yaml"
+	if base_uses_config_generator; then
+		config_patch="  # operator config: configMapGenerator behavior: replace (above)"
+		config_block="configMapGenerator:
+  - name: controlplane-operator-config
+    namespace: controlplane-system
+    behavior: replace
+    literals:
+      - headscale-image=${HEADSCALE_REF}
+    options:
+      immutable: true"
+	fi
 	cat >"${OVERLAY}/kustomization.yaml" <<EOF
 # Generated by controlplane/hack/e2e/run.sh for run ${RUN_ID}. Do not commit.
 # deploy/overlays/dev with every image pinned by the k3d registry's digest.
@@ -222,6 +335,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../../../../../deploy/overlays/dev
+${config_block}
 images:
   - name: headscale-controlplane
     newName: ${op_name}
@@ -230,7 +344,9 @@ images:
     newName: ${derp_name}
     digest: ${derp_digest}
 patches:
-  - path: operator-config.yaml
+${config_patch}
+  # Operator egress narrowed to this cluster's API server (generated).
+  - path: apiserver-egress.yaml
   # Harness-only: the operator logs each /verify decision at V(1) with the
   # node-key prefix; SC-7 needs "a verify call per connecting node".
   - target:
@@ -241,7 +357,8 @@ patches:
         path: /spec/template/spec/containers/0/args/-
         value: --zap-log-level=debug
 EOF
-	cat >"${OVERLAY}/operator-config.yaml" <<EOF
+	if ! base_uses_config_generator; then
+		cat >"${OVERLAY}/operator-config.yaml" <<EOF
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -250,12 +367,17 @@ metadata:
 data:
   headscale-image: ${HEADSCALE_REF}
 EOF
+	fi
 	mkdir -p "${RUN_DIR}/overlay"
-	cp "${OVERLAY}"/*.yaml "${RUN_DIR}/overlay/"
+	local f
+	for f in "${OVERLAY}"/*.yaml; do save_evidence "$f" "${RUN_DIR}/overlay/$(basename "$f")"; done
 }
 
 apply_overlay() {
-	write_overlay
+	if ! write_overlay; then
+		STEP_NOTE="cannot derive the API server egress policy from Service/EndpointSlice default/kubernetes"
+		return 1
+	fi
 	run_cmd --timeout 120 -- kustomize build "${OVERLAY}"
 	if ((RC != 0)); then STEP_NOTE="kustomize build of the generated overlay failed"; return 1; fi
 	cp "${OUT}" "${WORK}/rendered.yaml"
@@ -263,6 +385,14 @@ apply_overlay() {
 	if ((RC != 0)); then STEP_NOTE="kubectl apply of the dev overlay failed"; return 1; fi
 	run_cmd --timeout 120 -- bash "${REPO}/controlplane/hack/dev-secrets.sh" --context "${KCTX}"
 	if ((RC != 0)); then STEP_NOTE="dev-secrets.sh failed"; return 1; fi
+	# Register the Postgres superuser and operator admin passwords up front
+	# (review 6.4 M6), before any scenario can echo them.
+	local pw
+	pw=$(secret_value controlplane-postgres postgres-superuser password) || { STEP_NOTE="postgres-superuser password unreadable"; return 1; }
+	register_secret "${pw}"
+	pw=$(secret_value controlplane-system postgres-admin password) || { STEP_NOTE="postgres-admin password unreadable"; return 1; }
+	register_secret "${pw}"
+	unset pw
 	return 0
 }
 
@@ -360,7 +490,42 @@ load_admin_keys() {
 	register_secret "${ALPHA_ADMIN}"
 	BRAVO_ADMIN=$(secret_value tenant-bravo headscale-admin api-key) || { STEP_NOTE="bravo admin key unreadable"; return 1; }
 	register_secret "${BRAVO_ADMIN}"
+	register_tenant_secrets alpha
+	register_tenant_secrets bravo
 	return 0
+}
+
+# register_tenant_secrets TENANT: register the tenant's database password,
+# admin key and operator pre-auth key as soon as the tenant exists (review
+# 6.4 M6: every tenant DB password up front).
+register_tenant_secrets() {
+	local v
+	v=$(secret_value "tenant-$1" headscale-db HEADSCALE_DATABASE_POSTGRES_PASS) && register_secret "${v}"
+	v=$(secret_value "tenant-$1" tenant-preauth preauth-key) && register_secret "${v}"
+	v=$(secret_value "tenant-$1" headscale-admin api-key) && register_secret "${v}"
+	unset v
+	return 0
+}
+
+# register_cluster_secrets: register every credential value the cluster
+# holds in tenant namespaces, the Postgres and operator namespaces and the
+# client namespace (credential keys only, so non-secret values such as role
+# names stay readable). Values go from kubectl into a private ${WORK} file
+# and are never recorded.
+register_cluster_secrets() {
+	local f="${WORK}/cluster-secret-values" v
+	(umask 077 && : >"${f}")
+	k get secrets -A -o json 2>/dev/null | jq -r '
+		.items[]
+		| select((.metadata.namespace | startswith("tenant-")) or .metadata.namespace == "controlplane-postgres"
+		         or .metadata.namespace == "controlplane-system" or .metadata.namespace == "e2e-clients")
+		| .data // {} | to_entries[]
+		| select(.key == "api-key" or .key == "preauth-key" or .key == "authkey" or .key == "password"
+		         or .key == "HEADSCALE_DATABASE_POSTGRES_PASS")
+		| .value | @base64d' >>"${f}" 2>/dev/null
+	while IFS= read -r v; do register_secret "${v}"; done <"${f}"
+	rm -f "${f}"
+	unset v
 }
 
 # admin_key TENANT: print the admin key held in memory.
@@ -391,14 +556,27 @@ mint_preauth() {
 }
 
 # key_secret NAME VALUE: Secret NAME in e2e-clients with key authkey,
-# created from a private file (never argv).
+# created from a private file (never argv) and labelled
+# e2e.know-me.tools/key=true, so finish() deletes any that an early return
+# or an abort left behind (review 6.4 N6).
 key_secret() {
 	local f="${WORK}/key-${RANDOM}${RANDOM}"
 	(umask 077 && printf '%s' "$2" >"${f}")
 	k -n e2e-clients delete secret "$1" --ignore-not-found >/dev/null 2>&1
 	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients create secret generic "$1" --from-file=authkey="${f}"
 	rm -f "${f}"
-	return "${RC}"
+	((RC == 0)) || return 1
+	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients label secret "$1" e2e.know-me.tools/key=true --overwrite
+	if ((RC != 0)); then
+		drop_key_secret "$1"
+		return 1
+	fi
+	return 0
+}
+
+# drop_key_secret NAME: delete a client key Secret (every exit path).
+drop_key_secret() {
+	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete secret "$1" --ignore-not-found
 }
 
 # start_client NAME TENANT KEY: run one tailscale client and wait until its
@@ -410,15 +588,16 @@ start_client() {
 	sed -e "s|__NAME__|${name}|g" -e "s|__TENANT__|${tenant}|g" -e "s|__SECRET__|${name}-key|g" \
 		-e "s|__TAILSCALE_IMAGE__|${TAILSCALE_IMAGE}|g" "${E2E_DIR}/manifests/client.yaml" >"${WORK}/${name}.yaml"
 	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/${name}.yaml"
-	((RC == 0)) || return 1
+	((RC == 0)) || { drop_key_secret "${name}-key"; return 1; }
 	run_cmd --timeout 200 -- kubectl --context "${KCTX}" -n e2e-clients wait "pod/${name}" --for=condition=Ready --timeout=180s
-	((RC == 0)) || return 1
+	((RC == 0)) || { drop_key_secret "${name}-key"; return 1; }
 	if ! poll 180 5 client_running "${name}"; then
 		save_log e2e-clients "pod/${name}" "${name}.log"
+		drop_key_secret "${name}-key"
 		return 1
 	fi
 	# The key was single-use and is consumed; drop the Secret.
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete secret "${name}-key" --ignore-not-found
+	drop_key_secret "${name}-key"
 	return 0
 }
 

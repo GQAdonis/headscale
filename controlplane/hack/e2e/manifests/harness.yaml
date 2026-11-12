@@ -6,7 +6,8 @@
 #              :9090 (operator flag --monitoring-namespace-selector), exactly
 #              like a Prometheus namespace would be.
 # e2e-clients  the tailscale client pods: devices outside any tenant
-#              namespace.
+#              namespace. Pod Security "restricted" is enforced (review 6.4
+#              N6): every client and probe pod runs non-root.
 #
 # Nothing secret is committed: the dev CA (public certificate only) is put
 # into ConfigMap e2e-ca at run time; credentials reach the toolbox only on
@@ -25,6 +26,8 @@ metadata:
   name: e2e-clients
   labels:
     app.kubernetes.io/part-of: mtcp-e2e
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
 ---
 apiVersion: v1
 kind: Pod

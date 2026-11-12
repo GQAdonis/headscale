@@ -13,7 +13,10 @@
 #
 # Secrets (admin API keys, pre-auth keys, database passwords) live only in
 # shell variables and in files under ${WORK} (mode 700, deleted on exit).
-# Every byte that reaches ${RUN_DIR} passes through redact().
+# Every byte that reaches ${RUN_DIR} passes through redact(): helpers redact
+# on write (save_evidence, excerpt, part, save_log), and finish() redacts
+# every file under ${RUN_DIR} in place once more and then scans it with
+# evidence_scan (security review 6.4, M6/N5; scenario SEC-8).
 
 log() {
 	printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "${RUN_DIR}/run.log" >&2
@@ -22,10 +25,16 @@ log() {
 now() { date -u +%FT%TZ; }
 epoch() { date -u +%s; }
 
-# register_secret VALUE: every later redact() replaces VALUE.
+# register_secret VALUE: every later redact() replaces VALUE, and its
+# unwrapped base64 form (padding stripped, so the padded form is covered
+# too: Secret data and `kubectl get secret -o json` carry base64).
 register_secret() {
 	[[ -n ${1:-} ]] || return 0
+	local b64
+	b64=$(printf '%s' "$1" | base64 | tr -d '\n' | tr -d '=')
 	printf '%s\n' "$1" >>"${WORK}/secrets"
+	[[ -n ${b64} ]] && printf '%s\n' "${b64}" >>"${WORK}/secrets"
+	return 0
 }
 
 # redact: stdin -> stdout with registered secrets and credential-shaped
@@ -41,11 +50,50 @@ redact() {
 			}
 		}
 		for my $x (@s) { s/\Q$x\E/[REDACTED]/g; }
+		s/hskey-(?:api|auth|client|oauthtok)-[0-9a-f]{12}-[0-9a-f]{64}/hskey-[REDACTED]/g;
 		s/hskey-[A-Za-z]+-[A-Za-z0-9_\-]+/hskey-[REDACTED]/g;
-		s/(Authorization:\s*Bearer\s+)\S+/$1\[REDACTED]/gi;
-		s/(PGPASSWORD=)\S+/$1\[REDACTED]/g;
-		s/(TS_AUTHKEY=)\S+/$1\[REDACTED]/g;
+		s/(Authorization:\s*Bearer\s+)[^\s"\\,]+/$1\[REDACTED]/gi;
+		s/(PGPASSWORD=)[^\s"\\,]+/$1\[REDACTED]/g;
+		s/(TS_AUTHKEY=)[^\s"\\,]+/$1\[REDACTED]/g;
 	'
+}
+
+# HSKEY_SHAPE: the credential shape of every headscale key kind (API,
+# pre-auth, OAuth client and OAuth token). evidence_scan treats any match as
+# a leak; display prefixes ("hskey-api-<12 hex>") do not match it.
+HSKEY_SHAPE='hskey-(api|auth|client|oauthtok)-[0-9a-f]{12}-[0-9a-f]{64}'
+
+# redact_in_place FILE: rewrite FILE through redact().
+redact_in_place() {
+	local f=$1
+	[[ -f $f && ! -L $f ]] || return 0
+	redact <"$f" >"$f.redact.tmp" && mv "$f.redact.tmp" "$f"
+}
+
+# save_evidence SRC DEST: copy SRC into the evidence through redact().
+save_evidence() {
+	redact <"$1" >"$2"
+}
+
+# evidence_scan PATH...: print every regular file under PATH... that holds
+# a registered secret (plain or base64, at least 6 characters, the same
+# floor as redact()) or an hskey-shaped string. Returns 0 when nothing is
+# found, 1 on a hit, 2 when the scan itself could not run.
+evidence_scan() {
+	local list="${WORK}/scan-secrets" hits="${WORK}/scan-hits" rc=0
+	awk 'length($0) >= 6' "${WORK}/secrets" >"${list}" 2>/dev/null || return 2
+	: >"${hits}"
+	if [[ -s ${list} ]]; then
+		grep -rIlF -f "${list}" -- "$@" >>"${hits}" 2>/dev/null
+	fi
+	grep -rIlE -- "${HSKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
+	rm -f "${list}"
+	if [[ -s ${hits} ]]; then
+		sort -u "${hits}"
+		rc=1
+	fi
+	rm -f "${hits}"
+	return "${rc}"
 }
 
 # excerpt FILE: last 40 lines, at most 4000 bytes, redacted, as a JSON string.
@@ -208,10 +256,18 @@ STOP_REASON=""
 # control result. PART is oracle or negativeControl.
 part() {
 	local id=$1 p=$2 verdict=$3 attempted=$4 observed=$5
-	jq -cn --arg v "${verdict}" --arg a "${attempted}" \
+	jq -cn --arg v "${verdict}" --arg a "$(printf '%s' "${attempted}" | redact)" \
 		--arg o "$(printf '%s' "${observed}" | redact)" --arg at "$(now)" \
 		'{verdict: $v, attempted: $a, observed: $o, recordedAt: $at}' \
 		>"${RUN_DIR}/scenarios/${id}.${p}.json"
+}
+
+# observe ID NAME TEXT: a recorded observation that is not a verdict (for
+# example R4's session persistence, accepted as A4, or SEC-4's statsviz
+# reachability, recorded against L5). run_scenario attaches them.
+observe() {
+	jq -cn --arg n "$2" --arg o "$(printf '%s' "$3" | redact)" --arg at "$(now)" \
+		'{name: $n, observed: $o, recordedAt: $at}' >>"${RUN_DIR}/scenarios/$1.observations.jsonl"
 }
 
 part_verdict() {
@@ -257,8 +313,10 @@ run_scenario() {
 		--slurpfile o "${RUN_DIR}/scenarios/${id}.oracle.json" \
 		--slurpfile c "${RUN_DIR}/scenarios/${id}.negativeControl.json" \
 		--slurpfile cmds <(jq -c --arg id "${id}" 'select(.section == $id or (.section | startswith($id + ".")))' "${RUN_DIR}/commands.jsonl") \
+		--slurpfile obs <(cat "${RUN_DIR}/scenarios/${id}.observations.jsonl" 2>/dev/null) \
 		'{id: $id, name: $name, verdict: $v, startedAt: $started, finishedAt: $finished,
 		  oracle: $o[0], negativeControl: $c[0], commands: $cmds}
+		 + (if ($obs | length) == 0 then {} else {observations: $obs} end)
 		 + (if $reason == "" then {} else {notExercisedReason: $reason} end)' \
 		>"${RUN_DIR}/scenarios/${id}.json"
 	log "scenario ${id}: ${verdict}"
@@ -266,16 +324,100 @@ run_scenario() {
 	# Stop conditions (adopted contract boundaryPacket.stopConditions): an
 	# isolation scenario FAIL stops the run; SC-1 is the prerequisite of
 	# every other scenario, so its FAIL stops it too. BLOCKED isolation
-	# scenarios also stop: later results would be unjudgeable.
+	# scenarios also stop: later results would be unjudgeable. Any SEC
+	# check FAIL stops the run (contract digest 2d31e402); the remaining
+	# SEC checks are recorded NOT_EXERCISED.
 	if [[ ${STOP} == false ]]; then
 		case "${id}:${verdict}" in
 		SC-1:FAIL | SC-1:BLOCKED | SC-4:FAIL | SC-5:FAIL | SC-6:FAIL | SC-7:FAIL | SC-11:FAIL | \
-			SC-4:BLOCKED | SC-5:BLOCKED | SC-6:BLOCKED | SC-7:BLOCKED | SC-11:BLOCKED)
+			SC-4:BLOCKED | SC-5:BLOCKED | SC-6:BLOCKED | SC-7:BLOCKED | SC-11:BLOCKED | SEC-*:FAIL)
 			STOP=true
 			STOP_REASON="stopped after ${id} ${verdict} (stop condition)"
 			;;
 		esac
 	fi
+}
+
+# ---------------------------------------------------------------------------
+# Restores (security review 6.4, N6). A scenario that changes shared cluster
+# state (removes a NetworkPolicy, a policy binding, stops Postgres, plants a
+# template1 canary) pushes the name of a restore function before the change
+# and pops it after restoring. finish() runs every function still pushed,
+# newest first, so an abort or an early return never leaves the cluster
+# weakened (relevant with --keep, and for the evidence of the teardown).
+
+restore_push() { printf '%s\n' "$1" >>"${WORK}/restores"; }
+
+# restore_pop NAME: drop the newest NAME entry.
+restore_pop() {
+	local f="${WORK}/restores"
+	[[ -f $f ]] || return 0
+	awk -v n="$1" '{l[NR] = $0} END {d = 0; for (i = NR; i >= 1; i--) if (!d && l[i] == n) {d = i}; for (i = 1; i <= NR; i++) if (i != d) print l[i]}' \
+		"$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# run_pending_restores: run (and record) every pushed restore, newest first.
+run_pending_restores() {
+	local f="${WORK}/restores" fn
+	[[ -s $f ]] || return 0
+	SECTION=restore
+	while [[ -s $f ]]; do
+		fn=$(tail -n 1 "$f")
+		restore_pop "${fn}"
+		log "restore ${fn}"
+		if "${fn}"; then
+			printf '%s ok\n' "${fn}" >>"${WORK}/restores-run"
+		else
+			RESTORE_FAILED=true
+			log "restore ${fn} failed"
+			printf '%s FAILED\n' "${fn}" >>"${WORK}/restores-run"
+		fi
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Operator replicas (2 since review 6.4, H2): /verify and /metrics are served
+# by every replica, so counters are summed over the pods, never read
+# through the load-balanced Service.
+
+operator_pod_ips() {
+	k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator \
+		-o 'jsonpath={range .items[*]}{.status.podIP}{"\n"}{end}' 2>/dev/null | grep -v '^$'
+}
+
+# operator_metrics FILE: concatenated /metrics of every operator pod into
+# FILE (scraped from the toolbox, a metrics-scraper namespace).
+operator_metrics() {
+	local out=$1 ip
+	: >"${out}"
+	for ip in $(operator_pod_ips); do
+		run_cmd -- kubectl --context "${KCTX}" -n e2e-harness exec toolbox -- \
+			curl -sS --max-time 10 "http://${ip}:8080/metrics"
+		cat "${OUT}" >>"${out}"
+	done
+}
+
+# metric_sum FILE NAME [FILTER...]: sum of the samples of NAME in FILE whose
+# label set contains every FILTER (for example 'reason="overloaded"').
+metric_sum() {
+	local file=$1 name=$2
+	shift 2
+	grep -E "^${name}(\{|[[:space:]])" "${file}" 2>/dev/null | {
+		local line ok f
+		while IFS= read -r line; do
+			ok=true
+			for f in "$@"; do
+				case ${line} in *"${f}"*) ;; *) ok=false ;; esac
+			done
+			[[ ${ok} == true ]] && printf '%s\n' "${line##* }"
+		done
+	} | awk '{s += $1} END {printf "%.0f\n", s + 0}'
+}
+
+# save_operator_logs FILE: logs of every operator pod (prefixed) into logs/.
+save_operator_logs() {
+	k -n controlplane-system logs -l app.kubernetes.io/name=controlplane-operator \
+		--tail=-1 --prefix --max-log-requests=10 2>&1 | redact >"${RUN_DIR}/logs/$1" || true
 }
 
 # ---------------------------------------------------------------------------

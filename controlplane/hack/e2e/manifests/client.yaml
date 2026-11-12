@@ -4,6 +4,8 @@
 # dev CA trusted through SSL_CERT_FILE, state in the pod (TS_KUBE_SECRET
 # empty). The pre-auth key comes from Secret __SECRET__, which run.sh
 # creates from a private temp file and deletes after the node registered.
+# Non-root (uid 1000, review 6.4 N6): userspace networking needs no
+# privileges; state and socket live in writable emptyDir and /tmp.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -15,9 +17,22 @@ metadata:
 spec:
   restartPolicy: Never
   automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: tailscale
       image: __TAILSCALE_IMAGE__
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 1000
+        capabilities:
+          drop: ["ALL"]
       env:
         - name: TS_USERSPACE
           value: "true"
@@ -43,11 +58,15 @@ spec:
       volumeMounts:
         - name: state
           mountPath: /var/lib/tailscale
+        - name: tmp
+          mountPath: /tmp
         - name: ca
           mountPath: /etc/e2e-ca
           readOnly: true
   volumes:
     - name: state
+      emptyDir: {}
+    - name: tmp
       emptyDir: {}
     - name: ca
       configMap:
