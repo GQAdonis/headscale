@@ -146,7 +146,8 @@ func (r *TenantReconciler) ensurePreAuthKey(ctx context.Context, tenant *tenancy
 func (r *TenantReconciler) mintPreAuthKey(
 	ctx context.Context,
 	api *headscaleapi.Client,
-	tenant, hostname, namespace, userID string,
+	tenant *tenancyv1alpha1.Tenant,
+	hostname, namespace, userID string,
 	existing *corev1.Secret,
 ) stageResult {
 	lifetime := r.Instance.PreAuthKeyExpiration

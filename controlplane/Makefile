@@ -26,9 +26,10 @@ generate: ## Generate DeepCopy methods for the API types.
 	$(CONTROLLER_GEN) object paths=./api/...
 
 .PHONY: manifests
-manifests: ## Generate the Tenant CRD and the operator ClusterRole/Role into deploy/base.
+manifests: ## Generate the Tenant CRD, the operator ClusterRole/Role and the per-tenant workload ClusterRole into deploy/base.
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:artifacts:config=$(DEPLOY_DIR)/base/crd
 	$(CONTROLLER_GEN) rbac:roleName=controlplane-operator paths=./internal/controller/... output:rbac:artifacts:config=$(DEPLOY_DIR)/base/rbac
+	$(CONTROLLER_GEN) rbac:roleName=controlplane-tenant-workload paths=./internal/tenantrbac/... output:rbac:artifacts:config=$(DEPLOY_DIR)/base/rbac/tenant-workload
 
 .PHONY: verify-generated
 verify-generated: generate manifests ## Fail if generated files are stale.
@@ -63,6 +64,10 @@ test-race:
 .PHONY: lint
 lint: ## Requires golangci-lint v2 on PATH (nix develop provides it).
 	golangci-lint run --timeout 5m
+
+.PHONY: test-e2e-lib
+test-e2e-lib: ## e2e harness shell library: redaction, evidence scan, restores (no cluster needed).
+	bash hack/e2e/lib/redact_test.sh
 
 .PHONY: import-guard
 import-guard: ## Constraint controlplane-isolated-from-core: only gen/client/v1 may come from the core module.

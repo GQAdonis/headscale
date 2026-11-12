@@ -20,6 +20,9 @@ derp:
 disable_check_updates: true
 database:
   type: postgres
+  postgres:
+    max_open_conns: 7
+    max_idle_conns: 2
 log:
   level: info
   format: text

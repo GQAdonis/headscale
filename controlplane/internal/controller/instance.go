@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"net/netip"
 	"time"
 
@@ -118,13 +117,11 @@ func (r *TenantReconciler) instanceURL(namespace string) string {
 	return fmt.Sprintf("http://%s.%s.svc:%d", workload.ServiceName, namespace, hsconfig.HTTPPort)
 }
 
+// apiClient returns a client for a tenant instance. headscaleapi.New caps
+// response bodies and refuses redirects whatever HTTP client is used
+// (security review 6.4, N1).
 func (r *TenantReconciler) apiClient(namespace, apiKey string) (*headscaleapi.Client, error) {
-	httpClient := r.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: headscaleapi.DefaultTimeout}
-	}
-
-	return headscaleapi.New(r.instanceURL(namespace), apiKey, httpClient)
+	return headscaleapi.New(r.instanceURL(namespace), apiKey, r.HTTPClient)
 }
 
 func configInvalid(err error) stageResult {
@@ -157,6 +154,7 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
 		Nameservers:        r.Instance.Nameservers,
 		LogLevel:           r.Instance.LogLevel,
 		DERP:               r.derpRegion(),
+		DBConnectionLimit:  r.dbConnectionLimit(),
 	})
 	if err != nil {
 		return hsconfig.Rendered{}, fmt.Errorf("render headscale config: %w", err)
@@ -341,6 +339,10 @@ func (r *TenantReconciler) ensureConfigMap(ctx context.Context, desired *corev1.
 
 // ensurePVC creates the claim once. It is never updated or deleted: it
 // holds the noise key that keeps client sessions across restarts (SC-9).
+// A claim that exists before the operator created it is only adopted
+// because ensureNamespace already refused any namespace not created for
+// this Tenant UID; anything else in the namespace was written through the
+// operator's own RoleBinding (security review 6.4, N7).
 func (r *TenantReconciler) ensurePVC(ctx context.Context, desired *corev1.PersistentVolumeClaim) error {
 	existing := &corev1.PersistentVolumeClaim{}
 

@@ -68,6 +68,13 @@ spec:
             - -home=blank
             - -verify-client-url=http://controlplane-verify.controlplane-system.svc:8081/verify
             - -verify-client-url-fail-open=false
+            # Accept rate limit on the DERP listener (security review 6.4,
+            # H2): at most 100 new connections per second with a burst of
+            # 200, so a connection flood cannot turn into an unbounded
+            # stream of /verify calls. Flags of tailscale.com/cmd/derper at
+            # the version pinned in the root go.mod.
+            - -accept-connection-limit=100
+            - -accept-connection-burst=200
           ports:
             - name: https
               containerPort: 8443

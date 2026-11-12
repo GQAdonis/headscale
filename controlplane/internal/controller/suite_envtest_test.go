@@ -71,6 +71,8 @@ func TestMain(m *testing.M) {
 		suite.fakes.hs.Close()
 	}
 
+	stopSecuritySuite()
+
 	os.Exit(code)
 }
 

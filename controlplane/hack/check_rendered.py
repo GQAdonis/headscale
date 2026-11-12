@@ -11,7 +11,18 @@
   a DNS-01 ACME ClusterIssuer references credentials only by Secret name.
 - Shared derper (shared-derp-verify-fanout): a container running derper with
   -verify-client-url must also set -verify-client-url-fail-open=false and
-  must not set -verify-clients (local tailscaled verification).
+  must not set -verify-clients (local tailscaled verification), and must set
+  -accept-connection-limit and -accept-connection-burst (review 6.4, H2).
+- Security review 6.4:
+  * B1: ClusterRole controlplane-operator grants nothing on secrets,
+    configmaps, services, persistentvolumeclaims, pods or pods/exec, and only
+    get/list/watch on deployments, networkpolicies and httproutes;
+  * ValidatingAdmissionPolicy(Binding) objects are cluster-scoped: the
+    namespace transformer must not have set metadata.namespace;
+  * M7: when the operator Deployment is rendered, its namespace has a
+    default-deny NetworkPolicy (empty podSelector, Ingress and Egress), the
+    operator egress allow-lists, and an immutable controlplane-operator-config
+    ConfigMap; H2: a PodDisruptionBudget and at least two replicas.
 
 Usage: kustomize build deploy/base | check_rendered.py deploy/base
 """
@@ -91,6 +102,7 @@ def routing_violations(kind, name, doc):
 
 
 DERPER_FAIL_CLOSED = "-verify-client-url-fail-open=false"
+DERPER_ACCEPT_LIMITS = ("-accept-connection-limit=", "-accept-connection-burst=")
 
 
 def derper_violations(kind, name, doc):
@@ -106,6 +118,76 @@ def derper_violations(kind, name, doc):
             problems.append(f"{kind}/{name}: derper must set {DERPER_FAIL_CLOSED}")
         if any(a == "-verify-clients" or a.startswith("-verify-clients=") for a in args):
             problems.append(f"{kind}/{name}: derper must not set -verify-clients (no local tailscaled)")
+        for flag in DERPER_ACCEPT_LIMITS:
+            if not any(a.startswith(flag) for a in args):
+                problems.append(f"{kind}/{name}: derper must set {flag}<n> (accept rate limit)")
+    return problems
+
+
+OPERATOR = "controlplane-operator"
+FORBIDDEN_CLUSTER_RESOURCES = {"secrets", "configmaps", "services", "persistentvolumeclaims", "pods", "pods/exec"}
+READ_ONLY_CLUSTER_RESOURCES = {"deployments", "networkpolicies", "httproutes"}
+READ_VERBS = {"get", "list", "watch"}
+CLUSTER_SCOPED_ADMISSION = ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+
+
+def operator_clusterrole_violations(kind, name, doc):
+    if kind != "ClusterRole" or name != OPERATOR:
+        return []
+    problems = []
+    for rule in doc.get("rules") or []:
+        resources = set(rule.get("resources") or [])
+        verbs = set(rule.get("verbs") or [])
+        for r in sorted(resources & FORBIDDEN_CLUSTER_RESOURCES):
+            problems.append(f"ClusterRole/{name}: grants {sorted(verbs)} on {r} cluster-wide (B1)")
+        for r in sorted(resources & READ_ONLY_CLUSTER_RESOURCES):
+            if verbs - READ_VERBS:
+                problems.append(f"ClusterRole/{name}: grants {sorted(verbs - READ_VERBS)} on {r} cluster-wide (B1)")
+    return problems
+
+
+def namespaced_admission_violations(kind, name, doc):
+    if kind in CLUSTER_SCOPED_ADMISSION and (doc.get("metadata") or {}).get("namespace"):
+        return [f"{kind}/{name}: cluster-scoped but rendered with metadata.namespace"]
+    return []
+
+
+def operator_namespace_violations(docs):
+    """M7/H2 checks, only when the operator Deployment is part of the render."""
+    deployments = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"].get("name") == OPERATOR]
+    if not deployments:
+        return []
+    namespace = deployments[0]["metadata"].get("namespace", "")
+    problems = []
+
+    if (deployments[0].get("spec") or {}).get("replicas", 1) < 2:
+        problems.append(f"Deployment/{OPERATOR}: needs at least 2 replicas (H2)")
+
+    def in_ns(kind):
+        return [d for d in docs if d.get("kind") == kind and d["metadata"].get("namespace", "") == namespace]
+
+    policies = {d["metadata"]["name"]: d.get("spec") or {} for d in in_ns("NetworkPolicy")}
+    deny = policies.get("default-deny")
+    if deny is None or deny.get("podSelector") not in ({}, None) or sorted(deny.get("policyTypes") or []) != ["Egress", "Ingress"]:
+        problems.append(f"{namespace}: missing default-deny NetworkPolicy (empty podSelector, Ingress and Egress) (M7)")
+    for want in (f"{OPERATOR}-egress", f"{OPERATOR}-apiserver-egress"):
+        if "Egress" not in (policies.get(want) or {}).get("policyTypes", []):
+            problems.append(f"{namespace}: missing egress NetworkPolicy {want} (M7)")
+    ingress = policies.get(f"{OPERATOR}-ingress") or {}
+    for rule in ingress.get("ingress") or []:
+        ports = {p.get("port") for p in rule.get("ports") or []}
+        if 8080 in ports and not rule.get("from"):
+            problems.append(f"NetworkPolicy/{OPERATOR}-ingress: metrics port 8080 open to every source (M7)")
+
+    configmaps = [d for d in in_ns("ConfigMap") if d["metadata"]["name"].startswith(f"{OPERATOR}-config")]
+    if not configmaps:
+        problems.append(f"{namespace}: missing ConfigMap {OPERATOR}-config")
+    for cm in configmaps:
+        if cm.get("immutable") is not True:
+            problems.append(f"ConfigMap/{cm['metadata']['name']}: must be immutable (M7)")
+
+    if not any(d["metadata"]["name"] == OPERATOR for d in in_ns("PodDisruptionBudget")):
+        problems.append(f"{namespace}: missing PodDisruptionBudget {OPERATOR} (H2)")
     return problems
 
 
@@ -114,9 +196,9 @@ def main():
     problems = []
     count = 0
 
-    for doc in yaml.safe_load_all(sys.stdin):
-        if not doc:
-            continue
+    docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+
+    for doc in docs:
         count += 1
         kind = doc.get("kind", "")
         name = doc.get("metadata", {}).get("name", "")
@@ -130,6 +212,10 @@ def main():
 
         problems.extend(routing_violations(kind, name, doc))
         problems.extend(derper_violations(kind, name, doc))
+        problems.extend(operator_clusterrole_violations(kind, name, doc))
+        problems.extend(namespaced_admission_violations(kind, name, doc))
+
+    problems.extend(operator_namespace_violations(docs))
 
     if count == 0:
         problems.append("rendered no objects")

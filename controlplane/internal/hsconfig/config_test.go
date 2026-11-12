@@ -2,9 +2,11 @@ package hsconfig
 
 import (
 	"flag"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -115,17 +117,57 @@ func nested(t *testing.T, m map[string]any, path ...string) any {
 }
 
 // Spec "No credentials in the ConfigMap": the rendered files contain no
-// database connection settings beyond the type, and no credential keys.
+// database connection settings beyond the type and the pool bounds, and no
+// credential keys.
 func TestRenderHasNoCredentials(t *testing.T) {
 	r, err := Render(alphaParams())
 	require.NoError(t, err)
 
 	for name, body := range r.Files() {
 		lower := strings.ToLower(body)
-		for _, banned := range []string{"pass:", "password", "postgres:", "api_key", "apikey", "hskey-", "host:", "user:"} {
+		for _, banned := range []string{"pass:", "password", "api_key", "apikey", "hskey-", "host:", "user:"} {
 			require.NotContains(t, lower, banned, "%s must not carry %q", name, banned)
 		}
 	}
+
+	var cfg map[string]any
+	require.NoError(t, yaml.Unmarshal(r.Config, &cfg))
+
+	pg, ok := nested(t, cfg, "database", "postgres").(map[string]any)
+	require.True(t, ok)
+	require.ElementsMatch(t, []string{"max_open_conns", "max_idle_conns"}, slices.Collect(maps.Keys(pg)),
+		"database.postgres may carry pool bounds only")
+}
+
+// Review 6.4 H3: headscale's pool stays below the role's CONNECTION LIMIT,
+// leaving one connection free (golden: limit 8 renders max_open_conns 7).
+func TestRender_PoolBoundedByConnLimit(t *testing.T) {
+	tests := []struct {
+		limit            int
+		maxOpen, maxIdle int
+	}{
+		{limit: 0, maxOpen: 7, maxIdle: 2}, // default limit 8
+		{limit: 8, maxOpen: 7, maxIdle: 2},
+		{limit: 2, maxOpen: 1, maxIdle: 1},
+		{limit: 20, maxOpen: 19, maxIdle: 2},
+	}
+
+	for _, tt := range tests {
+		p := alphaParams()
+		p.DBConnectionLimit = tt.limit
+
+		r, err := Render(p)
+		require.NoError(t, err)
+
+		var cfg map[string]any
+		require.NoError(t, yaml.Unmarshal(r.Config, &cfg))
+		require.Equal(t, tt.maxOpen, nested(t, cfg, "database", "postgres", "max_open_conns"), "limit %d", tt.limit)
+		require.Equal(t, tt.maxIdle, nested(t, cfg, "database", "postgres", "max_idle_conns"), "limit %d", tt.limit)
+	}
+
+	golden, err := os.ReadFile(filepath.Join("testdata", "alpha-config.golden.yaml"))
+	require.NoError(t, err)
+	require.Contains(t, string(golden), "max_open_conns: 7\n")
 }
 
 // Spec "Unsafe server URL refused".
@@ -233,6 +275,7 @@ func TestRenderRejectsBadInputs(t *testing.T) {
 		{name: "DERP STUN port unset", mutate: func(p *Params) { p.DERP.STUNPort = 0 }},
 		{name: "DERP STUN disabled", mutate: func(p *Params) { p.DERP.STUNPort = -1 }},
 		{name: "DERP HTTPS port unset", mutate: func(p *Params) { p.DERP.DERPPort = 0 }},
+		{name: "database connection limit below 2", mutate: func(p *Params) { p.DBConnectionLimit = 1 }},
 	}
 
 	for _, tt := range tests {

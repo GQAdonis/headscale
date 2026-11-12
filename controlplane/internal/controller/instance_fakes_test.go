@@ -50,9 +50,26 @@ type fakeExecutor struct {
 	err   error
 	// stdout, when set, replaces the minted output (for parser failures).
 	stdout []byte
+	// hang, when set, makes Exec block until its context ends, like a
+	// stuck exec stream.
+	hang bool
 }
 
-func (f *fakeExecutor) Exec(_ context.Context, req podexec.Request) (podexec.Result, error) {
+func (f *fakeExecutor) Exec(ctx context.Context, req podexec.Request) (podexec.Result, error) {
+	f.mu.Lock()
+	hang := f.hang
+	f.mu.Unlock()
+
+	if hang {
+		<-ctx.Done()
+
+		f.mu.Lock()
+		f.calls = append(f.calls, req)
+		f.mu.Unlock()
+
+		return podexec.Result{}, ctx.Err()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 

@@ -154,7 +154,8 @@ func TestOverallDeadlineCountsUnansweredAsTimeout(t *testing.T) {
 		targets = append(targets, tn.target("slow"))
 	}
 
-	cfg := Config{TenantTimeout: 100 * time.Millisecond, Deadline: 150 * time.Millisecond, Concurrency: 1}
+	cfg := fastConfig()
+	cfg.TenantTimeout, cfg.Deadline, cfg.Concurrency = 100*time.Millisecond, 150*time.Millisecond, 1
 	f, m := newTestFanout(t, &staticLister{targets: targets}, cfg)
 
 	start := time.Now()

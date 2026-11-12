@@ -8,11 +8,19 @@ metadata:
   labels:
     app.kubernetes.io/name: controlplane-operator
 spec:
+  # Two replicas: /verify is answered by every replica (no leader election),
+  # so a restart or drain of one never takes DERP admission down; tenant
+  # reconciles run on the elected leader only (--leader-elect). See
+  # poddisruptionbudget.yaml (security review 6.4, H2).
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: controlplane-operator
   strategy:
     type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
   template:
     metadata:
       labels:
@@ -38,21 +46,41 @@ spec:
             # from derper pods (NetworkPolicy controlplane-operator-ingress).
             # Bounds (--verify-tenant-timeout, --verify-deadline,
             # --verify-concurrency, --verify-cache-ttl) keep their defaults.
+            # Global and per-client bounds (security review 6.4, H2): at most
+            # 64 fan-outs at once (beyond that: deny, reason overloaded) and
+            # 2/s per client address with a burst of 10 (reason
+            # rate_limited). Denies are never cached.
             - --verify-addr=:8081
+            - --verify-global-inflight=64
+            - --verify-per-source-rate=2
+            - --verify-per-source-burst=10
             # Reference (never the data) of the Postgres admin Secret in this
             # namespace; keys host, port, user, password, sslmode, dbname.
             # deploy/overlays/dev creates it with controlplane/hack/dev-secrets.sh.
+            # The Role grants get on exactly this name; renaming it needs an
+            # RBAC overlay.
             - --postgres-admin-secret=postgres-admin
+            # CONNECTION LIMIT of each tenant Postgres role; tenant headscale
+            # pools render one below it. New tenants are refused
+            # (DatabaseRefused) once (tenants + 1) x 8 would exceed the
+            # server's max_connections - superuser_reserved_connections - 5
+            # (security review 6.4, H3; dev Postgres max_connections 100
+            # fits 11 tenants).
+            - --tenant-db-connection-limit=8
+            # Bound in every tenant namespace to ClusterRole
+            # controlplane-tenant-workload (security review 6.4, B1).
+            - --service-account=controlplane-operator
             # Tenants are served at https://<tenant>.<base-domain>, MagicDNS
             # <tenant>.ts.<base-domain>, shared DERP derp.<base-domain>.
             - --base-domain=know-me.tools
             # Required, no default (operator decision 2026-11-11): the
             # digest-pinned headscale image of tenant instances. It comes
-            # from ConfigMap controlplane-operator-config (key
-            # headscale-image) through $(HEADSCALE_IMAGE), because kustomize
-            # image transformers rewrite container images, not flag values.
-            # The base ships it empty, so the operator refuses to start until
-            # an overlay sets it; see deploy/overlays/dev.
+            # from the generated, immutable ConfigMap
+            # controlplane-operator-config (key headscale-image) through
+            # $(HEADSCALE_IMAGE), because kustomize image transformers
+            # rewrite container images, not flag values. The base ships it
+            # empty, so the operator refuses to start until an overlay
+            # replaces it; see deploy/overlays/dev.
             - --headscale-image=$(HEADSCALE_IMAGE)
             # Tenant HTTPRoutes attach to the shared Gateway of
             # deploy/components/gateway; tenant instances admit only its
@@ -101,7 +129,10 @@ spec:
               cpu: 50m
               memory: 64Mi
             limits:
-              memory: 256Mi
+              # 512Mi (security review 6.4, H2): headroom for the bounded
+              # /verify fan-out (64 in flight) next to the informer caches;
+              # tenant responses are capped at 1 MiB each (N1).
+              memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

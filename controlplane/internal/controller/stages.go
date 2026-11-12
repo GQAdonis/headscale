@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -27,6 +28,8 @@ const (
 	labelPSAEnforceVersion = "pod-security.kubernetes.io/enforce-version"
 	psaRestricted          = "restricted"
 	psaLatest              = "latest"
+
+	tenantNamespacePrefix = "tenant-"
 )
 
 func namespaceLabels(tenant string) map[string]string {
@@ -45,17 +48,55 @@ func apiError(action string, err error) stageResult {
 	}
 }
 
-// ensureNamespace creates and labels tenant-<name> and its default-deny
-// NetworkPolicy. A pre-existing namespace that is not labelled for this
-// tenant is never adopted: it may belong to someone else.
+// tenantUIDAnnotation is the annotation binding an object to its Tenant.
+func tenantUIDAnnotation(tenant *tenancyv1alpha1.Tenant) map[string]string {
+	return map[string]string{tenancyv1alpha1.AnnotationTenantUID: string(tenant.UID)}
+}
+
+// ensureNamespace creates, labels and annotates tenant-<name>, binds the
+// operator's tenant workload role in it, and creates its default-deny
+// NetworkPolicy.
+//
+// A pre-existing namespace is adopted only when it carries both the tenant
+// label for this tenant and the tenant-uid annotation with this Tenant's
+// UID (security review 6.4, H1): a namespace created before the Tenant, or
+// left by a deleted Tenant of the same name, may belong to someone else.
+// Admission policy tenant-namespace-identity lets only the operator set
+// either value, so a matching pair was written by the operator for this
+// Tenant object.
 func (r *TenantReconciler) ensureNamespace(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
 	nsName := naming.Derive(tenant.Name).Namespace
+	uid := string(tenant.UID)
+
+	// The operator only ever creates or patches tenant-* namespaces; the
+	// namespace identity admission policy enforces the same, since the
+	// ClusterRole's namespaces patch cannot be scoped by name.
+	if !strings.HasPrefix(nsName, tenantNamespacePrefix) {
+		return stageResult{
+			reason:       tenancyv1alpha1.ReasonInvalidName,
+			message:      fmt.Sprintf("derived namespace %s is not a tenant namespace", nsName),
+			requeueAfter: permanentFailureRequeue,
+		}
+	}
+
+	if uid == "" {
+		return stageResult{
+			reason:       tenancyv1alpha1.ReasonNamespaceConflict,
+			message:      "the Tenant has no metadata.uid; refusing to create or adopt " + nsName,
+			requeueAfter: permanentFailureRequeue,
+		}
+	}
+
 	ns := &corev1.Namespace{}
 
 	err := r.APIReader.Get(ctx, client.ObjectKey{Name: nsName}, ns)
 	switch {
 	case apierrors.IsNotFound(err):
-		ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName, Labels: namespaceLabels(tenant.Name)}}
+		ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:        nsName,
+			Labels:      namespaceLabels(tenant.Name),
+			Annotations: tenantUIDAnnotation(tenant),
+		}}
 		if err := r.Create(ctx, ns); err != nil {
 			return apiError("create namespace "+nsName, err)
 		}
@@ -65,11 +106,14 @@ func (r *TenantReconciler) ensureNamespace(ctx context.Context, tenant *tenancyv
 		return apiError("get namespace "+nsName, err)
 	}
 
-	if owner := ns.Labels[tenancyv1alpha1.LabelTenant]; owner != tenant.Name {
+	ownerOK := ns.Labels[tenancyv1alpha1.LabelTenant] == tenant.Name
+	uidOK := ns.Annotations[tenancyv1alpha1.AnnotationTenantUID] == uid
+
+	if !ownerOK || !uidOK {
 		return stageResult{
 			reason: tenancyv1alpha1.ReasonNamespaceConflict,
-			message: fmt.Sprintf("namespace %s exists and is not labelled %s=%s; it will not be adopted",
-				nsName, tenancyv1alpha1.LabelTenant, tenant.Name),
+			message: fmt.Sprintf("namespace %s exists and is not labelled %s=%s with annotation %s=%s; it will not be adopted",
+				nsName, tenancyv1alpha1.LabelTenant, tenant.Name, tenancyv1alpha1.AnnotationTenantUID, uid),
 			requeueAfter: permanentFailureRequeue,
 		}
 	}
@@ -86,7 +130,12 @@ func (r *TenantReconciler) ensureNamespace(ctx context.Context, tenant *tenancyv
 		return res
 	}
 
-	return r.ensureDefaultDeny(ctx, nsName, tenant.Name)
+	rbacCreated, res := r.ensureTenantRBAC(ctx, nsName, tenant)
+	if !res.ok {
+		return res
+	}
+
+	return awaitingRBAC(r.ensureDefaultDeny(ctx, nsName, tenant.Name), rbacCreated)
 }
 
 // ensureNamespaceLabels restores any desired label that was removed or

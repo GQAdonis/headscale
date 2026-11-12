@@ -7,9 +7,13 @@ import (
 
 // admitCache remembers admit decisions only, per node key, for a short TTL
 // (design decision 4). Denies are never stored, so a node that registers
-// after being denied is admitted on its next attempt. A key removed from
-// its tenant may keep relay admission until its entry expires; that window
-// is the TTL and is accepted in the design.
+// after being denied is admitted on its next attempt.
+//
+// The TTL bounds reconnects only (security review 6.4, M1): a key removed
+// from its tenant may reconnect from the cache until its entry expires, but
+// the derper verifies a client only when it connects, so a session already
+// established survives the removal until it disconnects, cache or not. See
+// MaxCacheTTL for the full bound and how to force re-verification.
 //
 // The cache is bounded: when full, expired entries are swept and, if it is
 // still full, the new admit is simply not cached (the next request fans out

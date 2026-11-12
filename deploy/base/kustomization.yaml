@@ -1,9 +1,20 @@
 # deploy/base: the cloud- and environment-agnostic operator install.
 # Overlays (deploy/overlays/<env>) set the image, replicas and resources.
 #
-# crd/ and rbac/role.yaml are controller-gen output (`make manifests` in
-# controlplane/); never edit them by hand. tenant-templates/ is a reference
-# copy checked by a Go test and is deliberately not listed here.
+# crd/, rbac/role.yaml and rbac/tenant-workload/role.yaml are controller-gen
+# output (`make manifests` in controlplane/); never edit them by hand.
+# tenant-templates/ is a reference copy checked by a Go test and is
+# deliberately not listed here.
+#
+# admission/ holds cluster-scoped ValidatingAdmissionPolicies (Kubernetes
+# 1.30+). The namespace transformer below must not namespace them;
+# controlplane/hack/check-deploy.sh fails the render if it does.
+#
+# Security review 6.4: B1 (cluster role without namespaced writes, per-tenant
+# RoleBinding to controlplane-tenant-workload, rolebinding-scope policy), H1
+# (namespace identity policy), H2 (two replicas, PodDisruptionBudget, 512Mi)
+# and M7 (default-deny and egress allow-list in this namespace, metrics
+# ingress restricted, immutable generated operator ConfigMap).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: controlplane-system
@@ -17,8 +28,36 @@ resources:
   - rbac/service_account.yaml
   - rbac/role.yaml
   - rbac/role_binding.yaml
-  - manager/config.yaml
+  - rbac/tenant-workload/role.yaml
+  - admission/tenant-namespace-identity.yaml
+  - admission/operator-rolebinding-scope.yaml
   - manager/deployment.yaml
+  - manager/poddisruptionbudget.yaml
   - manager/service-metrics.yaml
   - manager/service-verify.yaml
   - manager/networkpolicy.yaml
+# Operator settings that overlays set per environment. Not a credential
+# store: only image references and similar non-secret values belong here.
+#
+# headscale-image is deliberately empty in the base. The operator exits
+# with "--headscale-image is required" until an overlay sets a digest-pinned
+# reference (<repo>[:tag]@sha256:<64 hex>). Released images up to 0.29.x
+# serve the gRPC-gateway REST API, not the HTTP /api/v1 the operator calls,
+# so none of them is a valid default.
+#
+# The ConfigMap is generated (name gets a content hash, references in the
+# Deployment are rewritten) and immutable (review 6.4, M7): nobody can
+# repoint the operator at another image by editing it in place; a new value
+# is a new ConfigMap and a new rollout. Overlays replace it with
+#   configMapGenerator:
+#     - name: controlplane-operator-config
+#       namespace: controlplane-system
+#       behavior: replace
+#       literals: [headscale-image=<repo>@sha256:<digest>]
+#       options: {immutable: true}
+configMapGenerator:
+  - name: controlplane-operator-config
+    literals:
+      - headscale-image=
+    options:
+      immutable: true

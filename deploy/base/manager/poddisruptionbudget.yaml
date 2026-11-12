@@ -1,0 +1,13 @@
+# Two operator replicas (manager/deployment.yaml) both serve /verify for the
+# shared derper (it is not leader-elected), so one voluntary disruption
+# (node drain, rollout) never leaves the derper with no verifier to fail
+# closed against (security review 6.4, H2). Reconciles stay leader-elected.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: controlplane-operator
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: controlplane-operator

@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/netip"
 	"testing"
 	"time"
@@ -88,8 +90,19 @@ func newBareReconciler(t *testing.T, c client.Client, opts ...ipam.Option) *Tena
 	}
 }
 
+// newTenant returns a Tenant with a stable UID: the fake client, unlike an
+// API server, assigns none, and the namespace and database stages bind to
+// it.
 func newTenant(name string) *tenancyv1alpha1.Tenant {
-	return &tenancyv1alpha1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	return &tenancyv1alpha1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: name, UID: testTenantUID(name)}}
+}
+
+// testTenantUID derives a well-formed UID from a tenant name.
+func testTenantUID(name string) types.UID {
+	sum := sha256.Sum256([]byte(name))
+	h := hex.EncodeToString(sum[:16])
+
+	return types.UID(h[0:8] + "-" + h[8:12] + "-4" + h[13:16] + "-8" + h[17:20] + "-" + h[20:32])
 }
 
 func reconcileTenant(t *testing.T, r *TenantReconciler, name string) (ctrl.Result, error) {

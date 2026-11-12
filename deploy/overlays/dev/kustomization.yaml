@@ -25,15 +25,27 @@
 #   controlplane-postgres/postgres-superuser (read by the StatefulSet)
 # The Postgres pod waits in CreateContainerConfigError until then.
 #
-# headscale image: operator-config.yaml sets a PLACEHOLDER that is not a
-# digest, so the operator refuses to start (by design) until it is replaced
-# with the image built from this tree, e.g. by the e2e harness (change 6):
-#   build localhost/headscale-dev:e2e from the repository root (change 6
-#   chooses the recipe, e.g. `nix build .#headscale-docker`), push or import
-#   it into the k3d cluster mtcp-e2e and read its manifest digest,
-#   then set headscale-image=localhost/headscale-dev@sha256:<digest> with a
-#   patch of ConfigMap controlplane-operator-config in a kustomization layered
-#   on this one, and restart the operator Deployment.
+# headscale image: the configMapGenerator below sets a PLACEHOLDER that is
+# not a digest, so the operator refuses to start (by design) until it is
+# replaced with the image built from this tree, e.g. by the e2e harness
+# (change 6): build localhost/headscale-dev:e2e from the repository root,
+# push or import it into the k3d cluster mtcp-e2e and read its manifest
+# digest, then, in a kustomization layered on this one, replace the
+# generated ConfigMap (it is immutable, review 6.4 M7):
+#   configMapGenerator:
+#     - name: controlplane-operator-config
+#       namespace: controlplane-system
+#       behavior: replace
+#       literals: [headscale-image=localhost/headscale-dev@sha256:<digest>]
+#       options: {immutable: true}
+# The new content gets a new hashed name, so applying it rolls the operator.
+#
+# API server egress (review 6.4, M7): the base allows operator egress to the
+# API server only to a placeholder ipBlock (192.0.2.1/32, TEST-NET). This
+# overlay widens it to any address on 443/6443 because the k3d server
+# address is only known at cluster creation; the e2e harness (or a
+# production overlay) narrows it with a patch of NetworkPolicy
+# controlplane-operator-apiserver-egress, spec.egress[0].to[0].ipBlock.cidr.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -43,5 +55,16 @@ components:
   - ../../components/gateway
   - ../../components/gateway-issuer-dev
   - ../../components/derper
+configMapGenerator:
+  - name: controlplane-operator-config
+    namespace: controlplane-system
+    behavior: replace
+    literals:
+      # PLACEHOLDER: "sha256:SET-BY-E2E-HARNESS" is deliberately not a
+      # digest, so ValidateImage rejects it and the operator exits with a
+      # clear error instead of pulling an unknown image.
+      - headscale-image=localhost/headscale-dev@sha256:SET-BY-E2E-HARNESS
+    options:
+      immutable: true
 patches:
-  - path: operator-config.yaml
+  - path: operator-apiserver-egress.yaml

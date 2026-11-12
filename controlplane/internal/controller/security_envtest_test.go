@@ -1,0 +1,465 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/ipam"
+	"github.com/juanfont/headscale/controlplane/internal/testenv"
+	"github.com/juanfont/headscale/controlplane/internal/workload"
+)
+
+// Security review 6.4 B1 and H1 against a real API server: its own envtest
+// with RBAC authorization, the generated ClusterRoles and Role, the shipped
+// RoleBindings and the admission policies installed, and a client
+// authenticated as the operator ServiceAccount. It is separate from the
+// shared suite because the namespace identity policy refuses tenant labels
+// written by anyone but that ServiceAccount, which the shared suite's
+// manager (an admin) is not.
+
+const operatorUsername = "system:serviceaccount:controlplane-system:controlplane-operator"
+
+// securityManifests are installed exactly as shipped (paths from the
+// repository root). Namespaced objects without a namespace go to
+// controlplane-system, as the base kustomization's namespace does.
+var securityManifests = []string{
+	"deploy/base/rbac/service_account.yaml",
+	"deploy/base/rbac/role.yaml",
+	"deploy/base/rbac/role_binding.yaml",
+	"deploy/base/rbac/tenant-workload/role.yaml",
+	"deploy/base/admission/tenant-namespace-identity.yaml",
+	"deploy/base/admission/operator-rolebinding-scope.yaml",
+	"deploy/components/gateway/route-hostname-policy.yaml",
+}
+
+type securitySuite struct {
+	env      *envtest.Environment
+	admin    client.Client
+	operator client.Client
+	cancel   context.CancelFunc
+}
+
+var (
+	securityOnce sync.Once
+	security     *securitySuite
+	errSecurity  error
+)
+
+func requireSecuritySuite(t *testing.T) *securitySuite {
+	t.Helper()
+	testenv.SkipIfUnavailable(t)
+
+	securityOnce.Do(func() { security, errSecurity = startSecuritySuite() })
+
+	if errSecurity != nil {
+		t.Fatalf("start security envtest: %v", errSecurity)
+	}
+
+	return security
+}
+
+// stopSecuritySuite is called from TestMain.
+func stopSecuritySuite() {
+	if security == nil {
+		return
+	}
+
+	security.cancel()
+
+	if err := security.env.Stop(); err != nil {
+		fmt.Fprintln(os.Stderr, "stop security envtest:", err)
+	}
+}
+
+func startSecuritySuite() (*securitySuite, error) {
+	env, err := testenv.New()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg, err := env.Start()
+	if err != nil {
+		return nil, fmt.Errorf("start envtest: %w", err)
+	}
+
+	s, err := setupSecuritySuite(env, cfg)
+	if err != nil {
+		if stopErr := env.Stop(); stopErr != nil {
+			fmt.Fprintln(os.Stderr, "stop envtest:", stopErr)
+		}
+
+		return nil, err
+	}
+
+	return s, nil
+}
+
+func setupSecuritySuite(env *envtest.Environment, cfg *rest.Config) (*securitySuite, error) {
+	scheme, err := testenv.Scheme()
+	if err != nil {
+		return nil, err
+	}
+
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("admin client: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	fail := func(err error) (*securitySuite, error) {
+		cancel()
+
+		return nil, err
+	}
+
+	if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: DefaultOperatorNamespace}}); err != nil {
+		return fail(fmt.Errorf("create operator namespace: %w", err))
+	}
+
+	for _, path := range securityManifests {
+		if err := applyManifest(ctx, admin, filepath.Join(testenv.RepoRoot(), path)); err != nil {
+			return fail(err)
+		}
+	}
+
+	if err := admin.Create(ctx, adminSecretFixture()); err != nil {
+		return fail(fmt.Errorf("create postgres admin secret: %w", err))
+	}
+
+	user, err := env.AddUser(envtest.User{
+		Name:   operatorUsername,
+		Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + DefaultOperatorNamespace},
+	}, cfg)
+	if err != nil {
+		return fail(fmt.Errorf("add operator user: %w", err))
+	}
+
+	operator, err := client.New(user.Config(), client.Options{Scheme: scheme})
+	if err != nil {
+		return fail(fmt.Errorf("operator client: %w", err))
+	}
+
+	if err := waitForNamespacePolicy(ctx, admin); err != nil {
+		return fail(err)
+	}
+
+	go runFakeKubelet(ctx, admin)
+	go runFakeGatewayController(ctx, admin)
+
+	return &securitySuite{env: env, admin: admin, operator: operator, cancel: cancel}, nil
+}
+
+// applyManifest creates every object of a multi-document YAML file.
+func applyManifest(ctx context.Context, c client.Client, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	dec := utilyaml.NewYAMLOrJSONDecoder(f, 4096)
+
+	for {
+		obj := &unstructured.Unstructured{}
+
+		err := dec.Decode(&obj.Object)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		if err != nil {
+			return fmt.Errorf("decode %s: %w", path, err)
+		}
+
+		if len(obj.Object) == 0 {
+			continue
+		}
+
+		switch obj.GetKind() {
+		case "Role", "RoleBinding", "ServiceAccount":
+			if obj.GetNamespace() == "" {
+				obj.SetNamespace(DefaultOperatorNamespace)
+			}
+		}
+
+		if err := c.Create(ctx, obj); err != nil {
+			return fmt.Errorf("create %s %s from %s: %w", obj.GetKind(), obj.GetName(), path, err)
+		}
+	}
+}
+
+// waitForNamespacePolicy waits until the admission policies are enforced:
+// a non-operator labelling a namespace for a tenant is refused.
+func waitForNamespacePolicy(ctx context.Context, admin client.Client) error {
+	deadline := time.Now().Add(envTimeout)
+
+	for time.Now().Before(deadline) {
+		probe := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:   "tenant-policy-probe",
+			Labels: map[string]string{tenancyv1alpha1.LabelTenant: "policy-probe"},
+		}}
+
+		if err := admin.Create(ctx, probe, client.DryRunAll); err != nil {
+			return nil
+		}
+
+		time.Sleep(envTick)
+	}
+
+	return errors.New("admission policy tenant-namespace-identity never took effect")
+}
+
+// requireDenied fails unless err is an admission or authorization refusal
+// whose message contains want.
+func requireDenied(t *testing.T, err error, want string) {
+	t.Helper()
+
+	require.Error(t, err)
+	require.True(t, apierrors.IsForbidden(err) || apierrors.IsInvalid(err), "expected a refusal, got %v", err)
+	require.Contains(t, err.Error(), want)
+}
+
+func tenantNamespace(name, tenant, uid string) *corev1.Namespace {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: namespaceLabels(tenant)}}
+	if uid != "" {
+		ns.Annotations = map[string]string{tenancyv1alpha1.AnnotationTenantUID: uid}
+	}
+
+	return ns
+}
+
+// Review 6.4 H1 and the B1 residual: only the operator writes the tenant
+// label and UID, only on tenant-<t>, and it creates or updates only tenant-*
+// namespaces (it cannot strip pod-security labels from kube-system).
+func TestNamespaceIdentityPolicy(t *testing.T) {
+	s := requireSecuritySuite(t)
+	ctx := context.Background()
+	uid := string(testTenantUID("nsid"))
+
+	t.Run("non-operator adds the tenant label", func(t *testing.T) {
+		err := s.admin.Create(ctx, tenantNamespace("tenant-nsid", "nsid", uid), client.DryRunAll)
+		requireDenied(t, err, "only the controlplane operator")
+
+		err = s.admin.Create(ctx, tenantNamespace("evil", "nsid", ""), client.DryRunAll)
+		requireDenied(t, err, "only the controlplane operator")
+	})
+
+	t.Run("operator labels tenant-bravo for alpha", func(t *testing.T) {
+		err := s.operator.Create(ctx, tenantNamespace("tenant-bravo", "alpha", uid), client.DryRunAll)
+		requireDenied(t, err, "only allowed on namespace tenant-alpha")
+	})
+
+	t.Run("operator creates a non-tenant namespace", func(t *testing.T) {
+		err := s.operator.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-foo"}}, client.DryRunAll)
+		requireDenied(t, err, "only create or update tenant-* namespaces")
+	})
+
+	t.Run("operator patches kube-system labels", func(t *testing.T) {
+		ns := &corev1.Namespace{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "kube-system"}, ns))
+
+		patched := ns.DeepCopy()
+		if patched.Labels == nil {
+			patched.Labels = map[string]string{}
+		}
+
+		patched.Labels["pod-security.kubernetes.io/enforce"] = "privileged"
+		err := s.operator.Patch(ctx, patched, client.MergeFrom(ns), client.DryRunAll)
+		requireDenied(t, err, "only create or update tenant-* namespaces")
+	})
+
+	t.Run("operator creates its own tenant namespace", func(t *testing.T) {
+		require.NoError(t, s.operator.Create(ctx, tenantNamespace("tenant-nsid", "nsid", uid)))
+	})
+
+	t.Run("operator patches its tenant namespace labels", func(t *testing.T) {
+		ns := &corev1.Namespace{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-nsid"}, ns))
+
+		patched := ns.DeepCopy()
+		patched.Labels[labelPSAEnforce] = psaRestricted
+		patched.Labels["team"] = "operator"
+		require.NoError(t, s.operator.Patch(ctx, patched, client.MergeFrom(ns)))
+	})
+
+	t.Run("non-operator changes the uid or removes the label", func(t *testing.T) {
+		ns := &corev1.Namespace{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-nsid"}, ns))
+
+		changed := ns.DeepCopy()
+		changed.Annotations[tenancyv1alpha1.AnnotationTenantUID] = string(testTenantUID("other"))
+		requireDenied(t, s.admin.Update(ctx, changed, client.DryRunAll), "only the controlplane operator")
+
+		stripped := ns.DeepCopy()
+		delete(stripped.Labels, tenancyv1alpha1.LabelTenant)
+		requireDenied(t, s.admin.Update(ctx, stripped, client.DryRunAll), "only the controlplane operator")
+
+		other := ns.DeepCopy()
+		other.Labels["team"] = "x"
+		require.NoError(t, s.admin.Update(ctx, other, client.DryRunAll), "other labels stay writable")
+	})
+}
+
+func testRoute(namespace, host string) *gatewayv1.HTTPRoute {
+	return workload.HTTPRoute("x", namespace, host, workload.DefaultGatewayRef())
+}
+
+// Review 6.4 H1: a route for alpha's hostname is refused outside
+// tenant-alpha even in a namespace labelled alpha, and a tenant route may
+// attach only to the shared Gateway and send traffic only to its own
+// headscale Service.
+func TestRoutePolicy_NamespaceMustMatchLabel(t *testing.T) {
+	s := requireSecuritySuite(t)
+	ctx := context.Background()
+
+	// A namespace "evil" labelled tenant=rpalpha can exist only while the
+	// namespace identity policy is unbound: lift it, create the namespace,
+	// restore it.
+	binding := &unstructured.Unstructured{}
+	binding.SetAPIVersion("admissionregistration.k8s.io/v1")
+	binding.SetKind("ValidatingAdmissionPolicyBinding")
+	require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-namespace-identity"}, binding))
+
+	saved := binding.DeepCopy()
+	saved.SetResourceVersion("")
+	saved.SetUID("")
+	saved.SetManagedFields(nil)
+	saved.SetCreationTimestamp(metav1.Time{})
+	saved.SetGeneration(0)
+
+	require.NoError(t, s.admin.Delete(ctx, binding))
+	require.Eventually(t, func() bool {
+		return s.admin.Create(ctx, tenantNamespace("evil-rp", "rpalpha", "")) == nil
+	}, envTimeout, envTick)
+	require.NoError(t, s.admin.Create(ctx, saved))
+	require.NoError(t, waitForNamespacePolicy(ctx, s.admin))
+
+	err := s.admin.Create(ctx, testRoute("evil-rp", "rpalpha.know-me.tools"), client.DryRunAll)
+	requireDenied(t, err, "only allowed in namespace tenant-rpalpha")
+
+	require.NoError(t, s.operator.Create(ctx, tenantNamespace("tenant-rpbravo", "rpbravo", string(testTenantUID("rpbravo")))))
+
+	require.NoError(t, s.admin.Create(ctx, testRoute("tenant-rpbravo", "rpbravo.know-me.tools"), client.DryRunAll),
+		"the operator's own route shape is accepted")
+
+	foreignBackend := testRoute("tenant-rpbravo", "rpbravo.know-me.tools")
+	foreignBackend.Spec.Rules[0].BackendRefs[0].Namespace = ptr.To(gatewayv1.Namespace("tenant-rpother"))
+	requireDenied(t, s.admin.Create(ctx, foreignBackend, client.DryRunAll), "Service headscale in their own namespace")
+
+	otherService := testRoute("tenant-rpbravo", "rpbravo.know-me.tools")
+	otherService.Spec.Rules[0].BackendRefs[0].Name = "kubernetes"
+	requireDenied(t, s.admin.Create(ctx, otherService, client.DryRunAll), "Service headscale in their own namespace")
+
+	otherGateway := testRoute("tenant-rpbravo", "rpbravo.know-me.tools")
+	otherGateway.Spec.ParentRefs[0].Name = "attacker"
+	requireDenied(t, s.admin.Create(ctx, otherGateway, client.DryRunAll), "Gateway envoy-gateway-system/tenants")
+}
+
+// Review 6.4 B1 (boundary R6): as the operator ServiceAccount, writes
+// outside tenant namespaces are refused by RBAC or admission, yet a full
+// reconcile of a tenant succeeds with exactly the shipped permissions.
+func TestEnvtest_OperatorRBACScope(t *testing.T) {
+	s := requireSecuritySuite(t)
+	ctx := context.Background()
+
+	t.Run("Secret in kube-system", func(t *testing.T) {
+		err := s.operator.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "x"}})
+		require.True(t, apierrors.IsForbidden(err), "got %v", err)
+
+		err = s.operator.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: AdminKeySecretName}, &corev1.Secret{})
+		require.True(t, apierrors.IsForbidden(err), "got %v", err)
+	})
+
+	t.Run("Deployment in default", func(t *testing.T) {
+		d := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "x"},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"a": "b"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"a": "b"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "x"}}},
+				},
+			},
+		}
+		require.True(t, apierrors.IsForbidden(s.operator.Create(ctx, d)))
+	})
+
+	t.Run("RoleBinding in kube-system", func(t *testing.T) {
+		rb := TenantRoleBinding("kube-system", "alpha", types.NamespacedName{Namespace: DefaultOperatorNamespace, Name: DefaultOperatorServiceAccount})
+		requireDenied(t, s.operator.Create(ctx, rb, client.DryRunAll), "only bind roles in tenant namespaces")
+	})
+
+	t.Run("operator namespace Secrets by name only", func(t *testing.T) {
+		require.NoError(t, s.operator.Get(ctx, fakeAdminSecretKey, &corev1.Secret{}))
+
+		err := s.operator.Get(ctx, types.NamespacedName{Namespace: DefaultOperatorNamespace, Name: "other"}, &corev1.Secret{})
+		require.True(t, apierrors.IsForbidden(err), "got %v", err)
+	})
+
+	t.Run("full reconcile as the operator", func(t *testing.T) {
+		require.NoError(t, s.admin.Create(ctx, newTenant("rbac-alpha")))
+
+		alloc, err := ipam.NewAllocator(s.operator, s.operator, envLedgerKey)
+		require.NoError(t, err)
+
+		r := &TenantReconciler{
+			Client:         s.operator,
+			APIReader:      s.operator,
+			Allocator:      alloc,
+			AdminSecret:    fakeAdminSecretKey,
+			NewProvisioner: (&fakeProvisioner{}).factory,
+		}
+		newInstanceFakes(t).wire(r)
+
+		tenant := &tenancyv1alpha1.Tenant{}
+		deadline := time.Now().Add(2 * envTimeout)
+
+		for {
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "rbac-alpha"}})
+			require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "rbac-alpha"}, tenant))
+
+			if meta.IsStatusConditionTrue(tenant.Status.Conditions, tenancyv1alpha1.ConditionReady) {
+				break
+			}
+
+			require.True(t, time.Now().Before(deadline), "tenant not Ready as the operator (last error %v): %+v", err, tenant.Status.Conditions)
+			time.Sleep(min(max(res.RequeueAfter, envTick), time.Second))
+		}
+
+		rb := &rbacv1.RoleBinding{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Namespace: "tenant-rbac-alpha", Name: OperatorRoleBindingName}, rb))
+		require.Equal(t, TenantWorkloadClusterRole, rb.RoleRef.Name)
+
+		ns := &corev1.Namespace{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-rbac-alpha"}, ns))
+		require.Equal(t, string(tenant.UID), ns.Annotations[tenancyv1alpha1.AnnotationTenantUID])
+		require.False(t, strings.Contains(fmt.Sprint(tenant.Status.Conditions), "Forbidden"))
+	})
+}

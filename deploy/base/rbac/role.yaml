@@ -6,26 +6,6 @@ metadata:
 rules:
 - apiGroups:
   - ""
-  resourceNames:
-  - headscale-config
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  - persistentvolumeclaims
-  - pods/exec
-  - secrets
-  - services
-  verbs:
-  - create
-- apiGroups:
-  - ""
   resources:
   - namespaces
   verbs:
@@ -35,77 +15,53 @@ rules:
   - patch
   - watch
 - apiGroups:
-  - ""
-  resourceNames:
-  - headscale-data
-  resources:
-  - persistentvolumeclaims
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - get
-  - list
-- apiGroups:
-  - ""
-  resourceNames:
-  - headscale-admin
-  - headscale-db
-  - tenant-preauth
-  resources:
-  - secrets
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resourceNames:
-  - headscale
-  resources:
-  - services
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
   - apps
   resources:
   - deployments
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
   - httproutes
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies
   verbs:
-  - create
   - get
   - list
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - controlplane-tenant-workload
+  resources:
+  - clusterroles
+  verbs:
+  - bind
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - controlplane-operator
+  resources:
+  - rolebindings
+  verbs:
+  - get
   - patch
   - update
-  - watch
 - apiGroups:
   - tenancy.know-me.tools
   resources:
@@ -143,6 +99,13 @@ rules:
   - configmaps
   verbs:
   - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - tenant-address-ledger
+  resources:
+  - configmaps
+  verbs:
   - get
   - update
 - apiGroups:
@@ -154,6 +117,8 @@ rules:
   - patch
 - apiGroups:
   - ""
+  resourceNames:
+  - postgres-admin
   resources:
   - secrets
   verbs:

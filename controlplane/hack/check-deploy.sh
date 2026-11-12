@@ -12,7 +12,12 @@
 #     types present, no requestBuffer, ALPN http/1.1 only;
 #  7. overlays/dev renders the operator's controlplane-verify Service and
 #     the shared derper (spec shared-derp) failing closed
-#     (check_rendered.py) behind its own LoadBalancer.
+#     (check_rendered.py) behind its own LoadBalancer;
+#  8. security review 6.4 (check_rendered.py): the operator ClusterRole has
+#     no namespaced writes (B1); admission policies are not namespaced; the
+#     operator namespace has default-deny plus egress allow-lists and an
+#     immutable generated ConfigMap (M7); two replicas with a PDB (H2);
+#     base renders the three admission policies it owns.
 # Requires kustomize and python3 (with PyYAML) on PATH.
 set -euo pipefail
 
@@ -30,6 +35,15 @@ for d in "${entries[@]}"; do
 	python3 "${here}/check_rendered.py" "${d}" <<<"${rendered}"
 
 	case "$(basename "${d}")" in
+	base)
+		for want in 'name: tenant-namespace-identity' 'name: controlplane-operator-rolebinding-scope' \
+			'name: controlplane-tenant-workload'; do
+			if ! grep -qF -- "${want}" <<<"${rendered}"; then
+				echo "${d}: expected ${want}" >&2
+				exit 1
+			fi
+		done
+		;;
 	dev)
 		for kind in StatefulSet Gateway BackendTrafficPolicy ClientTrafficPolicy ClusterIssuer Certificate; do
 			if ! grep -q "^kind: ${kind}\$" <<<"${rendered}"; then

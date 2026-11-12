@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,8 +22,17 @@ import (
 // answer rather than timing out on its own.
 const DerperVerifyTimeout = 5 * time.Second
 
-// MaxCacheTTL bounds the admit cache TTL: a key removed from its tenant
-// keeps relay admission for at most this long.
+// MaxCacheTTL bounds the admit cache TTL.
+//
+// It is not the whole revocation bound (security review 6.4, M1). The
+// derper checks admission only when a client connects: a node removed from
+// its tenant keeps any DERP session it already holds until it disconnects,
+// and may reconnect from the admit cache for up to the TTL (default 10s,
+// at most this value). headscale's /verify also admits every registered
+// node, expired ones included (hscontrol/handlers.go, VerifyHandler), so
+// expiring a node does not revoke relay access; deleting it does, at the
+// next connect. To force re-verification of every session, restart the
+// derper: kubectl -n controlplane-derp rollout restart deployment/derper.
 const MaxCacheTTL = time.Minute
 
 // Defaults for Config, used by the operator flags.
@@ -31,6 +42,12 @@ const (
 	DefaultConcurrency   = 16
 	DefaultCacheTTL      = 10 * time.Second
 	DefaultCacheSize     = 10000
+	// DefaultGlobalInflight caps concurrent fan-outs across all requests.
+	DefaultGlobalInflight = 64
+	// DefaultPerSourceRate and DefaultPerSourceBurst rate-limit decisions
+	// per client address.
+	DefaultPerSourceRate  = 2.0
+	DefaultPerSourceBurst = 10
 )
 
 // Target is one Ready tenant's headscale /verify endpoint.
@@ -59,16 +76,29 @@ type Config struct {
 	CacheTTL time.Duration
 	// CacheSize caps cached admits; 0 disables the cache.
 	CacheSize int
+	// GlobalInflight caps fan-outs in progress across every request
+	// (security review 6.4, H2). A request arriving while it is reached is
+	// denied immediately (reason overloaded) instead of queueing, so a flood
+	// of unknown keys cannot grow goroutines and memory without bound.
+	GlobalInflight int
+	// PerSourceRate and PerSourceBurst rate-limit decisions per client
+	// address; over the limit a request is denied without a fan-out
+	// (reason rate_limited). Cached admits are not limited.
+	PerSourceRate  float64
+	PerSourceBurst int
 }
 
 // DefaultConfig returns the defaults above.
 func DefaultConfig() Config {
 	return Config{
-		TenantTimeout: DefaultTenantTimeout,
-		Deadline:      DefaultDeadline,
-		Concurrency:   DefaultConcurrency,
-		CacheTTL:      DefaultCacheTTL,
-		CacheSize:     DefaultCacheSize,
+		TenantTimeout:  DefaultTenantTimeout,
+		Deadline:       DefaultDeadline,
+		Concurrency:    DefaultConcurrency,
+		CacheTTL:       DefaultCacheTTL,
+		CacheSize:      DefaultCacheSize,
+		GlobalInflight: DefaultGlobalInflight,
+		PerSourceRate:  DefaultPerSourceRate,
+		PerSourceBurst: DefaultPerSourceBurst,
 	}
 }
 
@@ -90,6 +120,12 @@ func (c Config) Validate() error {
 		return fmt.Errorf("%w: cache TTL %s outside 0-%s", ErrInvalidConfig, c.CacheTTL, MaxCacheTTL)
 	case c.CacheSize < 0:
 		return fmt.Errorf("%w: cache size %d must not be negative", ErrInvalidConfig, c.CacheSize)
+	case c.GlobalInflight < 1:
+		return fmt.Errorf("%w: global in-flight limit %d must be at least 1", ErrInvalidConfig, c.GlobalInflight)
+	case !(c.PerSourceRate > 0): // written this way to reject NaN too
+		return fmt.Errorf("%w: per-source rate %g must be positive", ErrInvalidConfig, c.PerSourceRate)
+	case c.PerSourceBurst < 1:
+		return fmt.Errorf("%w: per-source burst %d must be at least 1", ErrInvalidConfig, c.PerSourceBurst)
 	}
 
 	return nil
@@ -109,13 +145,18 @@ type Decision struct {
 // Fanout decides admit requests by asking every Ready tenant. It is safe
 // for concurrent use and serves as the /verify http.Handler.
 type Fanout struct {
-	lister  TenantLister
-	client  *http.Client
-	cfg     Config
-	cache   *admitCache
-	metrics *Metrics
-	log     logr.Logger
-	now     func() time.Time
+	lister   TenantLister
+	client   *http.Client
+	cfg      Config
+	cache    *admitCache
+	limiter  *sourceLimiter
+	inflight chan struct{}
+	metrics  *Metrics
+	log      logr.Logger
+	now      func() time.Time
+	// shuffle reorders a copy of the targets before every fan-out, so no
+	// tenant is always asked first or always queued last.
+	shuffle func([]Target)
 }
 
 // NewHTTPClient returns the client for tenant calls: no proxy (tenant
@@ -157,14 +198,21 @@ func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics
 	}
 
 	return &Fanout{
-		lister:  lister,
-		client:  httpClient,
-		cfg:     cfg,
-		cache:   newAdmitCache(cfg.CacheTTL, cfg.CacheSize, time.Now),
-		metrics: metrics,
-		log:     log,
-		now:     time.Now,
+		lister:   lister,
+		client:   httpClient,
+		cfg:      cfg,
+		cache:    newAdmitCache(cfg.CacheTTL, cfg.CacheSize, time.Now),
+		limiter:  newSourceLimiter(cfg.PerSourceRate, cfg.PerSourceBurst, DefaultMaxSources),
+		inflight: make(chan struct{}, cfg.GlobalInflight),
+		metrics:  metrics,
+		log:      log,
+		now:      time.Now,
+		shuffle:  shuffleTargets,
 	}, nil
+}
+
+func shuffleTargets(targets []Target) {
+	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
 }
 
 // Decide applies the decision table (design decision 2):
@@ -175,7 +223,11 @@ func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics
 //	no Ready tenant                     -> deny
 //
 // An unexpired cached admit short-circuits the fan-out. Denies are never
-// cached.
+// cached (spec "Admit-only caching": a newly registered node is admitted on
+// its next attempt). Before any fan-out, a client over its per-Source rate
+// is denied (rate_limited) and, when GlobalInflight fan-outs are already
+// running, the request is denied at once (overloaded); both are denies the
+// derper retries on reconnect.
 func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
 	start := f.now()
 
@@ -203,6 +255,17 @@ func (f *Fanout) decide(ctx context.Context, req Request) Decision {
 		return Decision{Allow: true, Reason: ReasonCache}
 	}
 
+	if !f.limiter.allow(req.Source, f.now()) {
+		return Decision{Reason: ReasonRateLimited}
+	}
+
+	select {
+	case f.inflight <- struct{}{}:
+		defer func() { <-f.inflight }()
+	default:
+		return Decision{Reason: ReasonOverloaded}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
 	defer cancel()
 
@@ -216,6 +279,9 @@ func (f *Fanout) decide(ctx context.Context, req Request) Decision {
 	if len(targets) == 0 {
 		return Decision{Reason: ReasonNoTenants}
 	}
+
+	targets = slices.Clone(targets)
+	f.shuffle(targets)
 
 	d := f.fanOut(ctx, req, targets)
 	if d.Allow {
@@ -242,7 +308,7 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 
 	body := req.body()
 	// Buffered for every target so workers never block after an early return.
-	results := make(chan string, len(targets))
+	results := make(chan tenantResult, len(targets))
 	slots := make(chan struct{}, f.cfg.Concurrency)
 
 	wg.Add(1)
@@ -263,7 +329,7 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 				defer wg.Done()
 				defer func() { <-slots }()
 
-				results <- f.call(ctx, t, body)
+				results <- tenantResult{tenant: t.Tenant, outcome: f.call(ctx, t, body)}
 			}(t)
 		}
 	}()
@@ -274,18 +340,20 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 
 	for received < len(targets) {
 		select {
-		case outcome := <-results:
+		case res := <-results:
 			received++
 
-			f.metrics.TenantCalls.WithLabelValues(outcome).Inc()
+			f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()
 
-			switch outcome {
+			switch res.outcome {
 			case OutcomeAdmit:
+				f.recordAdmit(res.tenant, req)
+
 				return Decision{Allow: true, Reason: ReasonTenantAdmit}
 			case OutcomeDeny:
 				denies++
 			default:
-				failures[outcome]++
+				failures[res.outcome]++
 			}
 		case <-ctx.Done():
 			// The overall deadline (or the derper hanging up) ends the
@@ -300,6 +368,20 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 	}
 
 	return Decision{Reason: ReasonAllDeny}
+}
+
+// tenantResult is one tenant's answer.
+type tenantResult struct {
+	tenant  string
+	outcome string
+}
+
+// recordAdmit makes any-admit-wins observable (security review 6.4, M5;
+// accepted risk A2): a node key admitted by a tenant other than its own
+// shows up as an unexpected tenant in the per-tenant counter and the log.
+func (f *Fanout) recordAdmit(tenant string, req Request) {
+	f.metrics.TenantAdmits.WithLabelValues(tenant).Inc()
+	f.log.Info("verify admit", "tenant", tenant, "nodeKey", KeyPrefix(req.NodeKey))
 }
 
 // worstFailure picks the label for a fail-closed decision.

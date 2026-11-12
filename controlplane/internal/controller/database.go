@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strconv"
 	"time"
 
@@ -55,29 +54,67 @@ const databaseTypePostgres = "postgres"
 const adminSecretRequeue = 30 * time.Second
 
 // DatabaseProvisioner ensures one tenant's role and database. It must never
-// include the password in its errors.
+// include the password in its errors. ownerUID is the Tenant UID the
+// database is bound to (security review 6.4, M4).
 type DatabaseProvisioner interface {
-	Ensure(ctx context.Context, name, password string) error
+	Ensure(ctx context.Context, name, password, ownerUID string) error
 }
 
-// ProvisionerFactory builds a DatabaseProvisioner for an admin server. It
-// is called on every reconcile, so admin Secret changes apply without a
-// restart.
-type ProvisionerFactory func(admin pgprovision.AdminConfig) DatabaseProvisioner
+// ProvisionerFactory builds a DatabaseProvisioner for an admin server and a
+// per-tenant role connection limit. It is called on every reconcile, so
+// admin Secret changes apply without a restart.
+type ProvisionerFactory func(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner
 
 // NewPostgresProvisioner is the production ProvisionerFactory.
-func NewPostgresProvisioner(admin pgprovision.AdminConfig) DatabaseProvisioner {
-	return pgprovision.New(admin)
+func NewPostgresProvisioner(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner {
+	return pgprovision.New(admin, pgprovision.WithConnectionLimit(connectionLimit))
+}
+
+// dbConnectionLimit is the CONNECTION LIMIT of tenant roles; headscale's
+// pool is rendered one below it (security review 6.4, H3).
+func (r *TenantReconciler) dbConnectionLimit() int {
+	if r.TenantDBConnectionLimit == 0 {
+		return pgprovision.DefaultConnectionLimit
+	}
+
+	return r.TenantDBConnectionLimit
+}
+
+// refusedDatabaseErrors are provisioner errors only an operator action
+// resolves; they are reported as DatabaseRefused and not retried with
+// backoff.
+var refusedDatabaseErrors = []error{
+	pgprovision.ErrInvalidIdentifier,
+	pgprovision.ErrInvalidPassword,
+	pgprovision.ErrInvalidOwner,
+	pgprovision.ErrInvalidConnectionLimit,
+	pgprovision.ErrForeignDatabase,
+	pgprovision.ErrCapacity,
+}
+
+func isRefusedDatabaseError(err error) bool {
+	for _, target := range refusedDatabaseErrors {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ensureDatabase provisions role and database hs_<name> on the admin
 // server, then writes the headscale-db Secret into the tenant namespace.
 //
 // Password stability: a valid password already in headscale-db is reused
-// and re-asserted on the role; otherwise a new one is generated, set on the
-// role, and only then written to the Secret. If the Secret write fails the
-// next reconcile generates and sets another password, so the role and the
-// Secret always converge.
+// and re-asserted on the role, but only when the Secret carries this
+// Tenant's UID annotation (security review 6.4, N7: a Secret planted before
+// the operator wrote it must not choose the role password); otherwise a new
+// one is generated, set on the role, and only then written to the Secret.
+// If the Secret write fails the next reconcile generates and sets another
+// password, so the role and the Secret always converge.
+//
+// The database is bound to the Tenant UID: a database stamped with another
+// UID is refused (DatabaseRefused) without touching the role (M4).
 //
 // The password is never put in a condition message, an event or a log.
 func (r *TenantReconciler) ensureDatabase(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
@@ -88,7 +125,7 @@ func (r *TenantReconciler) ensureDatabase(ctx context.Context, tenant *tenancyv1
 		return res
 	}
 
-	existing, password, res := r.tenantDatabasePassword(ctx, ids.Namespace)
+	existing, password, res := r.tenantDatabasePassword(ctx, ids.Namespace, string(tenant.UID))
 	if !res.ok {
 		return res
 	}
@@ -98,8 +135,13 @@ func (r *TenantReconciler) ensureDatabase(ctx context.Context, tenant *tenancyv1
 		factory = NewPostgresProvisioner
 	}
 
-	if err := factory(admin).Ensure(ctx, ids.DatabaseName, password); err != nil {
-		if errors.Is(err, pgprovision.ErrInvalidIdentifier) || errors.Is(err, pgprovision.ErrInvalidPassword) {
+	if admin.DBName != pgprovision.DefaultDBName {
+		logf.FromContext(ctx).V(1).Info("admin dbname is not the default maintenance database; "+
+			"PUBLIC CONNECT on postgres and template1 is left unchanged", "dbname", admin.DBName)
+	}
+
+	if err := factory(admin, r.dbConnectionLimit()).Ensure(ctx, ids.DatabaseName, password, string(tenant.UID)); err != nil {
+		if isRefusedDatabaseError(err) {
 			return stageResult{
 				reason:       tenancyv1alpha1.ReasonDatabaseRefused,
 				message:      err.Error(),
@@ -114,7 +156,7 @@ func (r *TenantReconciler) ensureDatabase(ctx context.Context, tenant *tenancyv1
 		}
 	}
 
-	desired := DatabaseSecret(ids.Namespace, tenant.Name, admin, ids.DatabaseName, password)
+	desired := DatabaseSecret(ids.Namespace, tenant, admin, ids.DatabaseName, password)
 	if res := r.writeDatabaseSecret(ctx, existing, desired); !res.ok {
 		return res
 	}
@@ -166,8 +208,9 @@ func (r *TenantReconciler) loadAdminConfig(ctx context.Context) (pgprovision.Adm
 
 // tenantDatabasePassword returns the existing headscale-db Secret (nil if
 // absent) and the password to assert: the stored one when it is a valid
-// generated password, otherwise a fresh one.
-func (r *TenantReconciler) tenantDatabasePassword(ctx context.Context, namespace string) (*corev1.Secret, string, stageResult) {
+// generated password in a Secret stamped with ownerUID, otherwise a fresh
+// one.
+func (r *TenantReconciler) tenantDatabasePassword(ctx context.Context, namespace, ownerUID string) (*corev1.Secret, string, stageResult) {
 	existing := &corev1.Secret{}
 
 	err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: DatabaseSecretName}, existing)
@@ -176,6 +219,14 @@ func (r *TenantReconciler) tenantDatabasePassword(ctx context.Context, namespace
 		return nil, pgprovision.GeneratePassword(), succeeded("")
 	case err != nil:
 		return nil, "", apiError(fmt.Sprintf("get Secret %s/%s", namespace, DatabaseSecretName), err)
+	}
+
+	if existing.Annotations[tenancyv1alpha1.AnnotationTenantUID] != ownerUID {
+		logf.FromContext(ctx).Info("tenant database Secret is not stamped with this Tenant's UID; "+
+			"ignoring its password and generating a new one",
+			"namespace", namespace, "secret", DatabaseSecretName)
+
+		return existing, pgprovision.GeneratePassword(), succeeded("")
 	}
 
 	if stored := string(existing.Data[DatabaseKeyPass]); pgprovision.ValidatePassword(stored) == nil {
@@ -188,8 +239,9 @@ func (r *TenantReconciler) tenantDatabasePassword(ctx context.Context, namespace
 	return existing, pgprovision.GeneratePassword(), succeeded("")
 }
 
-// writeDatabaseSecret creates headscale-db or brings its data and labels in
-// line with desired, leaving other labels and annotations untouched.
+// writeDatabaseSecret creates headscale-db or brings its data, labels and
+// annotations in line with desired, leaving other labels and annotations
+// untouched.
 func (r *TenantReconciler) writeDatabaseSecret(ctx context.Context, existing, desired *corev1.Secret) stageResult {
 	ref := desired.Namespace + "/" + desired.Name
 
@@ -203,28 +255,16 @@ func (r *TenantReconciler) writeDatabaseSecret(ctx context.Context, existing, de
 		return succeeded("")
 	}
 
-	labelsOK := true
-
-	for k, v := range desired.Labels {
-		if existing.Labels[k] != v {
-			labelsOK = false
-		}
-	}
-
-	if labelsOK && equality.Semantic.DeepEqual(existing.Data, desired.Data) {
+	if containsAll(existing.Labels, desired.Labels) && containsAll(existing.Annotations, desired.Annotations) &&
+		equality.Semantic.DeepEqual(existing.Data, desired.Data) {
 		return succeeded("")
 	}
 
 	updated := existing.DeepCopy()
 	updated.Data = desired.Data
 	updated.StringData = nil
-	updated.Labels = maps.Clone(existing.Labels)
-
-	if updated.Labels == nil {
-		updated.Labels = map[string]string{}
-	}
-
-	maps.Copy(updated.Labels, desired.Labels)
+	updated.Labels = merged(existing.Labels, desired.Labels)
+	updated.Annotations = merged(existing.Annotations, desired.Annotations)
 
 	if err := r.Update(ctx, updated); err != nil {
 		return apiError("update Secret "+ref, err)
@@ -236,13 +276,16 @@ func (r *TenantReconciler) writeDatabaseSecret(ctx context.Context, existing, de
 }
 
 // DatabaseSecret renders the headscale-db Secret for a tenant. Tenant
-// instances reach the same server address the operator uses.
-func DatabaseSecret(namespace, tenant string, admin pgprovision.AdminConfig, database, password string) *corev1.Secret {
+// instances reach the same server address the operator uses. The Secret
+// carries the Tenant UID annotation that later reconciles require before
+// reusing its password.
+func DatabaseSecret(namespace string, tenant *tenancyv1alpha1.Tenant, admin pgprovision.AdminConfig, database, password string) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      DatabaseSecretName,
-			Namespace: namespace,
-			Labels:    tenantLabels(tenant),
+			Name:        DatabaseSecretName,
+			Namespace:   namespace,
+			Labels:      tenantLabels(tenant.Name),
+			Annotations: tenantUIDAnnotation(tenant),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{

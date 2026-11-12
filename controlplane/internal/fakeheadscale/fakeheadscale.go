@@ -38,6 +38,12 @@ type tenant struct {
 	preAuthKeys []preAuthKey
 	nextID      int
 
+	// databaseDown makes /health answer 500 and every authenticated call
+	// 401, as headscale does when it cannot reach its database.
+	databaseDown bool
+	// failExpire makes POST /api/v1/apikey/expire answer 500.
+	failExpire bool
+
 	calls Calls
 }
 
@@ -68,6 +74,10 @@ type Calls struct {
 	CreatePreAuthKey int
 	ListPreAuthKeys  int
 	MintedAPIKeys    int
+	// Ready counts unauthenticated GET /health calls.
+	Ready int
+	// ExpiredAPIKeys counts successful POST /api/v1/apikey/expire calls.
+	ExpiredAPIKeys int
 }
 
 // New starts a Server; it is closed by the caller (t.Cleanup(s.Close)).
@@ -114,12 +124,38 @@ func (s *Server) MintAPIKey(namespace string) string {
 	return key
 }
 
-// RevokeAPIKeys invalidates every admin key of a tenant.
+// RevokeAPIKeys deletes every admin key of a tenant (the instance no longer
+// knows them; expiring one answers 404).
 func (s *Server) RevokeAPIKeys(namespace string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.tenantLocked(namespace).apiKeys = map[string]bool{}
+}
+
+// SetDatabaseDown simulates the instance losing (down=true) or regaining
+// its database.
+func (s *Server) SetDatabaseDown(namespace string, down bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.tenantLocked(namespace).databaseDown = down
+}
+
+// SetFailExpire makes API key expiry fail (true) or succeed again.
+func (s *Server) SetFailExpire(namespace string, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.tenantLocked(namespace).failExpire = fail
+}
+
+// APIKeyValid reports whether key is a live (unexpired) admin key.
+func (s *Server) APIKeyValid(namespace, key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.tenantLocked(namespace).apiKeys[key]
 }
 
 // MarkPreAuthKeysUsed marks every pre-auth key of a tenant as used, as a
@@ -217,8 +253,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 	t := s.tenantLocked(namespace)
 
+	// Unauthenticated, like headscale's /health: 200 only with a database.
+	if r.Method == http.MethodGet && path == "health" {
+		t.calls.Ready++
+
+		if t.databaseDown {
+			writeJSON(w, http.StatusInternalServerError, "application/health+json", map[string]string{"status": "fail"})
+
+			return
+		}
+
+		writeJSON(w, http.StatusOK, "application/health+json", map[string]string{"status": "pass"})
+
+		return
+	}
+
 	token, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !hasBearer || !t.apiKeys[token] {
+	if !hasBearer || !t.apiKeys[token] || t.databaseDown {
 		t.calls.Unauthorized++
 		problem(w, http.StatusUnauthorized)
 
@@ -248,6 +299,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "POST /api/v1/preauthkey":
 		t.calls.CreatePreAuthKey++
 		s.createPreAuthKey(w, r, t)
+	case "POST /api/v1/apikey/expire":
+		s.expireAPIKey(w, r, t)
 	default:
 		problem(w, http.StatusNotFound)
 	}
@@ -334,4 +387,53 @@ func (s *Server) createPreAuthKey(w http.ResponseWriter, r *http.Request, t *ten
 	t.preAuthKeys = append(t.preAuthKeys, k)
 
 	writeJSON(w, http.StatusOK, "application/json", map[string]any{"preAuthKey": k})
+}
+
+// expireAPIKey expires the key whose identifier (or legacy prefix) is the
+// request's prefix, as headscale's lookup by display prefix does. Like
+// headscale (hscontrol/db/api_key.go, ExpireAPIKey), expiring a key that is
+// already expired succeeds again (the row still exists); only a key the
+// instance does not know at all is 404.
+func (s *Server) expireAPIKey(w http.ResponseWriter, r *http.Request, t *tenant) {
+	var body struct {
+		Prefix string `json:"prefix"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Prefix == "" {
+		problem(w, http.StatusBadRequest)
+
+		return
+	}
+
+	if t.failExpire {
+		problem(w, http.StatusInternalServerError)
+
+		return
+	}
+
+	prefix := strings.TrimPrefix(body.Prefix, "hskey-api-")
+
+	for key := range t.apiKeys {
+		if strings.HasPrefix(key, "hskey-api-"+prefix+"-") || strings.HasPrefix(key, prefix+".") {
+			t.apiKeys[key] = false
+			t.calls.ExpiredAPIKeys++
+			writeJSON(w, http.StatusOK, "application/json", map[string]any{})
+
+			return
+		}
+	}
+
+	problem(w, http.StatusNotFound)
+}
+
+// ExpireAPIKey expires key directly (as `headscale apikeys expire` would);
+// the key stays known to the instance, so a later expiry call succeeds.
+func (s *Server) ExpireAPIKey(namespace, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t := s.tenantLocked(namespace)
+	if _, ok := t.apiKeys[key]; ok {
+		t.apiKeys[key] = false
+	}
 }

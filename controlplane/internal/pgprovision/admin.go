@@ -53,6 +53,13 @@ const (
 	connectTimeoutSeconds = "10"
 	applicationName       = "headscale-controlplane"
 	redacted              = "[REDACTED]"
+
+	// Server-side bounds on every statement the provisioner runs (security
+	// review 6.4, N1): a stuck lock or a slow server cannot pin a reconcile
+	// worker. Sent as startup parameters, so they hold for the whole
+	// session.
+	statementTimeout = "30s"
+	lockTimeout      = "10s"
 )
 
 // sslModes are the libpq sslmode values pgx accepts.
@@ -166,6 +173,8 @@ func (c AdminConfig) connConfig(user string, password Password, database string)
 	}
 
 	cfg.Password = string(password)
+	cfg.RuntimeParams["statement_timeout"] = statementTimeout
+	cfg.RuntimeParams["lock_timeout"] = lockTimeout
 
 	return cfg, nil
 }

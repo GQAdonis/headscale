@@ -128,14 +128,19 @@ func unreachable(t *testing.T) Target {
 	return Target{Tenant: "gone", URL: url}
 }
 
-// fastConfig keeps timeout tests short.
+// fastConfig keeps timeout tests short. The per-Source limit is generous so
+// tests that send many requests without a Source (one shared bucket) are
+// not rate limited; the bounds tests set their own.
 func fastConfig() Config {
 	return Config{
-		TenantTimeout: 100 * time.Millisecond,
-		Deadline:      300 * time.Millisecond,
-		Concurrency:   DefaultConcurrency,
-		CacheTTL:      DefaultCacheTTL,
-		CacheSize:     DefaultCacheSize,
+		TenantTimeout:  100 * time.Millisecond,
+		Deadline:       300 * time.Millisecond,
+		Concurrency:    DefaultConcurrency,
+		CacheTTL:       DefaultCacheTTL,
+		CacheSize:      DefaultCacheSize,
+		GlobalInflight: DefaultGlobalInflight,
+		PerSourceRate:  1000,
+		PerSourceBurst: 1000,
 	}
 }
 

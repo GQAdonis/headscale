@@ -34,6 +34,37 @@ deny. Admits are cached per node key for 10 s; denies never. The derper's own
 call times out after 5 s, and it refuses the client on a transport error
 (`-verify-client-url-fail-open=false`), on any non-200 and on `Allow:false`.
 
+Bounds (security review 6.4, H2): the derper accepts at most 100 new
+connections per second (burst 200; `-accept-connection-limit`,
+`-accept-connection-burst`). The operator runs at most 64 fan-outs at once
+and denies anything beyond that immediately
+(`controlplane_verify_decisions_total{decision="deny",reason="overloaded"}`),
+and allows 2 decisions per second per client address, burst 10
+(`reason="rate_limited"`). Both are denies the client retries on reconnect;
+neither is cached. Each admit is counted per admitting tenant in
+`controlplane_verify_tenant_admits_total{tenant}` and logged with the tenant
+and a node key prefix, so an admit by an unexpected tenant is visible
+(review 6.4, M5).
+
+## Revocation bound
+
+Admission is checked only when a client connects to the derper (security
+review 6.4, M1):
+
+- A node removed from its tenant keeps a DERP session it already holds until
+  that session disconnects; no cache setting changes this.
+- After it disconnects it may reconnect from the operator's admit cache for
+  up to the cache TTL (`--verify-cache-ttl`, default 10 s, at most 60 s).
+- headscale's `/verify` admits every registered node, expired ones included
+  (`hscontrol/handlers.go`, `VerifyHandler`): expiring a node does not
+  revoke relay access, deleting it does (at the next connect).
+
+To force every client to be verified again, restart the derper:
+
+```sh
+kubectl -n controlplane-derp rollout restart deployment/derper
+```
+
 ## Image
 
 There is no official derper image. `controlplane/hack/derper/Dockerfile`

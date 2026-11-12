@@ -98,3 +98,14 @@ func TestConnConfigCarriesPasswordOutsideConnString(t *testing.T) {
 	require.NotContains(t, cc.ConnString(), "s3cret-admin-password")
 	require.Nil(t, cc.TLSConfig, "sslmode=disable must not configure TLS")
 }
+
+// Review 6.4 N1: every provisioner session is bounded server side.
+func TestConnConfigSetsStatementAndLockTimeouts(t *testing.T) {
+	admin, err := ParseAdminSecret(validAdminData())
+	require.NoError(t, err)
+
+	cfg, err := admin.adminConnConfig("postgres")
+	require.NoError(t, err)
+	require.Equal(t, "30s", cfg.RuntimeParams["statement_timeout"])
+	require.Equal(t, "10s", cfg.RuntimeParams["lock_timeout"])
+}

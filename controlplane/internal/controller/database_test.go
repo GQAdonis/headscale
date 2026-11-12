@@ -51,23 +51,26 @@ type fakeProvisioner struct {
 	err    error
 	calls  []provisionCall
 	admins []pgprovision.AdminConfig
+	limits []int
 }
 
 type provisionCall struct {
 	name     string
 	password string
+	ownerUID string
 }
 
-func (f *fakeProvisioner) factory(admin pgprovision.AdminConfig) DatabaseProvisioner {
+func (f *fakeProvisioner) factory(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.admins = append(f.admins, admin)
+	f.limits = append(f.limits, connectionLimit)
 
 	return f
 }
 
-func (f *fakeProvisioner) Ensure(_ context.Context, name, password string) error {
+func (f *fakeProvisioner) Ensure(_ context.Context, name, password, ownerUID string) error {
 	if err := pgprovision.ValidateIdentifier(name); err != nil {
 		return err
 	}
@@ -76,12 +79,23 @@ func (f *fakeProvisioner) Ensure(_ context.Context, name, password string) error
 		return err
 	}
 
+	if err := pgprovision.ValidateOwnerUID(ownerUID); err != nil {
+		return err
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.calls = append(f.calls, provisionCall{name: name, password: password})
+	f.calls = append(f.calls, provisionCall{name: name, password: password, ownerUID: ownerUID})
 
 	return f.err
+}
+
+func (f *fakeProvisioner) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.err = err
 }
 
 func (f *fakeProvisioner) Calls() []provisionCall {
@@ -411,6 +425,6 @@ func TestDatabaseSecretKeysMatchHeadscaleEnv(t *testing.T) {
 		require.Equal(t, "HEADSCALE_"+strings.ToUpper(strings.ReplaceAll(viperKey, ".", "_")), envKey)
 	}
 
-	secret := DatabaseSecret("tenant-alpha", "alpha", pgprovision.AdminConfig{Host: "h", Port: 1, SSLMode: "require"}, "hs_alpha", "pw")
+	secret := DatabaseSecret("tenant-alpha", newTenant("alpha"), pgprovision.AdminConfig{Host: "h", Port: 1, SSLMode: "require"}, "hs_alpha", "pw")
 	require.Len(t, secret.Data, len(viperKeys), "every Secret key must map to a headscale setting")
 }

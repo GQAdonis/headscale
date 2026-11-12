@@ -208,6 +208,9 @@ func TestVerifyFlagsRejectInvalid(t *testing.T) {
 		"tenant timeout above deadline": func(o *verifyOptions) { o.tenantTimeout = o.deadline + time.Second },
 		"zero concurrency":              func(o *verifyOptions) { o.concurrency = 0 },
 		"long cache TTL":                func(o *verifyOptions) { o.cacheTTL = time.Hour },
+		"zero global in-flight":         func(o *verifyOptions) { o.globalInflight = 0 },
+		"zero per-source rate":          func(o *verifyOptions) { o.perSourceRate = 0 },
+		"zero per-source burst":         func(o *verifyOptions) { o.perSourceBurst = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := verifyFlagDefaults(t)

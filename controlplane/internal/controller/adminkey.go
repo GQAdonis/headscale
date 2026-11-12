@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -31,7 +34,20 @@ import (
 const (
 	AdminKeySecretName = "headscale-admin"
 	AdminKeySecretKey  = "api-key"
+
+	// AnnotationAdminKeyID is the identifier (display prefix, not secret)
+	// of the stored admin key.
+	AnnotationAdminKeyID = "tenancy.know-me.tools/admin-key-id"
+	// AnnotationAdminKeyPendingExpire lists, comma-separated, identifiers
+	// of replaced admin keys not yet expired on the instance. Expiry is
+	// retried on every reconcile until it succeeds (security review 6.4,
+	// M3).
+	AnnotationAdminKeyPendingExpire = "tenancy.know-me.tools/admin-key-pending-expire"
 )
+
+// DefaultExecTimeout bounds `headscale apikeys create` (security review
+// 6.4, N1): a hung exec stream cannot pin a reconcile worker.
+const DefaultExecTimeout = 30 * time.Second
 
 // errAPIKeyOutput means `headscale apikeys create` printed something that is
 // not an API key. It never carries the output.
@@ -40,6 +56,28 @@ var errAPIKeyOutput = errors.New("output of `headscale apikeys create` is not an
 // apiKeyPattern accepts headscale's key formats: hskey-api-<identifier>-
 // <secret> (0.28+) and the legacy <prefix>.<secret>.
 var apiKeyPattern = regexp.MustCompile(`^(hskey-api-[A-Za-z0-9]{6,32}-[A-Za-z0-9_-]{16,128}|[A-Za-z0-9_-]{7}\.[A-Za-z0-9_-]{16,128})$`)
+
+// apiKeyIDPattern captures the identifier of a current-format key.
+var apiKeyIDPattern = regexp.MustCompile(`^hskey-api-([A-Za-z0-9]{6,32})-`)
+
+// legacyAPIKeyPrefixLen is the prefix length of legacy <prefix>.<secret>
+// keys.
+const legacyAPIKeyPrefixLen = 7
+
+// apiKeyID returns the identifier headscale looks a key up by: the
+// <identifier> of hskey-api-<identifier>-<secret>, or the 7-character
+// prefix of a legacy key; "" for anything else. It is not secret.
+func apiKeyID(key string) string {
+	if m := apiKeyIDPattern.FindStringSubmatch(key); m != nil {
+		return m[1]
+	}
+
+	if prefix, _, found := strings.Cut(key, "."); found && len(prefix) == legacyAPIKeyPrefixLen {
+		return prefix
+	}
+
+	return ""
+}
 
 // apiKeyCommand is run in the tenant pod. --output json makes the CLI print
 // the key as one JSON string; the CLI reaches the server through its unix
@@ -79,10 +117,20 @@ func parseAPIKey(stdout []byte) (string, error) {
 // accepts (decision 1a):
 //
 //   - Secret present and GET /api/v1/health answers 200: nothing changes.
-//   - Secret absent or empty, or the instance answers 401: a new key is
-//     minted by exec'ing `headscale apikeys create` in the tenant's ready
-//     pod, written to the Secret, then verified.
+//   - The instance answers 401: a new key is minted only if the
+//     unauthenticated /health answers 200. headscale answers 401 to every
+//     authenticated call while its database is down, so without this check
+//     a database outage would mint a fresh 90-day key on every reconcile
+//     (security review 6.4, M3).
+//   - Secret absent or empty: a new key is minted by exec'ing
+//     `headscale apikeys create` in the tenant's ready pod, written to the
+//     Secret, then verified.
 //   - Any other API failure is transient; the stored key is kept.
+//
+// A replaced key is expired on the instance once the new one verifies. Its
+// identifier stays in annotation admin-key-pending-expire until expiry
+// succeeds; until then AdminKeyReady is False (AdminKeyExpirePending) and
+// expiry is retried.
 //
 // The key is never logged, put in status, an event or an error.
 func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
@@ -93,19 +141,35 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		return res
 	}
 
+	pending := pendingKeyIDs(existing)
+
 	if stored != "" {
 		err := r.verifyAdminKey(ctx, namespace, stored)
 		switch {
 		case err == nil:
 			tenant.Status.AdminKeySecret = AdminKeySecretName
 
-			return succeeded(fmt.Sprintf("admin API key in Secret %s/%s verified", namespace, AdminKeySecretName))
+			return r.expireReplacedKeys(ctx, namespace, stored, pending,
+				fmt.Sprintf("admin API key in Secret %s/%s verified", namespace, AdminKeySecretName))
 		case !errors.Is(err, headscaleapi.ErrUnauthorized):
 			return instanceUnreachable(err)
 		}
 
+		if err := r.instanceReady(ctx, namespace); err != nil {
+			return stageResult{
+				reason: tenancyv1alpha1.ReasonInstanceUnreachable,
+				message: "the instance rejected the stored admin API key (401) while its /health reports it is not ready; " +
+					"no replacement is minted until it is: " + err.Error(),
+				err: fmt.Errorf("instance not ready after 401: %w", err),
+			}
+		}
+
 		logf.FromContext(ctx).Info("stored admin API key was rejected (401); minting a replacement",
 			"namespace", namespace, "secret", AdminKeySecretName)
+
+		if old := apiKeyID(stored); old != "" && !slices.Contains(pending, old) {
+			pending = append(pending, old)
+		}
 	}
 
 	key, res := r.mintAdminKey(ctx, tenant.Name, namespace)
@@ -113,7 +177,12 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		return res
 	}
 
-	desired := keySecret(namespace, tenant.Name, AdminKeySecretName, map[string][]byte{AdminKeySecretKey: []byte(key)}, nil)
+	annotations := map[string]string{AnnotationAdminKeyID: apiKeyID(key)}
+	if len(pending) > 0 {
+		annotations[AnnotationAdminKeyPendingExpire] = strings.Join(pending, ",")
+	}
+
+	desired := keySecret(namespace, tenant, AdminKeySecretName, map[string][]byte{AdminKeySecretKey: []byte(key)}, annotations)
 	if res := r.writeKeySecret(ctx, existing, desired); !res.ok {
 		return res
 	}
@@ -132,7 +201,123 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		return instanceUnreachable(err)
 	}
 
-	return succeeded(fmt.Sprintf("admin API key minted into Secret %s/%s and verified", namespace, AdminKeySecretName))
+	return r.expireReplacedKeys(ctx, namespace, key, pending,
+		fmt.Sprintf("admin API key minted into Secret %s/%s and verified", namespace, AdminKeySecretName))
+}
+
+// pendingKeyIDs reads annotation admin-key-pending-expire.
+func pendingKeyIDs(secret *corev1.Secret) []string {
+	if secret == nil {
+		return nil
+	}
+
+	var ids []string
+
+	for id := range strings.SplitSeq(secret.Annotations[AnnotationAdminKeyPendingExpire], ",") {
+		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+
+	return ids
+}
+
+// expireReplacedKeys expires every pending key identifier except the
+// current key's, with the current key, then records what is still pending.
+// A key the instance no longer knows counts as expired.
+func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, currentKey string, pending []string, okMessage string) stageResult {
+	if len(pending) == 0 {
+		return succeeded(okMessage)
+	}
+
+	api, err := r.apiClient(namespace, currentKey)
+	if err != nil {
+		return instanceUnreachable(err)
+	}
+
+	current := apiKeyID(currentKey)
+
+	var (
+		remaining []string
+		errs      []error
+	)
+
+	for _, id := range pending {
+		if id == current {
+			continue
+		}
+
+		err := api.ExpireAPIKey(ctx, id)
+		switch {
+		case err == nil:
+			logf.FromContext(ctx).Info("expired replaced admin API key", "namespace", namespace, "keyID", id)
+		case errors.Is(err, headscaleapi.ErrNotFound):
+			logf.FromContext(ctx).Info("replaced admin API key is already gone", "namespace", namespace, "keyID", id)
+		default:
+			remaining = append(remaining, id)
+			errs = append(errs, err)
+		}
+	}
+
+	if res := r.recordPendingKeyIDs(ctx, namespace, remaining); !res.ok {
+		return res
+	}
+
+	if len(remaining) > 0 {
+		err := errors.Join(errs...)
+
+		return stageResult{
+			reason: tenancyv1alpha1.ReasonAdminKeyExpirePending,
+			message: fmt.Sprintf("could not expire %d replaced admin API key(s) (%s); retrying: %v",
+				len(remaining), strings.Join(remaining, ","), err),
+			err: fmt.Errorf("expire replaced admin keys: %w", err),
+		}
+	}
+
+	return succeeded(okMessage + "; replaced keys expired")
+}
+
+// recordPendingKeyIDs rewrites (or removes) annotation
+// admin-key-pending-expire on Secret headscale-admin.
+func (r *TenantReconciler) recordPendingKeyIDs(ctx context.Context, namespace string, ids []string) stageResult {
+	secret, _, res := r.readSecretValue(ctx, namespace, AdminKeySecretName, AdminKeySecretKey)
+	if !res.ok || secret == nil {
+		return res
+	}
+
+	want := strings.Join(ids, ",")
+	if secret.Annotations[AnnotationAdminKeyPendingExpire] == want {
+		return succeeded("")
+	}
+
+	updated := secret.DeepCopy()
+	updated.Annotations = maps.Clone(secret.Annotations)
+
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+
+	if want == "" {
+		delete(updated.Annotations, AnnotationAdminKeyPendingExpire)
+	} else {
+		updated.Annotations[AnnotationAdminKeyPendingExpire] = want
+	}
+
+	if err := r.Update(ctx, updated); err != nil {
+		return apiError(fmt.Sprintf("record pending key expiry on Secret %s/%s", namespace, AdminKeySecretName), err)
+	}
+
+	return succeeded("")
+}
+
+// instanceReady calls the instance's unauthenticated /health.
+func (r *TenantReconciler) instanceReady(ctx context.Context, namespace string) error {
+	api, err := r.apiClient(namespace, "")
+	if err != nil {
+		return err
+	}
+
+	return api.Ready(ctx)
 }
 
 func (r *TenantReconciler) verifyAdminKey(ctx context.Context, namespace, key string) error {
@@ -163,7 +348,15 @@ func (r *TenantReconciler) mintAdminKey(ctx context.Context, tenant, namespace s
 		return "", res
 	}
 
-	out, err := r.Executor.Exec(ctx, podexec.Request{
+	timeout := r.ExecTimeout
+	if timeout <= 0 {
+		timeout = DefaultExecTimeout
+	}
+
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	out, err := r.Executor.Exec(execCtx, podexec.Request{
 		Namespace: namespace,
 		Pod:       pod,
 		Container: workload.ContainerName,
@@ -248,14 +441,14 @@ func (r *TenantReconciler) readSecretValue(ctx context.Context, namespace, name,
 }
 
 // keySecret renders a Secret holding a key. annotations carry non-secret
-// metadata only.
-func keySecret(namespace, tenant, name string, data map[string][]byte, annotations map[string]string) *corev1.Secret {
+// metadata only; the Tenant UID annotation is always added (N7).
+func keySecret(namespace string, tenant *tenancyv1alpha1.Tenant, name string, data map[string][]byte, annotations map[string]string) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
 			Namespace:   namespace,
-			Labels:      tenantLabels(tenant),
-			Annotations: annotations,
+			Labels:      tenantLabels(tenant.Name),
+			Annotations: merged(annotations, tenantUIDAnnotation(tenant)),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,

@@ -49,11 +49,13 @@ func isMissingAPI(err error) bool {
 	return false
 }
 
-// RBAC for the route stage: the tenant HTTPRoute is created in the tenant
-// namespace (create cannot be limited by name) and watched to restore drift
-// and to notice the Gateway's acceptance.
+// RBAC for the route stage: HTTPRoutes are watched cluster-wide (read only)
+// to restore drift and to notice the Gateway's acceptance. Writing the
+// tenant HTTPRoute is granted only inside tenant namespaces, by ClusterRole
+// controlplane-tenant-workload (internal/tenantrbac; security review 6.4,
+// B1).
 //
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch
 
 // ensureRoute converges HTTPRoute headscale in the tenant namespace: the
 // hostname <name>.<base-domain>, attached to the shared Gateway listener,

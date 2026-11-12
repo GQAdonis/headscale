@@ -44,6 +44,7 @@ import (
 	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
 	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/naming"
+	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
 	"github.com/juanfont/headscale/controlplane/internal/podexec"
 	"github.com/juanfont/headscale/controlplane/internal/verify"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
@@ -61,9 +62,11 @@ type options struct {
 	probeAddr               string
 	leaderElect             bool
 	namespace               string
+	serviceAccount          string
 	ledgerName              string
 	maxConcurrentReconciles int
 	postgresAdminSecret     string
+	tenantDBConnectionLimit int
 	instance                instanceOptions
 	verify                  verifyOptions
 }
@@ -71,12 +74,15 @@ type options struct {
 // verifyOptions configure the DERP client verification fan-out
 // (shared-derp-verify-fanout task 5.1).
 type verifyOptions struct {
-	addr          string
-	tenantTimeout time.Duration
-	deadline      time.Duration
-	concurrency   int
-	cacheTTL      time.Duration
-	cacheSize     int
+	addr           string
+	tenantTimeout  time.Duration
+	deadline       time.Duration
+	concurrency    int
+	cacheTTL       time.Duration
+	cacheSize      int
+	globalInflight int
+	perSourceRate  float64
+	perSourceBurst int
 }
 
 // defaultVerifyAddr is the /verify listener. It is its own port, not the
@@ -96,6 +102,12 @@ func bindVerifyFlags(fs *flag.FlagSet, o *verifyOptions) {
 		"How long an admit is cached per node key (denies are never cached); 0 disables the cache. "+
 			"A node removed from its tenant may keep relay admission this long.")
 	fs.IntVar(&o.cacheSize, "verify-cache-size", verify.DefaultCacheSize, "Maximum cached admits.")
+	fs.IntVar(&o.globalInflight, "verify-global-inflight", verify.DefaultGlobalInflight,
+		"Maximum verifications fanning out at once across all clients; beyond it requests are denied immediately (reason overloaded).")
+	fs.Float64Var(&o.perSourceRate, "verify-per-source-rate", verify.DefaultPerSourceRate,
+		"Verifications per second allowed per client address (the derper's Source); beyond it requests are denied (reason rate_limited).")
+	fs.IntVar(&o.perSourceBurst, "verify-per-source-burst", verify.DefaultPerSourceBurst,
+		"Burst of --verify-per-source-rate.")
 }
 
 // config validates the verify flags; enabled is false for --verify-addr=0.
@@ -105,11 +117,14 @@ func (o verifyOptions) config() (cfg verify.Config, enabled bool, err error) {
 	}
 
 	cfg = verify.Config{
-		TenantTimeout: o.tenantTimeout,
-		Deadline:      o.deadline,
-		Concurrency:   o.concurrency,
-		CacheTTL:      o.cacheTTL,
-		CacheSize:     o.cacheSize,
+		TenantTimeout:  o.tenantTimeout,
+		Deadline:       o.deadline,
+		Concurrency:    o.concurrency,
+		CacheTTL:       o.cacheTTL,
+		CacheSize:      o.cacheSize,
+		GlobalInflight: o.globalInflight,
+		PerSourceRate:  o.perSourceRate,
+		PerSourceBurst: o.perSourceBurst,
 	}
 	if err := cfg.Validate(); err != nil {
 		return verify.Config{}, false, fmt.Errorf("--verify-*: %w", err)
@@ -332,12 +347,19 @@ func run() error {
 	flag.BoolVar(&opts.leaderElect, "leader-elect", false, "Enable leader election so only one replica reconciles.")
 	flag.StringVar(&opts.namespace, "namespace", os.Getenv("POD_NAMESPACE"),
 		"Namespace holding the address ledger and leader-election lease (defaults to $POD_NAMESPACE).")
-	flag.StringVar(&opts.ledgerName, "ledger-configmap", defaultLedgerName, "Name of the address ledger ConfigMap.")
+	flag.StringVar(&opts.serviceAccount, "service-account", controller.DefaultOperatorServiceAccount,
+		"This operator's ServiceAccount (in --namespace), bound to ClusterRole controlplane-tenant-workload in every tenant namespace. "+
+			"Admission policy controlplane-operator-rolebinding-scope pins it to controlplane-system/controlplane-operator; changing either needs a matching overlay.")
+	flag.StringVar(&opts.ledgerName, "ledger-configmap", defaultLedgerName,
+		"Name of the address ledger ConfigMap. The shipped Role grants get/update on tenant-address-ledger only.")
 	flag.IntVar(&opts.maxConcurrentReconciles, "max-concurrent-reconciles", defaultMaxConcurrentRec, "Parallel Tenant reconciles.")
 	flag.StringVar(&opts.postgresAdminSecret, "postgres-admin-secret", defaultAdminSecret,
 		"Secret holding the Postgres admin connection settings, as <name> (in --namespace) or <namespace>/<name>. "+
 			"Keys: host, port, user, password, sslmode, dbname. Credentials are accepted only by this reference; "+
-			"the shipped RBAC grants read access to Secrets in the operator namespace only.")
+			"the shipped RBAC grants read access to Secret postgres-admin in the operator namespace only.")
+	flag.IntVar(&opts.tenantDBConnectionLimit, "tenant-db-connection-limit", pgprovision.DefaultConnectionLimit,
+		"CONNECTION LIMIT of each tenant Postgres role (at least 2); tenant headscale pools are rendered one below it. "+
+			"New tenant roles are refused while (tenant roles + 1) x this limit exceeds max_connections - superuser_reserved_connections - 5.")
 	bindInstanceFlags(flag.CommandLine, &opts.instance)
 	bindVerifyFlags(flag.CommandLine, &opts.verify)
 
@@ -349,6 +371,14 @@ func run() error {
 
 	if opts.namespace == "" {
 		return errors.New("--namespace or $POD_NAMESPACE is required")
+	}
+
+	if err := pgprovision.ValidateConnectionLimit(opts.tenantDBConnectionLimit); err != nil {
+		return fmt.Errorf("--tenant-db-connection-limit: %w", err)
+	}
+
+	if errs := validation.IsDNS1123Subdomain(opts.serviceAccount); len(errs) > 0 {
+		return fmt.Errorf("--service-account %q: %s", opts.serviceAccount, strings.Join(errs, "; "))
 	}
 
 	return start(opts)
@@ -484,6 +514,8 @@ func start(opts options) error {
 		Executor:                executor,
 		RouteGateway:            gateway,
 		WatchRoutes:             watchRoutes,
+		OperatorServiceAccount:  types.NamespacedName{Namespace: opts.namespace, Name: opts.serviceAccount},
+		TenantDBConnectionLimit: opts.tenantDBConnectionLimit,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up tenant controller: %w", err)

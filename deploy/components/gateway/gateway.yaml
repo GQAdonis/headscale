@@ -8,11 +8,17 @@
 #     nodes, i.e. derp.know-me.tools, served by the derper's own
 #     LoadBalancer (shared-derp-verify-fanout), never by this Gateway.
 #   * ACME uses DNS-01 (wildcard), so no HTTP-01 solver needs :80.
-# - The listener hostname *.know-me.tools matches one label, i.e. exactly the
-#   tenant hostnames; HTTPRoutes narrow it to <tenant>.know-me.tools.
-# - Routes attach only from namespaces the operator labels as tenant
-#   namespaces (managed-by plus the tenant label). A route anywhere else is
-#   not attached (spec "Only tenant namespaces attach routes").
+# - The listener hostname *.know-me.tools matches any single label under the
+#   base domain, which includes reserved names such as derp.know-me.tools,
+#   not only tenant hostnames. What narrows it to <tenant>.know-me.tools is
+#   admission policy tenant-route-hostnames (route-hostname-policy.yaml),
+#   not the listener (security review 6.4, L10).
+# - Routes attach only from namespaces labelled as tenant namespaces
+#   (managed-by plus the tenant label). A route anywhere else is not
+#   attached (spec "Only tenant namespaces attach routes"). The labels are
+#   only trustworthy because admission policy tenant-namespace-identity
+#   (deploy/base/admission) lets nobody but the operator set the tenant
+#   label, and only on tenant-<name>; managed-by alone is not fenced.
 # - There is no catch-all route: a Host that no tenant route claims gets
 #   Envoy's 404 and reaches no tenant (spec "Host isolation / Unknown host").
 apiVersion: gateway.networking.k8s.io/v1

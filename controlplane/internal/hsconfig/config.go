@@ -95,6 +95,29 @@ type Params struct {
 	LogLevel string
 	// DERP is the shared DERP region every tenant uses.
 	DERP DERPRegion
+	// DBConnectionLimit is the tenant Postgres role's CONNECTION LIMIT
+	// (security review 6.4, H3). headscale's pool is rendered as
+	// max_open_conns = limit-1 and max_idle_conns = min(2, limit-1), so the
+	// instance always leaves one connection for an operator or migration
+	// session. 0 means DefaultDBConnectionLimit.
+	DBConnectionLimit int
+}
+
+// Database pool bounds derived from Params.DBConnectionLimit.
+const (
+	// DefaultDBConnectionLimit equals pgprovision.DefaultConnectionLimit
+	// (the operator passes the same flag value to both).
+	DefaultDBConnectionLimit = 8
+	// minDBConnectionLimit equals pgprovision.MinConnectionLimit.
+	minDBConnectionLimit = 2
+	maxIdleConns         = 2
+)
+
+// dbPool returns max_open_conns and max_idle_conns for a role limit.
+func dbPool(limit int) (maxOpen, maxIdle int) {
+	maxOpen = limit - 1
+
+	return maxOpen, min(maxIdleConns, maxOpen)
 }
 
 // Rendered holds the files of the tenant ConfigMap.
@@ -154,6 +177,15 @@ func Render(p Params) (Rendered, error) {
 
 	if !validLogLevels[logLevel] {
 		return Rendered{}, fmt.Errorf("%w: log level %q", ErrInvalidParams, logLevel)
+	}
+
+	if p.DBConnectionLimit == 0 {
+		p.DBConnectionLimit = DefaultDBConnectionLimit
+	}
+
+	if p.DBConnectionLimit < minDBConnectionLimit {
+		return Rendered{}, fmt.Errorf("%w: database connection limit %d is below %d",
+			ErrInvalidParams, p.DBConnectionLimit, minDBConnectionLimit)
 	}
 
 	derpMap, err := RenderDERPMap(p.DERP)
@@ -221,7 +253,15 @@ type enabledConfig struct {
 }
 
 type databaseConfig struct {
-	Type string `yaml:"type"`
+	Type     string         `yaml:"type"`
+	Postgres postgresConfig `yaml:"postgres"`
+}
+
+// postgresConfig holds only pool bounds; connection settings and the
+// password come from HEADSCALE_DATABASE_POSTGRES_* environment variables.
+type postgresConfig struct {
+	MaxOpenConns int `yaml:"max_open_conns"`
+	MaxIdleConns int `yaml:"max_idle_conns"`
 }
 
 type logConfig struct {
@@ -266,7 +306,7 @@ func newServerConfig(p Params, nameservers []string, logLevel string) serverConf
 			AutoUpdateEnabled: false,
 		},
 		DisableCheckUpdates: true,
-		Database:            databaseConfig{Type: databaseTypePostgres},
+		Database:            newDatabaseConfig(p.DBConnectionLimit),
 		Log:                 logConfig{Level: logLevel, Format: logFormatText},
 		// An empty file policy allows all traffic inside the tenant's own
 		// tailnet; tenants are isolated by instance, not by ACL.
@@ -298,4 +338,13 @@ func marshal(v any) ([]byte, error) {
 	}
 
 	return []byte(b.String()), nil
+}
+
+func newDatabaseConfig(limit int) databaseConfig {
+	maxOpen, maxIdle := dbPool(limit)
+
+	return databaseConfig{
+		Type:     databaseTypePostgres,
+		Postgres: postgresConfig{MaxOpenConns: maxOpen, MaxIdleConns: maxIdle},
+	}
 }

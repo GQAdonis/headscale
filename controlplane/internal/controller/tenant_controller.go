@@ -35,6 +35,14 @@ const (
 	namespaceBusyRequeue    = 10 * time.Second
 )
 
+// ReconcileTimeout bounds the provisioning stages of one reconcile
+// (security review 6.4, N1): a hanging tenant instance or Postgres cannot
+// pin one of the few reconcile workers. Status is still written afterwards.
+const ReconcileTimeout = 2 * time.Minute
+
+// statusWriteTimeout bounds the status patch after the stages.
+const statusWriteTimeout = 10 * time.Second
+
 const deletionNotSupportedMessage = "Tenant deletion is not supported in this release; " +
 	"the tenant namespace, database, instance and Secrets are left in place"
 
@@ -84,11 +92,24 @@ type TenantReconciler struct {
 	// InstanceURL maps a tenant namespace to its /api/v1 base URL; nil means
 	// http://headscale.<namespace>.svc:8080. Tests point it at a fake.
 	InstanceURL func(namespace string) string
-	// HTTPClient calls tenant instances; nil means a client with
-	// headscaleapi.DefaultTimeout.
+	// HTTPClient calls tenant instances; nil means
+	// headscaleapi.NewHTTPClient(). Either way responses are capped and
+	// redirects refused.
 	HTTPClient *http.Client
 	// Clock returns the current time; nil means time.Now.
 	Clock func() time.Time
+
+	// OperatorServiceAccount is the subject of the per-tenant RoleBinding
+	// (ensureTenantRBAC); zero fields default to
+	// controlplane-system/controlplane-operator.
+	OperatorServiceAccount types.NamespacedName
+	// TenantDBConnectionLimit is the CONNECTION LIMIT of tenant Postgres
+	// roles; headscale's pool is rendered one below it. 0 means
+	// pgprovision.DefaultConnectionLimit.
+	TenantDBConnectionLimit int
+	// ExecTimeout bounds `headscale apikeys create`; 0 means
+	// DefaultExecTimeout.
+	ExecTimeout time.Duration
 }
 
 // stageResult is the outcome of one provisioning stage.
@@ -128,46 +149,50 @@ func (r *TenantReconciler) stages() []stage {
 	}
 }
 
-// RBAC for the Tenant reconciler. Decision 1a bootstraps the admin API key
-// by exec'ing `headscale apikeys create` in the tenant pod: pods get and
-// list (to find the Ready pod by the tenant's labels, read uncached) and
-// pods/exec create only. RBAC cannot scope by namespace prefix, so these
-// grants are cluster-wide; see design.md risks. The exec target is always
-// the pod selected by the tenant's labels inside tenant-<name>.
+// RBAC for the Tenant reconciler (security review 6.4, B1).
+//
+// This ClusterRole (controlplane-operator, bound cluster-wide) holds no
+// write access to any namespaced workload object, Secret or pods/exec. It
+// can:
+//   - manage Tenants;
+//   - read, create and patch namespaces (patching is fenced by admission
+//     policy tenant-namespace-identity: only tenant-<name> namespaces can
+//     carry a tenant label or tenant-uid annotation, and only the operator
+//     can set or change them);
+//   - read (get/list/watch) NetworkPolicies, Deployments and HTTPRoutes,
+//     which it watches across namespaces;
+//   - create RoleBindings, and read/update only RoleBindings named
+//     controlplane-operator, binding only ClusterRole
+//     controlplane-tenant-workload (bind with resourceNames); admission
+//     policy controlplane-operator-rolebinding-scope further pins every
+//     binding it writes to a tenant namespace, that ClusterRole and its own
+//     ServiceAccount.
+//
+// Everything it writes inside a tenant namespace (Secrets, ConfigMap, PVC,
+// Service, Deployment, NetworkPolicies, HTTPRoute, pods/exec for decision
+// 1a's `headscale apikeys create`) comes from ClusterRole
+// controlplane-tenant-workload (markers in internal/tenantrbac), which
+// ensureTenantRBAC binds inside each tenant-<name> namespace it creates.
+// pods/exec is therefore possible only in tenant namespaces, against the
+// pod selected by the tenant's labels.
+//
+// In its own namespace (Role, controlplane-system) it reads only Secret
+// postgres-admin and reads/updates only ConfigMap tenant-address-ledger.
+// Renaming --postgres-admin-secret or --ledger-configmap, or installing
+// into another namespace, needs a matching RBAC overlay.
 //
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch
-//
-// Secrets: the operator never lists or watches Secrets. It creates the
-// tenant's headscale-db Secret (create cannot be limited by name) and may
-// get/update/patch only Secrets named headscale-db, in any namespace,
-// because tenant namespaces are created dynamically. The Postgres admin
-// Secret is readable only in the operator namespace (namespaced Role).
-//
-// The same applies to headscale-admin (admin API key) and tenant-preauth
-// (pre-auth key) written by the instance stages.
-//
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=create
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-db;headscale-admin;tenant-preauth
-// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=secrets,verbs=get
-//
-// Tenant instance workload: create is unrestricted (names cannot limit
-// create); reads and updates are limited to the fixed object names, except
-// Deployments, which are watched to notice availability.
-//
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=create
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;update;patch,resourceNames=headscale-config
-// +kubebuilder:rbac:groups="",resources=services,verbs=create
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;update;patch,resourceNames=headscale
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=create
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;update;patch,resourceNames=headscale-data
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
-// +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
-// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=get;create;update
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=create
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;update;patch,resourceNames=controlplane-operator
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=controlplane-tenant-workload
+// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=secrets,verbs=get,resourceNames=postgres-admin
+// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=create
+// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=get;update,resourceNames=tenant-address-ledger
 // +kubebuilder:rbac:groups=coordination.k8s.io,namespace=controlplane-system,resources=leases,verbs=get;create;update
 // +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=events,verbs=create;patch
 
@@ -207,9 +232,17 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	tenant.Status.Hostname = ids.Hostname
 	tenant.Status.MagicDNSBaseDomain = ids.MagicDNSBaseDomain
 
-	result, stageErr := r.runStages(ctx, tenant)
+	stageCtx, cancel := context.WithTimeout(ctx, ReconcileTimeout)
+	result, stageErr := r.runStages(stageCtx, tenant)
 
-	if err := r.patchStatus(ctx, before, tenant); err != nil {
+	cancel()
+
+	// The status write gets its own bound: the stage deadline may have
+	// expired, and the conditions must still be recorded.
+	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+	defer cancelStatus()
+
+	if err := r.patchStatus(statusCtx, before, tenant); err != nil {
 		return ctrl.Result{}, err
 	}
 

@@ -1,0 +1,73 @@
+# Namespace identity fence (security review 6.4, H1 and L10).
+#
+# The tenant label (tenancy.know-me.tools/tenant) on a namespace is what the
+# shared Gateway's allowedRoutes, the route hostname policy, the Postgres
+# and metrics NetworkPolicies and the operator's adoption check trust. This
+# policy makes the label, and the tenant-uid annotation that binds the
+# namespace to one Tenant object, writable only by the operator, and only on
+# the namespace named after the tenant:
+#   1. nobody but the operator ServiceAccount may add, change or remove
+#      either value (on create or update);
+#   2. a tenant label <t> is allowed only on namespace tenant-<t>, whoever
+#      writes it (the operator cannot be tricked into labelling tenant-bravo
+#      for alpha);
+#   3. the operator may create or update only tenant-* namespaces. Its
+#      ClusterRole keeps cluster-wide `namespaces patch` (RBAC cannot scope
+#      by name prefix), so without this it could strip pod-security labels
+#      from kube-system or default (security review 6.4, B1 residual).
+# The operator is identified by its ServiceAccount username; installing it
+# under another namespace or ServiceAccount needs an overlay patching
+# variables.isOperator (and controlplane-operator-rolebinding-scope).
+#
+# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30+). failurePolicy Fail: if the policy cannot be evaluated
+# the write is refused.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-namespace-identity
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  variables:
+    - name: isOperator
+      expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"
+    - name: newT
+      expression: >-
+        has(object.metadata.labels) && 'tenancy.know-me.tools/tenant' in object.metadata.labels
+        ? object.metadata.labels['tenancy.know-me.tools/tenant'] : ''
+    - name: oldT
+      expression: >-
+        oldObject != null && has(oldObject.metadata.labels) && 'tenancy.know-me.tools/tenant' in oldObject.metadata.labels
+        ? oldObject.metadata.labels['tenancy.know-me.tools/tenant'] : ''
+    - name: newUID
+      expression: >-
+        has(object.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in object.metadata.annotations
+        ? object.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
+    - name: oldUID
+      expression: >-
+        oldObject != null && has(oldObject.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in oldObject.metadata.annotations
+        ? oldObject.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
+  validations:
+    - expression: "variables.isOperator || (variables.newT == variables.oldT && variables.newUID == variables.oldUID)"
+      message: "only the controlplane operator may set or change the tenancy.know-me.tools/tenant label or tenant-uid annotation"
+      reason: Forbidden
+    - expression: "variables.newT == '' || object.metadata.name == 'tenant-' + variables.newT"
+      messageExpression: "'the tenancy.know-me.tools/tenant label ' + variables.newT + ' is only allowed on namespace tenant-' + variables.newT"
+      reason: Forbidden
+    - expression: "!variables.isOperator || object.metadata.name.startsWith('tenant-')"
+      message: "the controlplane operator may only create or update tenant-* namespaces"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-namespace-identity
+spec:
+  policyName: tenant-namespace-identity
+  validationActions: ["Deny"]

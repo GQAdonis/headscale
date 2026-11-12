@@ -43,32 +43,65 @@ func dialPgx(ctx context.Context, cfg *pgx.ConnConfig) (conn, error) {
 	return c, nil
 }
 
+// queryExecModeSimple makes pgx quote arguments client side, for DDL that
+// cannot take bind parameters.
+const queryExecModeSimple = pgx.QueryExecModeSimpleProtocol
+
+// maintenanceDatabase is the default maintenance database. Its PUBLIC
+// CONNECT/TEMPORARY grants are revoked only when the admin Secret's dbname
+// is this one (M2); with any other dbname the revocation is skipped and the
+// controller logs that at V(1).
+const maintenanceDatabase = DefaultDBName
+
 // Provisioner ensures tenant roles and databases on one server. It opens a
 // connection per Ensure call and holds no state between calls, so a
 // Provisioner may be built per reconcile from the current admin Secret.
 type Provisioner struct {
-	admin AdminConfig
-	dial  dialFunc
+	admin           AdminConfig
+	dial            dialFunc
+	connectionLimit int
 }
 
-// New returns a Provisioner for the server described by admin.
-func New(admin AdminConfig) *Provisioner {
-	return &Provisioner{admin: admin, dial: dialPgx}
+// Option configures a Provisioner.
+type Option func(*Provisioner)
+
+// WithConnectionLimit sets the CONNECTION LIMIT asserted on tenant roles;
+// values below MinConnectionLimit are refused by Ensure.
+func WithConnectionLimit(limit int) Option {
+	return func(p *Provisioner) { p.connectionLimit = limit }
+}
+
+// New returns a Provisioner for the server described by admin. The tenant
+// connection limit defaults to DefaultConnectionLimit.
+func New(admin AdminConfig, opts ...Option) *Provisioner {
+	p := &Provisioner{admin: admin, dial: dialPgx, connectionLimit: DefaultConnectionLimit}
+	for _, opt := range opts {
+		opt(p)
+	}
+
+	return p
 }
 
 // Ensure makes role and database name exist, with the role owning the
-// database, holding only LOGIN, authenticating with password, and being the
-// only non-admin role allowed to connect. It is idempotent: on an existing
-// role it re-asserts the attributes and the password, on an existing
-// database it re-asserts ownership and the CONNECT restriction.
+// database, holding only LOGIN with a bounded CONNECTION LIMIT,
+// authenticating with password, and being the only non-admin role allowed
+// to connect. The database is created from template0 and stamped with
+// ownerUID (the Tenant UID).
 //
-// name and password are validated before any connection is made.
-func (p *Provisioner) Ensure(ctx context.Context, name, password string) error {
-	if err := ValidateIdentifier(name); err != nil {
-		return err
-	}
-
-	if err := ValidatePassword(password); err != nil {
+// Order matters (security review 6.4, M4): an existing database stamped
+// with another UID is refused with ErrForeignDatabase before the role is
+// touched, so a reused tenant name cannot reset the previous owner's role
+// password. A role that does not exist yet is created only if the server's
+// connection budget has room for it (ErrCapacity).
+//
+// It is idempotent: on an existing role it re-asserts the attributes, the
+// connection limit and the password; on an existing database it re-asserts
+// ownership and the CONNECT restriction.
+//
+// name, password, ownerUID and the connection limit are validated before
+// any connection is made.
+func (p *Provisioner) Ensure(ctx context.Context, name, password, ownerUID string) error {
+	if err := p.validate(name, password, ownerUID); err != nil {
 		return err
 	}
 
@@ -101,39 +134,93 @@ func (p *Provisioner) Ensure(ctx context.Context, name, password string) error {
 
 	ident := pgx.Identifier{name}.Sanitize()
 
-	if err := ensureRole(ctx, c, name, ident, verifier); err != nil {
-		return scrub("ensure role "+name, err)
-	}
-
-	if err := ensureDatabase(ctx, c, name, ident); err != nil {
+	db, err := lookupDatabase(ctx, c, name)
+	if err != nil {
 		return scrub("ensure database "+name, err)
 	}
 
-	if err := restrictConnect(ctx, c, ident); err != nil {
+	if err := checkOwner(db, name, ownerUID); err != nil {
+		return err
+	}
+
+	if err := ensureRole(ctx, c, name, ident, verifier, p.connectionLimit); err != nil {
+		return scrub("ensure role "+name, err)
+	}
+
+	if err := ensureDatabase(ctx, c, db, name, ident, ownerUID); err != nil {
+		return scrub("ensure database "+name, err)
+	}
+
+	if err := restrictConnect(ctx, c, ident, p.admin.DBName == maintenanceDatabase); err != nil {
 		return scrub("restrict connect on database "+name, err)
 	}
 
 	return nil
 }
 
-// ensureRole creates the role or re-asserts its attributes and password.
-// The verifier is passed as a parameter in simple-protocol mode, so pgx
-// quotes it as a literal client side; DDL cannot take bind parameters.
-func ensureRole(ctx context.Context, c conn, name, ident, verifier string) error {
-	var exists, extraPrivilege bool
-
-	err := c.QueryRow(ctx,
-		`SELECT true, (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolcanlogin)
-		   FROM pg_catalog.pg_roles WHERE rolname = $1`,
-		name,
-	).Scan(&exists, &extraPrivilege)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("look up role: %w", err)
+func (p *Provisioner) validate(name, password, ownerUID string) error {
+	if err := ValidateIdentifier(name); err != nil {
+		return err
 	}
 
-	if !exists {
-		_, err := c.Exec(ctx, "CREATE ROLE "+ident+" WITH "+roleAttributes+" PASSWORD $1",
-			pgx.QueryExecModeSimpleProtocol, verifier)
+	if err := ValidatePassword(password); err != nil {
+		return err
+	}
+
+	if err := ValidateOwnerUID(ownerUID); err != nil {
+		return err
+	}
+
+	return ValidateConnectionLimit(p.connectionLimit)
+}
+
+// roleInfo is what the provisioner needs to know about a tenant role.
+type roleInfo struct {
+	exists         bool
+	extraPrivilege bool
+	connLimit      int
+}
+
+func lookupRole(ctx context.Context, c conn, name string) (roleInfo, error) {
+	var info roleInfo
+
+	err := c.QueryRow(ctx,
+		`SELECT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolcanlogin),
+		        rolconnlimit
+		   FROM pg_catalog.pg_roles WHERE rolname = $1`,
+		name,
+	).Scan(&info.extraPrivilege, &info.connLimit)
+
+	switch {
+	case isNoRows(err):
+		return roleInfo{}, nil
+	case err != nil:
+		return roleInfo{}, fmt.Errorf("look up role: %w", err)
+	}
+
+	info.exists = true
+
+	return info, nil
+}
+
+// ensureRole creates the role or re-asserts its attributes, connection
+// limit and password. The verifier is passed as a parameter in
+// simple-protocol mode, so pgx quotes it as a literal client side; DDL
+// cannot take bind parameters. limit is a validated integer formatted with
+// %d, never user text.
+func ensureRole(ctx context.Context, c conn, name, ident, verifier string, limit int) error {
+	role, err := lookupRole(ctx, c, name)
+	if err != nil {
+		return err
+	}
+
+	if !role.exists {
+		if err := checkCapacity(ctx, c, limit); err != nil {
+			return err
+		}
+
+		_, err := c.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", ident, roleAttributes, limit),
+			queryExecModeSimple, verifier)
 		if err == nil {
 			return nil
 		}
@@ -141,48 +228,57 @@ func ensureRole(ctx context.Context, c conn, name, ident, verifier string) error
 		if !hasSQLState(err, sqlStateDuplicateObject) {
 			return fmt.Errorf("create role: %w", err)
 		}
-		// Created concurrently: fall through and assert attributes.
-		extraPrivilege = true
+		// Created concurrently: fall through and assert everything.
+		role = roleInfo{exists: true, extraPrivilege: true, connLimit: -1}
 	}
 
-	if extraPrivilege {
+	if role.extraPrivilege {
 		if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" WITH "+roleAttributes); err != nil {
 			return fmt.Errorf("reset role attributes: %w", err)
 		}
 	}
 
-	if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" WITH PASSWORD $1", pgx.QueryExecModeSimpleProtocol, verifier); err != nil {
+	if role.connLimit != limit {
+		if _, err := c.Exec(ctx, fmt.Sprintf("ALTER ROLE %s WITH CONNECTION LIMIT %d", ident, limit)); err != nil {
+			return fmt.Errorf("reset role connection limit: %w", err)
+		}
+	}
+
+	if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" WITH PASSWORD $1", queryExecModeSimple, verifier); err != nil {
 		return fmt.Errorf("set role password: %w", err)
 	}
 
 	return nil
 }
 
-// ensureDatabase creates the database owned by the role, or re-asserts the
-// owner. CREATE DATABASE has no IF NOT EXISTS, so the catalog is checked
-// first and a concurrent duplicate is tolerated.
-func ensureDatabase(ctx context.Context, c conn, name, ident string) error {
-	owner, err := databaseOwner(ctx, c, name)
-
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		_, err := c.Exec(ctx, "CREATE DATABASE "+ident+" OWNER "+ident)
+// ensureDatabase creates the database from template0 (never template1,
+// which a non-superuser could have planted objects in on PostgreSQL 14 and
+// older; security review 6.4, M2), owned by the role and stamped with
+// ownerUID, or re-asserts the owner of an existing database already
+// accepted by checkOwner. CREATE DATABASE has no IF NOT EXISTS, so the
+// catalog was checked first and a concurrent duplicate is re-checked.
+func ensureDatabase(ctx context.Context, c conn, db databaseInfo, name, ident, ownerUID string) error {
+	if !db.exists {
+		_, err := c.Exec(ctx, "CREATE DATABASE "+ident+" OWNER "+ident+" TEMPLATE template0")
 		if err == nil {
-			return nil
+			return stampOwner(ctx, c, ident, ownerUID)
 		}
 
 		if !hasSQLState(err, sqlStateDuplicateDatabase) {
 			return fmt.Errorf("create database: %w", err)
 		}
 
-		if owner, err = databaseOwner(ctx, c, name); err != nil {
-			return fmt.Errorf("look up database owner: %w", err)
+		// Created concurrently: whoever won must have stamped the same UID.
+		if db, err = lookupDatabase(ctx, c, name); err != nil {
+			return err
 		}
-	case err != nil:
-		return fmt.Errorf("look up database owner: %w", err)
+
+		if err := checkOwner(db, name, ownerUID); err != nil {
+			return err
+		}
 	}
 
-	if owner == name {
+	if db.owner == name {
 		return nil
 	}
 
@@ -193,31 +289,42 @@ func ensureDatabase(ctx context.Context, c conn, name, ident string) error {
 	return nil
 }
 
-func databaseOwner(ctx context.Context, c conn, name string) (string, error) {
-	var owner string
-
-	err := c.QueryRow(ctx,
-		`SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database WHERE datname = $1`,
-		name,
-	).Scan(&owner)
-
-	return owner, err
-}
-
 // restrictConnect removes PUBLIC's default CONNECT and TEMPORARY privileges
 // so no other tenant role can open the database, then grants CONNECT to the
 // owning role explicitly. Superusers bypass privilege checks, so the admin
-// role can still connect. Both statements are idempotent.
-func restrictConnect(ctx context.Context, c conn, ident string) error {
-	if _, err := c.Exec(ctx, "REVOKE CONNECT, TEMPORARY ON DATABASE "+ident+" FROM PUBLIC"); err != nil {
-		return fmt.Errorf("revoke from public: %w", err)
+// role can still connect.
+//
+// With revokeMaintenance it also revokes PUBLIC's CONNECT and TEMPORARY on
+// the maintenance database postgres and CONNECT on template1 (M2), so a
+// tenant role can open no database but its own. Shared catalogs (role and
+// database names) stay readable from inside the tenant's own database;
+// that residual visibility is documented, not prevented.
+//
+// Every statement is idempotent.
+func restrictConnect(ctx context.Context, c conn, ident string, revokeMaintenance bool) error {
+	statements := []string{
+		"REVOKE CONNECT, TEMPORARY ON DATABASE " + ident + " FROM PUBLIC",
+		"GRANT CONNECT ON DATABASE " + ident + " TO " + ident,
 	}
 
-	if _, err := c.Exec(ctx, "GRANT CONNECT ON DATABASE "+ident+" TO "+ident); err != nil {
-		return fmt.Errorf("grant connect: %w", err)
+	if revokeMaintenance {
+		statements = append(statements,
+			"REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC",
+			"REVOKE CONNECT ON DATABASE template1 FROM PUBLIC",
+		)
+	}
+
+	for _, stmt := range statements {
+		if _, err := c.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
 	}
 
 	return nil
+}
+
+func isNoRows(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows)
 }
 
 func hasSQLState(err error, code string) bool {

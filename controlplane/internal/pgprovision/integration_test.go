@@ -12,6 +12,8 @@ package pgprovision
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -40,6 +42,8 @@ const (
 
 	// sqlStateInsufficientPrivilege is returned when CONNECT is denied.
 	sqlStateInsufficientPrivilege = "42501"
+	// sqlStateTooManyConnections is returned past a role's CONNECTION LIMIT.
+	sqlStateTooManyConnections = "53300"
 
 	containerTTLSeconds = 600
 )
@@ -114,7 +118,9 @@ func startPostgres() (*postgresServer, error) {
 		},
 		// Log every statement so the "password never reaches the server"
 		// test can inspect the server log.
-		Cmd: []string{"postgres", "-c", "log_statement=all"},
+		// max_connections leaves room for every tenant role the tests
+		// create under the capacity check (DefaultConnectionLimit each).
+		Cmd: []string{"postgres", "-c", "log_statement=all", "-c", "max_connections=300"},
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
@@ -199,6 +205,14 @@ func (s *postgresServer) adminQueryInt(t *testing.T, sql string, args ...any) in
 	return n
 }
 
+// ownerUID is a stable, well-formed Tenant UID per database name.
+func ownerUID(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	h := hex.EncodeToString(sum[:16])
+
+	return h[0:8] + "-" + h[8:12] + "-4" + h[13:16] + "-8" + h[17:20] + "-" + h[20:32]
+}
+
 // Spec "Per-tenant role and database": first reconcile, repeated reconcile
 // and operator restart (a fresh Provisioner) all succeed, create exactly
 // one role and one database, keep the role as owner with no extra
@@ -208,9 +222,9 @@ func TestIntegrationEnsureIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	password := GeneratePassword()
 
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_team_a", password))
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_team_a", password), "repeated reconcile")
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_team_a", password), "operator restart")
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_team_a", password, ownerUID("hs_team_a")))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_team_a", password, ownerUID("hs_team_a")), "repeated reconcile")
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_team_a", password, ownerUID("hs_team_a")), "operator restart")
 
 	require.Equal(t, 1, s.adminQueryInt(t, `SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1`, "hs_team_a"))
 	require.Equal(t, 1, s.adminQueryInt(t, `SELECT count(*) FROM pg_catalog.pg_database WHERE datname = $1`, "hs_team_a"))
@@ -235,7 +249,7 @@ func TestIntegrationEnsureResetsDriftedRole(t *testing.T) {
 	ctx := context.Background()
 	password := GeneratePassword()
 
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drift", password))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drift", password, ownerUID("hs_drift")))
 
 	cfg, err := s.admin.adminConnConfig("postgres")
 	require.NoError(t, err)
@@ -247,7 +261,7 @@ func TestIntegrationEnsureResetsDriftedRole(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.Close(ctx))
 
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drift", password))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drift", password, ownerUID("hs_drift")))
 	require.Equal(t, 0, s.adminQueryInt(t,
 		`SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolcreatedb OR rolcreaterole)`, "hs_drift"))
 }
@@ -262,8 +276,8 @@ func TestIntegrationCrossTenantConnectDenied(t *testing.T) {
 	alphaPassword := GeneratePassword()
 	bravoPassword := GeneratePassword()
 
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_alpha", alphaPassword))
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_bravo", bravoPassword))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_alpha", alphaPassword, ownerUID("hs_alpha")))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_bravo", bravoPassword, ownerUID("hs_bravo")))
 
 	// Positive controls first, so a denial below cannot be a setup failure.
 	require.NoError(t, s.ping(ctx, "hs_alpha", Password(alphaPassword), "hs_alpha"))
@@ -300,7 +314,7 @@ func TestIntegrationPasswordNeverReachesServerOrErrors(t *testing.T) {
 	ctx := context.Background()
 	password := GeneratePassword()
 
-	require.NoError(t, New(s.admin).Ensure(ctx, "hs_logcheck", password))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_logcheck", password, ownerUID("hs_logcheck")))
 
 	var logs bytes.Buffer
 	require.NoError(t, s.pool.Client.Logs(docker.LogsOptions{
@@ -317,8 +331,109 @@ func TestIntegrationPasswordNeverReachesServerOrErrors(t *testing.T) {
 	wrongAdmin := s.admin
 	wrongAdmin.Password = Password(GeneratePassword())
 
-	err := New(wrongAdmin).Ensure(ctx, "hs_logcheck", password)
+	err := New(wrongAdmin).Ensure(ctx, "hs_logcheck", password, ownerUID("hs_logcheck"))
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), password)
 	require.NotContains(t, err.Error(), string(wrongAdmin.Password))
+}
+
+// adminExec runs statements as the admin role on database.
+func (s *postgresServer) adminExec(t *testing.T, database string, statements ...string) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	cfg, err := s.admin.adminConnConfig(database)
+	require.NoError(t, err)
+
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+
+	defer func() { _ = c.Close(ctx) }()
+
+	for _, stmt := range statements {
+		_, err := c.Exec(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+}
+
+// requireSQLState fails unless err is a Postgres error with code.
+func requireSQLState(t *testing.T, err error, code string) {
+	t.Helper()
+
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr, "expected SQLSTATE %s from postgres, got %v", code, err)
+	require.Equal(t, code, pgErr.Code, pgErr.Message)
+}
+
+// Review 6.4 H3: the k+1th session as a tenant role is refused with
+// SQLSTATE 53300 (too_many_connections).
+func TestIntegration_ConnectionLimitEnforced(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	password := GeneratePassword()
+
+	const limit = 2
+
+	require.NoError(t, New(s.admin, WithConnectionLimit(limit)).Ensure(ctx, "hs_connlimit", password, ownerUID("hs_connlimit")))
+	require.Equal(t, limit, s.adminQueryInt(t, `SELECT rolconnlimit FROM pg_catalog.pg_roles WHERE rolname = $1`, "hs_connlimit"))
+
+	cfg, err := s.admin.connConfig("hs_connlimit", Password(password), "hs_connlimit")
+	require.NoError(t, err)
+
+	for range limit {
+		c, err := pgx.ConnectConfig(ctx, cfg)
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = c.Close(ctx) })
+	}
+
+	_, err = pgx.ConnectConfig(ctx, cfg)
+	requireSQLState(t, err, sqlStateTooManyConnections)
+}
+
+// Review 6.4 M2: a tenant role cannot open the maintenance database, and a
+// table planted in template1 does not appear in tenant databases.
+func TestIntegration_TenantRoleCannotConnectToPostgresDB(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	password := GeneratePassword()
+
+	s.adminExec(t, "template1", "CREATE TABLE IF NOT EXISTS template1_canary (id int)")
+	t.Cleanup(func() { s.adminExec(t, "template1", "DROP TABLE IF EXISTS template1_canary") })
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_maint", password, ownerUID("hs_maint")))
+	require.NoError(t, s.ping(ctx, "hs_maint", Password(password), "hs_maint"), "positive control")
+
+	requireSQLState(t, s.ping(ctx, "hs_maint", Password(password), "postgres"), sqlStateInsufficientPrivilege)
+	requireSQLState(t, s.ping(ctx, "hs_maint", Password(password), "template1"), sqlStateInsufficientPrivilege)
+
+	cfg, err := s.admin.adminConnConfig("hs_maint")
+	require.NoError(t, err)
+
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+
+	defer func() { _ = c.Close(ctx) }()
+
+	var planted int
+	require.NoError(t, c.QueryRow(ctx,
+		`SELECT count(*) FROM pg_catalog.pg_class WHERE relname = 'template1_canary'`).Scan(&planted))
+	require.Zero(t, planted, "hs_* databases must be copied from template0")
+}
+
+// Review 6.4 M4: a database stamped with another Tenant UID is refused and
+// its role password is not reset; the owning UID is accepted.
+func TestIntegration_ForeignUIDRefusedRoleUntouched(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	original := GeneratePassword()
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_reused", original, ownerUID("hs_reused")))
+
+	err := New(s.admin).Ensure(ctx, "hs_reused", GeneratePassword(), ownerUID("another tenant object"))
+	require.ErrorIs(t, err, ErrForeignDatabase)
+	require.NoError(t, s.ping(ctx, "hs_reused", Password(original), "hs_reused"), "the role password must be unchanged")
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_reused", original, ownerUID("hs_reused")))
 }

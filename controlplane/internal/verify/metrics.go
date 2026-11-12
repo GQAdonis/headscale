@@ -23,6 +23,12 @@ const (
 	ReasonNoTenants = "no_tenants"
 	// ReasonMalformed: the request was rejected before any fan-out.
 	ReasonMalformed = "malformed"
+	// ReasonRateLimited: the client address exceeded its per-Source rate;
+	// denied without a fan-out.
+	ReasonRateLimited = "rate_limited"
+	// ReasonOverloaded: GlobalInflight fan-outs were already running;
+	// denied at once without queueing.
+	ReasonOverloaded = "overloaded"
 )
 
 // Tenant call outcomes; the failure kinds double as fail-closed reasons.
@@ -38,7 +44,8 @@ const (
 )
 
 // Metrics are the /verify fan-out's Prometheus series. Labels are bounded
-// enums; tenant names and node keys are never labels.
+// enums, except the tenant label of TenantAdmits, which is bounded by the
+// number of Tenants. Node keys are never labels.
 type Metrics struct {
 	// Decisions counts answers sent to the derper.
 	//
@@ -51,6 +58,12 @@ type Metrics struct {
 	FailClosed *prometheus.CounterVec
 	// TenantCalls counts individual tenant /verify calls by outcome.
 	TenantCalls *prometheus.CounterVec
+	// TenantAdmits counts admits by the tenant that admitted (security
+	// review 6.4, M5). Any Ready tenant's admit wins (accepted risk A2), so
+	// an admit by a tenant that should not know a key is visible here.
+	//
+	// sum by (tenant) (rate(controlplane_verify_tenant_admits_total[5m]))
+	TenantAdmits *prometheus.CounterVec
 	// Duration observes the time to decide, cache hits included.
 	//
 	// histogram_quantile(0.99, sum by (le) (rate(controlplane_verify_decision_duration_seconds_bucket[5m])))
@@ -73,6 +86,10 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 			Name: "controlplane_verify_tenant_calls_total",
 			Help: "Tenant headscale /verify calls made by the fan-out, by outcome.",
 		}, []string{"outcome"}),
+		TenantAdmits: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "controlplane_verify_tenant_admits_total",
+			Help: "DERP client admissions granted by the /verify fan-out, by the tenant whose headscale admitted the node key.",
+		}, []string{"tenant"}),
 		Duration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "controlplane_verify_decision_duration_seconds",
 			Help:    "Time taken to answer a DERP client admission request.",
@@ -80,7 +97,7 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 		}),
 	}
 
-	for _, c := range []prometheus.Collector{m.Decisions, m.FailClosed, m.TenantCalls, m.Duration} {
+	for _, c := range []prometheus.Collector{m.Decisions, m.FailClosed, m.TenantCalls, m.TenantAdmits, m.Duration} {
 		if err := reg.Register(c); err != nil {
 			return nil, fmt.Errorf("register verify metrics: %w", err)
 		}

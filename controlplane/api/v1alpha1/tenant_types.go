@@ -51,6 +51,11 @@ const (
 	ReasonAllocationFailed     = "AllocationFailed"
 	ReasonAPIError             = "APIError"
 	ReasonDeletionNotSupported = "DeletionNotSupported"
+	// ReasonRBACConflict means RoleBinding controlplane-operator in the
+	// tenant namespace exists with a different roleRef. roleRef is
+	// immutable and the operator does not replace it; an administrator must
+	// delete the binding (security review 6.4, B1).
+	ReasonRBACConflict = "RBACConflict"
 )
 
 // Reasons reported on the DatabaseReady condition.
@@ -92,6 +97,11 @@ const (
 	// ReasonAdminKeyBootstrapFailed means `headscale apikeys create` could
 	// not be run in the tenant pod or its output was not a key.
 	ReasonAdminKeyBootstrapFailed = "AdminKeyBootstrapFailed"
+	// ReasonAdminKeyExpirePending means a replaced admin API key could not
+	// be expired on the instance yet; its identifier is kept in annotation
+	// tenancy.know-me.tools/admin-key-pending-expire of Secret
+	// headscale-admin and expiry is retried (security review 6.4, M3).
+	ReasonAdminKeyExpirePending = "AdminKeyExpirePending"
 	// ReasonPreAuthKeyFailed means the instance refused to create the
 	// tenant user or pre-auth key.
 	ReasonPreAuthKeyFailed = "PreAuthKeyFailed"
@@ -125,6 +135,16 @@ const (
 	// ManagedByValue is the LabelManagedBy value used by this operator.
 	ManagedByValue = "headscale-controlplane"
 )
+
+// AnnotationTenantUID carries the owning Tenant's metadata.uid on the tenant
+// namespace and on the Secrets the operator writes into it. The operator
+// adopts a pre-existing namespace, and reuses a stored database password,
+// only when this annotation matches the Tenant's UID, so an object planted
+// before the Tenant existed (or left by a deleted Tenant of the same name)
+// is never trusted (security review 6.4, H1 and N7). Admission policy
+// tenant-namespace-identity lets only the operator set or change it on a
+// namespace.
+const AnnotationTenantUID = "tenancy.know-me.tools/tenant-uid"
 
 // TenantSpec is the desired state of a Tenant.
 //

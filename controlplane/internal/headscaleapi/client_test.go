@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,4 +124,80 @@ func TestCreatePreAuthKeyUnknownUser(t *testing.T) {
 
 	_, err := newClient(t, hs, hs.MintAPIKey(ns)).CreatePreAuthKey(context.Background(), "999", time.Now().Add(time.Hour))
 	require.ErrorIs(t, err, ErrUnexpectedStatus)
+}
+
+// Review 6.4 N1: a tenant instance cannot make the operator buffer an
+// unbounded body; the cap applies to any HTTP client the caller passes.
+func TestAPIClientRejectsOversizedBody(t *testing.T) {
+	big := strings.Repeat("x", MaxResponseBytes+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"databaseConnectivity":true,"pad":"` + big + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	for name, hc := range map[string]*http.Client{"default client": nil, "caller client": srv.Client()} {
+		t.Run(name, func(t *testing.T) {
+			c, err := New(srv.URL, "k", hc)
+			require.NoError(t, err)
+
+			err = c.Health(context.Background())
+			require.ErrorIs(t, err, ErrResponseTooLarge)
+		})
+	}
+
+	// A body exactly at the limit is still read.
+	exact := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat(" ", MaxResponseBytes)))
+	}))
+	t.Cleanup(exact.Close)
+
+	c, err := New(exact.URL, "k", nil)
+	require.NoError(t, err)
+	require.NoError(t, c.Health(context.Background()))
+}
+
+// Review 6.4 N1: redirects from a tenant are never followed.
+func TestAPIClientDoesNotFollowRedirects(t *testing.T) {
+	var followed atomic.Bool
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { followed.Store(true) }))
+	t.Cleanup(target.Close)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/v1/health", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(srv.URL, "k", srv.Client())
+	require.NoError(t, err)
+
+	require.ErrorIs(t, c.Health(context.Background()), ErrUnexpectedStatus)
+	require.False(t, followed.Load())
+}
+
+// Review 6.4 M3: Ready reflects the unauthenticated /health, and
+// ExpireAPIKey expires a key by its identifier.
+func TestReadyAndExpireAPIKey(t *testing.T) {
+	hs := fakeheadscale.New()
+	t.Cleanup(hs.Close)
+
+	key := hs.MintAPIKey(ns)
+	other := hs.MintAPIKey(ns)
+
+	c := newClient(t, hs, key)
+	require.NoError(t, c.Ready(context.Background()))
+
+	hs.SetDatabaseDown(ns, true)
+	require.ErrorIs(t, c.Ready(context.Background()), ErrNotReady)
+	require.ErrorIs(t, c.Health(context.Background()), ErrUnauthorized, "headscale answers 401 while its database is down")
+	hs.SetDatabaseDown(ns, false)
+
+	id := strings.Split(other, "-")[2]
+	require.NoError(t, c.ExpireAPIKey(context.Background(), id))
+	require.False(t, hs.APIKeyValid(ns, other))
+	require.True(t, hs.APIKeyValid(ns, key))
+
+	require.NoError(t, c.ExpireAPIKey(context.Background(), id), "expiring an expired key succeeds again, as in headscale")
+	require.ErrorIs(t, c.ExpireAPIKey(context.Background(), "000000000000"), ErrNotFound)
 }
