@@ -149,8 +149,7 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		case err == nil:
 			tenant.Status.AdminKeySecret = AdminKeySecretName
 
-			return r.expireReplacedKeys(ctx, namespace, stored, pending,
-				fmt.Sprintf("admin API key in Secret %s/%s verified", namespace, AdminKeySecretName))
+			return r.expireReplacedKeys(ctx, namespace, stored, pending, adminKeyVerifiedMessage(namespace))
 		case !errors.Is(err, headscaleapi.ErrUnauthorized):
 			return instanceUnreachable(err)
 		}
@@ -201,8 +200,14 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		return instanceUnreachable(err)
 	}
 
-	return r.expireReplacedKeys(ctx, namespace, key, pending,
-		fmt.Sprintf("admin API key minted into Secret %s/%s and verified", namespace, AdminKeySecretName))
+	// The mint is logged by mintAdminKey; the condition describes the
+	// resulting state so the next reconcile does not rewrite it.
+	return r.expireReplacedKeys(ctx, namespace, key, pending, adminKeyVerifiedMessage(namespace))
+}
+
+// adminKeyVerifiedMessage is the AdminKeyReady message for a verified key.
+func adminKeyVerifiedMessage(namespace string) string {
+	return fmt.Sprintf("admin API key in Secret %s/%s verified", namespace, AdminKeySecretName)
 }
 
 // pendingKeyIDs reads annotation admin-key-pending-expire.

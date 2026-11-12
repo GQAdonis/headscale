@@ -54,13 +54,6 @@ type admitRequest struct {
 	Source     string `json:"Source"`
 }
 
-// admitResponse mirrors tailcfg.DERPAdmitClientResponse. Allow is a pointer
-// so a tenant answer without the field is treated as malformed rather than
-// as an explicit deny.
-type admitResponse struct {
-	Allow *bool `json:"Allow"`
-}
-
 // Request is a validated admit request.
 type Request struct {
 	// NodeKey is the node public key in its "nodekey:<hex>" text form.
@@ -128,20 +121,34 @@ func KeyPrefix(nodeKey string) string {
 	return nodeKeyPrefix + hex + "…"
 }
 
-// parseResponse decodes a tenant's 200 answer.
+// parseResponse decodes a tenant's 200 answer. The Allow key must match
+// exactly: encoding/json matches field names case-insensitively, so a body
+// such as {"allow":true} would otherwise decode as an admit even though it
+// is not the admit-client response headscale emits. Anything that is not
+// precisely {"Allow": <bool>} is malformed and the caller fails closed.
 func parseResponse(body []byte) (bool, error) {
-	var resp admitResponse
+	var fields map[string]json.RawMessage
 
 	dec := json.NewDecoder(bytes.NewReader(body))
-	if err := dec.Decode(&resp); err != nil {
+	if err := dec.Decode(&fields); err != nil {
 		return false, fmt.Errorf("decode tenant response: %w", err)
 	}
 
-	if resp.Allow == nil {
+	raw, ok := fields["Allow"]
+	if !ok {
 		return false, errors.New("tenant response has no Allow field")
 	}
 
-	return *resp.Allow, nil
+	var allow *bool
+	if err := json.Unmarshal(raw, &allow); err != nil {
+		return false, fmt.Errorf("decode tenant response Allow: %w", err)
+	}
+
+	if allow == nil {
+		return false, errors.New("tenant response Allow is null")
+	}
+
+	return *allow, nil
 }
 
 // encodeResponse is the answer body sent to the derper.

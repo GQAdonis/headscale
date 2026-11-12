@@ -32,7 +32,7 @@ func newTestProvisioner(t *testing.T, dial dialFunc) *Provisioner {
 	admin, err := ParseAdminSecret(validAdminData())
 	require.NoError(t, err)
 
-	return &Provisioner{admin: admin, dial: dial}
+	return &Provisioner{admin: admin, dial: dial, connectionLimit: DefaultConnectionLimit}
 }
 
 // Spec "Injection-safe identifiers / Unexpected identifier refused": an

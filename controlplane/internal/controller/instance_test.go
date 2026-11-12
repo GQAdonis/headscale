@@ -556,7 +556,7 @@ func TestInstanceWaitsForAvailability(t *testing.T) {
 	d := &appsv1.Deployment{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: alphaNS, Name: workload.DeploymentName}, d))
 	markDeploymentAvailable(d)
-	require.NoError(t, c.Update(ctx, d))
+	require.NoError(t, c.Status().Update(ctx, d))
 
 	pod := simulatedPod(d)
 	markPodReady(pod)

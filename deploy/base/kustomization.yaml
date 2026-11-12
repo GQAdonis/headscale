@@ -7,8 +7,10 @@
 # deliberately not listed here.
 #
 # admission/ holds cluster-scoped ValidatingAdmissionPolicies (Kubernetes
-# 1.30+). The namespace transformer below must not namespace them;
-# controlplane/hack/check-deploy.sh fails the render if it does.
+# 1.30+). kustomize does not know they are cluster-scoped, so the namespace
+# transformer below stamps them; admission/unnamespace.yaml (under
+# transformers:) strips that again, and
+# controlplane/hack/check-deploy.sh fails the render if any remains.
 #
 # Security review 6.4: B1 (cluster role without namespaced writes, per-tenant
 # RoleBinding to controlplane-tenant-workload, rolebinding-scope policy), H1
@@ -59,6 +61,8 @@ resources:
 #       behavior: replace
 #       literals: [headscale-image=<repo>@sha256:<digest>]
 #       options: {immutable: true}
+transformers:
+  - admission/unnamespace.yaml
 configMapGenerator:
   - name: controlplane-operator-config
     literals:

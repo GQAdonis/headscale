@@ -14,6 +14,11 @@
 # The operator identity is matched by username; installing it under another
 # namespace or ServiceAccount needs an overlay patching matchConditions and
 # the subject check.
+# CEL note: Gateway API and RBAC fields named "namespace" are read as
+# x.namespace. The older escaped form x.__namespace__ does not resolve on
+# current API servers (has() is always false), which silently disabled the
+# namespace checks below; envtest TestRoutePolicy_NamespaceMustMatchLabel and
+# TestEnvtest_OperatorRBACScope exercise them.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -44,8 +49,8 @@ spec:
         has(object.subjects) && size(object.subjects) == 1 &&
         object.subjects[0].kind == 'ServiceAccount' &&
         object.subjects[0].name == 'controlplane-operator' &&
-        has(object.subjects[0].__namespace__) &&
-        object.subjects[0].__namespace__ == 'controlplane-system'
+        has(object.subjects[0].namespace) &&
+        object.subjects[0].namespace == 'controlplane-system'
       message: "the controlplane operator may only bind its own ServiceAccount"
       reason: Forbidden
 ---

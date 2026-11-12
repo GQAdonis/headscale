@@ -1,0 +1,17 @@
+# Strips metadata.namespace from the cluster-scoped admission objects after
+# the namespace transformer has run. kustomize v5's built-in schema does not
+# know ValidatingAdmissionPolicy(Binding) are cluster-scoped, so
+# `namespace: controlplane-system` would otherwise be stamped on them (and
+# controlplane/hack/check_rendered.py rejects that). Listed under
+# `transformers:`, which kustomize runs after the built-in namespace field;
+# a `patches:` entry would run too early.
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: unnamespace-admission
+target:
+  group: admissionregistration.k8s.io
+  kind: ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding
+patch: |-
+  - op: remove
+    path: /metadata/namespace

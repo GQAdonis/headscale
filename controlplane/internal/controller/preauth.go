@@ -76,8 +76,13 @@ func (r *TenantReconciler) decidePreAuthKey(ctx context.Context, api *headscalea
 		return preAuthDecision{reason: "the stored single-use pre-auth key has been used; mint more with the admin key"}, nil
 	}
 
-	return preAuthDecision{reason: "stored pre-auth key is valid"}, nil
+	return preAuthDecision{reason: preAuthKeyValid}, nil
 }
+
+// preAuthKeyValid describes a stored key that is usable, including one just
+// minted, so a converged tenant's condition message is the same on the
+// minting reconcile and every later one (no status rewrite).
+const preAuthKeyValid = "stored pre-auth key is valid"
 
 // ensurePreAuthKey ensures the tenant user (named like the tenant) exists
 // and that Secret tenant-preauth holds a pre-auth key according to
@@ -125,7 +130,7 @@ func (r *TenantReconciler) ensurePreAuthKey(ctx context.Context, tenant *tenancy
 	}
 
 	if decision.mint {
-		if res := r.mintPreAuthKey(ctx, api, tenant.Name, ids.Hostname, namespace, user.ID, existing); !res.ok {
+		if res := r.mintPreAuthKey(ctx, api, tenant, ids.Hostname, namespace, user.ID, existing); !res.ok {
 			return res
 		}
 
@@ -135,10 +140,12 @@ func (r *TenantReconciler) ensurePreAuthKey(ctx context.Context, tenant *tenancy
 
 	tenant.Status.PreAuthKeySecret = PreAuthKeySecretName
 
-	message := fmt.Sprintf("user %q; pre-auth key in Secret %s/%s", user.Name, namespace, PreAuthKeySecretName)
-	if !decision.mint {
-		message += " (" + decision.reason + ")"
+	state := decision.reason
+	if decision.mint {
+		state = preAuthKeyValid
 	}
+
+	message := fmt.Sprintf("user %q; pre-auth key in Secret %s/%s (%s)", user.Name, namespace, PreAuthKeySecretName, state)
 
 	return succeeded(message)
 }

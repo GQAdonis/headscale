@@ -324,7 +324,9 @@ func TestNamespaceIdentityPolicy(t *testing.T) {
 
 		removed := ns.DeepCopy()
 		delete(removed.Labels, labelPSAEnforce)
-		requireDenied(t, s.operator.Update(ctx, removed, client.DryRunAll),
+		// The operator holds patch (not update) on namespaces (review 6.4
+		// B1), so the removal is sent the way it could actually send it.
+		requireDenied(t, s.operator.Patch(ctx, removed, client.MergeFrom(ns), client.DryRunAll),
 			"must keep pod-security.kubernetes.io/enforce=restricted")
 
 		pinned := ns.DeepCopy()
@@ -575,5 +577,19 @@ func TestEnvtest_OperatorRBACScope(t *testing.T) {
 		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-rbac-alpha"}, ns))
 		require.Equal(t, string(tenant.UID), ns.Annotations[tenancyv1alpha1.AnnotationTenantUID])
 		require.False(t, strings.Contains(fmt.Sprint(tenant.Status.Conditions), "Forbidden"))
+	})
+
+	// The full reconcile proves the subject check admits the operator's own
+	// ServiceAccount; this proves it still refuses any other subject in a
+	// valid tenant namespace (the namespace field must actually be read).
+	t.Run("RoleBinding for another ServiceAccount in a tenant namespace", func(t *testing.T) {
+		for _, sa := range []types.NamespacedName{
+			{Namespace: "kube-system", Name: DefaultOperatorServiceAccount},
+			{Namespace: DefaultOperatorNamespace, Name: "default"},
+		} {
+			rb := TenantRoleBinding("tenant-rbac-alpha", "rbac-alpha", sa)
+			rb.Name = "foreign-subject"
+			requireDenied(t, s.operator.Create(ctx, rb, client.DryRunAll), "only bind its own ServiceAccount")
+		}
 	})
 }
