@@ -33,7 +33,9 @@ spec:
       command:
         - tailscaled
         - --tun=userspace-networking
-        - --statedir=/var/lib/tailscale
+        # A subdirectory tailscaled creates (and may chmod) itself; see
+        # client.yaml, TS_STATE_DIR.
+        - --statedir=/var/lib/tailscale/state
         - --socket=/tmp/tailscaled.sock
       env:
         - name: TS_DEBUG_ALWAYS_USE_DERP

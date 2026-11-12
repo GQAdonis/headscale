@@ -459,10 +459,10 @@ configure_dns() {
 
 	local hosts="" t
 	for t in ${DNS_TENANTS}; do
-		hosts="${hosts}        ${GATEWAY_IP} ${t}.know-me.tools
+		hosts="${hosts}            ${GATEWAY_IP} ${t}.know-me.tools
 "
 	done
-	E2E_HOSTS="${hosts}" awk '/__TENANT_HOSTS__/ {printf "%s", ENVIRON["E2E_HOSTS"]; next} {print}' \
+	E2E_HOSTS="${hosts}" awk '/^[[:space:]]*__TENANT_HOSTS__[[:space:]]*$/ {printf "%s", ENVIRON["E2E_HOSTS"]; next} {print}' \
 		"${E2E_DIR}/manifests/coredns-custom.yaml" | sed "s|__DERP_IP__|${DERP_IP}|" >"${WORK}/coredns-custom.yaml"
 	cp "${WORK}/coredns-custom.yaml" "${RUN_DIR}/overlay/coredns-custom.yaml"
 	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/coredns-custom.yaml"

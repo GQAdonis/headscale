@@ -338,12 +338,15 @@ sc7() {
 		key=$(client_key "${c}")
 		hex=${key#nodekey:}
 		hex=${hex:0:8}
+		# The operator's decision label is "admit" or "deny"
+		# (internal/verify DecisionAdmit/DecisionDeny), as in the
+		# controlplane_verify_decisions_total metric.
 		if grep -F "nodekey:${hex}" "${RUN_DIR}/logs/operator-sc7.log" | grep -F 'verify decision' |
-			grep -Eq '"decision"[: ]*"allow"'; then
-			obs="${obs}verify allow logged for ${c} (nodekey:${hex}…); "
+			grep -Eq '"decision"[: ]*"admit"'; then
+			obs="${obs}verify admit logged for ${c} (nodekey:${hex}…); "
 		else
 			ok=false
-			obs="${obs}NO verify allow logged for ${c} (nodekey:${hex}…); "
+			obs="${obs}NO verify admit logged for ${c} (nodekey:${hex}…); "
 		fi
 	done
 

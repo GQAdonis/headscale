@@ -20,14 +20,28 @@ data:
       v4: 100.64.0.0/22
       v6: fd7a:115c:a1e0::/64
       allocation: sequential
+    # headscale refuses to start with an empty DERP map ("initial DERPMap
+    # is empty"), so the spike runs headscale's embedded DERP region; no
+    # external DERP map is fetched. Its hostname is taken from server_url,
+    # i.e. it is reached through the same Gateway. The spike's verdict is
+    # registration and online status, which do not depend on DERP.
     derp:
       server:
-        enabled: false
+        enabled: true
+        region_id: 999
+        region_code: spike
+        region_name: Spike embedded DERP
+        verify_clients: true
+        stun_listen_addr: 0.0.0.0:3478
+        private_key_path: /var/lib/headscale/derp_server_private.key
+        automatically_add_embedded_derp_region: true
       urls: []
       paths: []
       auto_update_enabled: false
     disable_check_updates: true
-    ephemeral_node_inactivity_timeout: 30m
+    node:
+      ephemeral:
+        inactivity_timeout: 30m
     database:
       type: sqlite
       sqlite:

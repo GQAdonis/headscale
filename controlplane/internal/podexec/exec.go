@@ -17,11 +17,11 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/streaming/pkg/httpstream"
 )
 
 // MaxOutput bounds captured stdout and stderr each. The command the
@@ -87,9 +87,7 @@ func (e *Executor) Exec(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("create WebSocket executor: %w", err)
 	}
 
-	exec, err := remotecommand.NewFallbackExecutor(ws, spdy, func(err error) bool {
-		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
-	})
+	exec, err := remotecommand.NewFallbackExecutor(ws, spdy, shouldFallback)
 	if err != nil {
 		return Result{}, fmt.Errorf("create exec fallback: %w", err)
 	}
@@ -110,6 +108,20 @@ func (e *Executor) Exec(ctx context.Context, req Request) (Result, error) {
 	}
 
 	return Result{Stdout: stdout.Bytes(), StderrBytes: stderr.Len()}, nil
+}
+
+// shouldFallback reports whether a WebSocket exec failure should be retried
+// over SPDY: the upgrade was refused or an HTTPS proxy broke it.
+//
+// The error types live in k8s.io/streaming/pkg/httpstream, which client-go
+// (v0.37+) returns. The same-named predicates in
+// k8s.io/apimachinery/pkg/util/httpstream check a different type and never
+// match, which silently disabled the fallback (boundary run 2026-11-12:
+// Kubernetes 1.35 authorizes the WebSocket GET upgrade as verb get on
+// pods/exec, the operator holds only create, and SPDY's POST was never
+// tried). TestShouldFallback_WebSocketUpgradeRefused pins this.
+func shouldFallback(err error) bool {
+	return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 }
 
 // LimitedBuffer keeps at most Limit bytes and records overflow instead of

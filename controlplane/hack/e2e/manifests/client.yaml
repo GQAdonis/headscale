@@ -38,8 +38,12 @@ spec:
           value: "true"
         - name: TS_KUBE_SECRET
           value: ""
+        # A subdirectory tailscaled creates itself: it chmods its state
+        # dir to 0700, which a non-root process may not do on the emptyDir
+        # root (owned by root, group fsGroup), and then refuses to start
+        # ("cannot start backend when state store is unhealthy").
         - name: TS_STATE_DIR
-          value: /var/lib/tailscale
+          value: /var/lib/tailscale/state
         - name: TS_SOCKET
           value: /tmp/tailscaled.sock
         - name: TS_HOSTNAME

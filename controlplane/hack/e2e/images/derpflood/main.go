@@ -38,10 +38,22 @@ type summary struct {
 	Refused     int64  `json:"refused"`
 	ConnectErrs int64  `json:"connectErrors"`
 	DurationSec int64  `json:"durationSec"`
+	// FirstConnectError is the first connect failure, so a run where no
+	// connection reached the derper is diagnosable. It names the URL and
+	// the dial or TLS failure; node keys are fresh and never registered.
+	FirstConnectError string `json:"firstConnectError,omitempty"`
 }
 
 type counters struct {
 	attempted, admitted, refused, connectErrs atomic.Int64
+
+	firstErrOnce sync.Once
+	firstErr     string
+}
+
+func (c *counters) connectFailed(err error) {
+	c.connectErrs.Add(1)
+	c.firstErrOnce.Do(func() { c.firstErr = err.Error() })
 }
 
 func main() {
@@ -50,6 +62,10 @@ func main() {
 	waves := flag.Int("waves", 3, "Number of waves.")
 	hold := flag.Duration("hold", 10*time.Second, "How long an admitted connection is held open.")
 	timeout := flag.Duration("timeout", 20*time.Second, "Per-connection deadline for connect and the first message.")
+	minDuration := flag.Duration("min-duration", 0,
+		"Keep starting waves (at least -waves of them) until this much time has passed. "+
+			"A derper refuses unregistered keys within milliseconds, so without it the flood is over before anything can join during it.")
+	waveGap := flag.Duration("wave-gap", time.Second, "Pause between waves started only to fill -min-duration.")
 	flag.Parse()
 
 	if *n < 1 || *waves < 1 {
@@ -62,7 +78,13 @@ func main() {
 
 	var c counters
 
-	for range *waves {
+	ran := 0
+	for ran < *waves || time.Since(start) < *minDuration {
+		if ran >= *waves {
+			time.Sleep(*waveGap)
+		}
+		ran++
+
 		var wg sync.WaitGroup
 
 		for range *n {
@@ -79,13 +101,15 @@ func main() {
 
 	out := summary{
 		URL:         *url,
-		Waves:       *waves,
+		Waves:       ran,
 		PerWave:     *n,
 		Attempted:   c.attempted.Load(),
 		Admitted:    c.admitted.Load(),
 		Refused:     c.refused.Load(),
 		ConnectErrs: c.connectErrs.Load(),
 		DurationSec: int64(time.Since(start).Seconds()),
+
+		FirstConnectError: c.firstErr,
 	}
 
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
@@ -103,7 +127,7 @@ func one(url string, timeout, hold time.Duration, netMon *netmon.Monitor, logf f
 
 	dc, err := derphttp.NewClient(key.NewNode(), url, logf, netMon)
 	if err != nil {
-		c.connectErrs.Add(1)
+		c.connectFailed(err)
 
 		return
 	}
@@ -113,7 +137,7 @@ func one(url string, timeout, hold time.Duration, netMon *netmon.Monitor, logf f
 	defer cancel()
 
 	if err := dc.Connect(ctx); err != nil {
-		c.connectErrs.Add(1)
+		c.connectFailed(err)
 
 		return
 	}

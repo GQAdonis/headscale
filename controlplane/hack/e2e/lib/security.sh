@@ -187,6 +187,12 @@ sec1() {
 	probe_pod sec1-client e2e-clients e2e-sec-probe e2e.know-me.tools/role probe || blocked=true
 	local pg_ip alive=true alive_obs="" target
 	pg_ip=$(svc_ip controlplane-postgres postgres)
+	# Service postgres is headless (clusterIP None, the StatefulSet's
+	# governing Service): use its endpoint, the address tenants reach.
+	if [[ ${pg_ip} == None ]]; then
+		pg_ip=$(k -n controlplane-postgres get endpointslices -l kubernetes.io/service-name=postgres \
+			-o 'jsonpath={.items[0].endpoints[0].addresses[0]}' 2>/dev/null)
+	fi
 	[[ -n ${GATEWAY_IP:-} ]] || GATEWAY_IP=$(svc_ip envoy-gateway-system envoy-tenants)
 	if [[ ${blocked} == true ]]; then
 		part SEC-1 oracle BLOCKED "start probe pods in tenant-bravo and e2e-clients" "a probe pod did not run (see commands)"
@@ -697,6 +703,10 @@ sec5() {
 # SEC-6 A /verify flood cannot deny service to other tenants (R14, H2, N1).
 
 SEC6_FLOOD_PODS=3
+# Phase 1 floods keep sending waves of 300 for at least this long (the
+# derper refuses unregistered keys at once, so 12 waves alone take about a
+# second); long enough for alpha-sec6 to join and ping, under the 420s cap.
+SEC6_FLOOD_MIN_DURATION=240s
 
 restore_sec6_flood() {
 	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness delete pod -l app.kubernetes.io/name=e2e-derpflood \
@@ -801,16 +811,23 @@ sec6_baseline() {
 	verify_counts_by_pod "${WORK}/sec6-baseline.txt"
 }
 
-# start_flood NAME WAVES: one derpflood pod; true once it runs.
+# start_flood NAME WAVES [MIN_DURATION]: one derpflood pod; true once its
+# container has started (Running, or already finished: a short flood can
+# go from Pending to Succeeded between two observations).
 start_flood() {
 	sed -e "s|__DERPFLOOD_IMAGE__|${DERPFLOOD_REF}|" -e "s|__NAME__|$1|g" -e "s|__WAVES__|$2|g" \
-		"${E2E_DIR}/manifests/derpflood.yaml" >"${WORK}/$1.yaml"
+		-e "s|__MIN_DURATION__|${3:-0s}|g" "${E2E_DIR}/manifests/derpflood.yaml" >"${WORK}/$1.yaml"
 	run_cmd -- kubectl --context "${KCTX}" -n e2e-harness delete pod "$1" --ignore-not-found --wait=true
 	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/$1.yaml"
 	((RC == 0)) || return 1
-	run_cmd --timeout 150 -- kubectl --context "${KCTX}" -n e2e-harness wait "pod/$1" \
-		--for=jsonpath='{.status.phase}'=Running --timeout=120s
-	((RC == 0))
+	poll 120 2 pod_started e2e-harness "$1"
+}
+
+# pod_started NS POD: the pod's phase is Running, Succeeded or Failed.
+pod_started() {
+	local phase
+	phase=$(k -n "$1" get pod "$2" -o 'jsonpath={.status.phase}' 2>/dev/null)
+	[[ ${phase} == Running || ${phase} == Succeeded || ${phase} == Failed ]]
 }
 
 # flood_running: true while any derpflood pod has not finished.
@@ -870,7 +887,7 @@ sec6() {
 	ip2=$(client_ipv4 alpha-c2)
 	restore_push restore_sec6_flood
 	for ((i = 1; i <= SEC6_FLOOD_PODS; i++)); do
-		if ! start_flood "derpflood-${i}" 12; then
+		if ! start_flood "derpflood-${i}" 12 "${SEC6_FLOOD_MIN_DURATION}"; then
 			part SEC-6 oracle BLOCKED "start ${SEC6_FLOOD_PODS} derpflood pods" "derpflood-${i} did not run: $(head -c 200 "${ERR}" | tr '\n' ' ')"
 			restore_sec6_flood
 			restore_pop restore_sec6_flood
@@ -883,7 +900,7 @@ sec6() {
 		fresh=yes
 	fi
 	unset key
-	obs="flood pods ${names}(12 waves x 300 connections each) started; fresh client alpha-sec6 joined during the flood: ${fresh} after $(($(epoch) - started))s, flood still running then: $(flood_running && echo yes || echo no); "
+	obs="flood pods ${names}(waves of 300 connections each, at least 12 waves and ${SEC6_FLOOD_MIN_DURATION}) started; fresh client alpha-sec6 joined during the flood: ${fresh} after $(($(epoch) - started))s, flood still running then: $(flood_running && echo yes || echo no); "
 	while :; do
 		rss=$(operator_rss_max)
 		samples=$((samples + 1))
