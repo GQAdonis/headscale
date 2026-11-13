@@ -173,10 +173,10 @@ response through `jq -r .preAuthKey.key > key.file` rather than reading it on sc
 The same API manages nodes (`GET /api/v1/node`), users, policy and the rest of headscale's HTTP API. See the
 [API reference](../ref/api.md).
 
-!!! note "Not yet confirmed against a run"
+!!! note "Confirmed in the boundary run"
 
-    The paths and request bodies above are the ones the end-to-end harness sends (`controlplane/hack/e2e/lib/bringup.sh`).
-    They have not yet been confirmed against a recorded run.
+    The paths and request bodies above are the ones the end-to-end harness sends (`controlplane/hack/e2e/lib/bringup.sh`);
+    the boundary run of 2026-11-13 minted each tenant's second client key this way and joined the client with it.
 
 ## Delete a tenant
 

@@ -42,8 +42,12 @@ allocation stay in place and keep working. Removal is manual and destructive; th
 
 - Production DNS-01 issuance was not exercised. `gateway-issuer-prod` is an unvalidated template; the DNS provider and its
   credentials are not named in this repository.
-- The end-to-end boundary run (`controlplane/hack/e2e/run.sh`) executes the isolation scenarios against a k3d cluster.
-  These pages were written from the code, manifests and harness. Where a statement depends on that run, the page says so.
+- The end-to-end boundary run (`controlplane/hack/e2e/run.sh`) passed all 19 checks (SC-1 to SC-11, SEC-1 to SEC-8)
+  and the `/ts2021` spike on 2026-11-13, on k3s 1.35 with cert-manager v1.21.3 and Envoy Gateway v1.9.3. That run
+  exercised the client join, `/ts2021` through Envoy, the admin and pre-auth key flows, NetworkPolicy enforcement,
+  the admission policies, the `/verify` flood bounds and the Postgres connection limits described here.
+- The derper runs without `-accept-connection-limit`/`-accept-connection-burst`: at the pinned tailscale version
+  they make the derper exit when the limit trips (observed in the boundary run).
 
 ## Isolation limits
 
