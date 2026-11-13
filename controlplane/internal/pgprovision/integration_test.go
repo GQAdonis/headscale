@@ -44,6 +44,11 @@ const (
 	sqlStateInsufficientPrivilege = "42501"
 	// sqlStateTooManyConnections is returned past a role's CONNECTION LIMIT.
 	sqlStateTooManyConnections = "53300"
+	// sqlStateInternalError carries "tuple concurrently updated".
+	sqlStateInternalError = "XX000"
+	// maxTransientRetries bounds retries of transient errors in the
+	// concurrency test, as the controller's backoff would.
+	maxTransientRetries = 5
 
 	containerTTLSeconds = 600
 )
@@ -473,4 +478,99 @@ func TestIntegration_RoleStampRecoversUnstampedDatabase(t *testing.T) {
 	require.Equal(t, 1, s.adminQueryInt(t,
 		`SELECT count(*) FROM pg_catalog.pg_database WHERE datname = $1 AND shobj_description(oid, 'pg_database') = $2`,
 		"hs_nm1", OwnerComment(uid)))
+}
+
+// capacityLimitFor picks a per-role connection limit at which exactly
+// allowed more tenant roles fit in budget next to existing ones.
+func capacityLimitFor(t *testing.T, existing, allowed, budget int) int {
+	t.Helper()
+
+	for limit := budget; limit >= MinConnectionLimit; limit-- {
+		if (existing+allowed)*limit <= budget && (existing+allowed+1)*limit > budget {
+			return limit
+		}
+	}
+
+	t.Fatalf("no connection limit admits exactly %d more roles next to %d in a budget of %d", allowed, existing, budget)
+
+	return 0
+}
+
+// Final review (pgprovision): concurrent provisioners (operator replicas)
+// creating different tenant roles are serialized by the capacity advisory
+// lock, so exactly the roles the budget allows are created and the rest
+// are refused with ErrCapacity; none slip past a stale count.
+func TestIntegration_ConcurrentProvisionersRespectCapacity(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	const (
+		provisioners = 6
+		allowed      = 2
+	)
+
+	maxConns := s.adminQueryInt(t, `SELECT current_setting('max_connections')::int`)
+	reserved := s.adminQueryInt(t, `SELECT current_setting('superuser_reserved_connections')::int`)
+	budget := maxConns - reserved - capacityHeadroom
+	existing := s.adminQueryInt(t, `SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname LIKE 'hs\_%'`)
+	limit := capacityLimitFor(t, existing, allowed, budget)
+
+	names := make([]string, provisioners)
+	for i := range names {
+		names[i] = fmt.Sprintf("hs_cap_race_%d", i)
+	}
+
+	// Leave the shared server's budget as it was for the other tests.
+	t.Cleanup(func() {
+		for _, name := range names {
+			ident := pgx.Identifier{name}.Sanitize()
+			s.adminExec(t, "postgres", "DROP DATABASE IF EXISTS "+ident, "DROP ROLE IF EXISTS "+ident)
+		}
+	})
+
+	start := make(chan struct{})
+	errs := make([]error, provisioners)
+
+	var wg sync.WaitGroup
+
+	for i, name := range names {
+		wg.Go(func() {
+			<-start
+
+			password := GeneratePassword()
+
+			// Concurrent GRANT/REVOKE on the shared maintenance database
+			// can fail with "tuple concurrently updated" (XX000); the
+			// controller retries such transient errors with backoff, and
+			// so does this test. Capacity refusals are never retried.
+			for range maxTransientRetries {
+				errs[i] = New(s.admin, WithConnectionLimit(limit)).Ensure(ctx, name, password, ownerUID(name))
+				if !hasSQLState(errs[i], sqlStateInternalError) {
+					break
+				}
+			}
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	succeeded := 0
+
+	for i, err := range errs {
+		if err == nil {
+			succeeded++
+
+			continue
+		}
+
+		require.ErrorIs(t, err, ErrCapacity, "provisioner %d", i)
+	}
+
+	require.Equal(t, allowed, succeeded, "errors: %v", errs)
+	require.Equal(t, existing+allowed,
+		s.adminQueryInt(t, `SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname LIKE 'hs\_%'`),
+		"only budget-allowed roles exist")
+	require.Equal(t, allowed,
+		s.adminQueryInt(t, `SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname LIKE 'hs\_cap\_race\_%'`))
 }

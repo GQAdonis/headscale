@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -169,6 +170,20 @@ func TestEnsureDatabase_RefusesBeyondCapacity(t *testing.T) {
 			require.Equal(t, 12, fp.limits[0])
 		})
 	}
+}
+
+// Final review (pgprovision): a busy capacity lock (lock_timeout) is
+// transient: DatabaseUnavailable, returned for backoff, never a refusal.
+func TestEnsureDatabase_CapacityLockBusyIsRetried(t *testing.T) {
+	fp := &fakeProvisioner{}
+	fp.setErr(fmt.Errorf("%w: lock timeout", pgprovision.ErrCapacityLockBusy))
+	c := newFakeClient(t, newTenant("alpha"))
+	r := newDatabaseReconciler(t, c, fp)
+
+	_, err := reconcileTenant(t, r, "alpha")
+	require.Error(t, err, "a busy lock is retried with backoff")
+	requireCondition(t, getTenant(t, c, "alpha"), tenancyv1alpha1.ConditionDatabaseReady, metav1.ConditionFalse,
+		tenancyv1alpha1.ReasonDatabaseUnavailable)
 }
 
 // Review 6.4 M3: while the instance's database is down, headscale answers

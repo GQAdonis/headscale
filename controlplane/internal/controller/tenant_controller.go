@@ -84,6 +84,9 @@ type TenantReconciler struct {
 	// RouteGateway is the shared Gateway listener tenant HTTPRoutes attach
 	// to; zero means workload.DefaultGatewayRef().
 	RouteGateway workload.GatewayRef
+	// GatewayControllerName is the controllerName whose HTTPRoute parent
+	// status counts as acceptance; empty means DefaultGatewayControllerName.
+	GatewayControllerName string
 	// WatchRoutes registers a watch on HTTPRoutes. cmd/operator sets it when
 	// the Gateway API CRDs are installed at start; without them the watch
 	// would stop the manager from starting, and RouteReady reports

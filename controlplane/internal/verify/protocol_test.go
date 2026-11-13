@@ -60,3 +60,23 @@ func TestParseResponse(t *testing.T) {
 		require.Error(t, err, "body %q", body)
 	}
 }
+
+// A tenant response must be exactly one JSON value: trailing data, even a
+// second well-formed object, is malformed and fails closed rather than the
+// first value being used.
+func TestParseResponse_RejectsTrailingData(t *testing.T) {
+	for _, body := range []string{
+		`{"Allow":true}{"Allow":false}`,
+		`{"Allow":true} x`,
+		`{"Allow":true}` + "\n" + `{"Allow":true}`,
+		`{"Allow":true}]`,
+	} {
+		_, err := parseResponse([]byte(body))
+		require.Error(t, err, "body %q", body)
+	}
+
+	// Trailing whitespace after the single value is still fine.
+	got, err := parseResponse([]byte(`{"Allow":true}` + " \n\t"))
+	require.NoError(t, err)
+	require.True(t, got)
+}

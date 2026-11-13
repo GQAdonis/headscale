@@ -25,8 +25,9 @@ import (
 )
 
 // envoyGatewayController is the controllerName Envoy Gateway reports in
-// route status.
-const envoyGatewayController = "gateway.envoyproxy.io/gatewayclass-controller"
+// route status; the fake gateway controllers write status under it, as the
+// reconciler expects by default.
+const envoyGatewayController = DefaultGatewayControllerName
 
 // routeParentStatus is what a Gateway controller writes for one parent.
 func routeParentStatus(ref gatewayv1.ParentReference, generation int64, accepted metav1.ConditionStatus, reason string) gatewayv1.RouteParentStatus {
@@ -56,13 +57,18 @@ func markRouteAccepted(route *gatewayv1.HTTPRoute) {
 	}
 }
 
+// routeAccepted reports whether the fake controller has already accepted
+// the route's current generation, so a spec update (which bumps the
+// generation on a real API server) is re-accepted as Envoy Gateway would.
 func routeAccepted(route *gatewayv1.HTTPRoute) bool {
 	if len(route.Status.Parents) != len(route.Spec.ParentRefs) {
 		return false
 	}
 
 	for _, p := range route.Status.Parents {
-		if !meta.IsStatusConditionTrue(p.Conditions, string(gatewayv1.RouteConditionAccepted)) {
+		cond := meta.FindStatusCondition(p.Conditions, string(gatewayv1.RouteConditionAccepted))
+		if p.ControllerName != envoyGatewayController || cond == nil ||
+			cond.Status != metav1.ConditionTrue || cond.ObservedGeneration != route.Generation {
 			return false
 		}
 	}
@@ -391,10 +397,149 @@ func TestFindParentStatus(t *testing.T) {
 	parents := []gatewayv1.RouteParentStatus{
 		routeParentStatus(other.ParentRef(), 1, metav1.ConditionTrue, "Accepted"),
 	}
-	require.Nil(t, findParentStatus(parents, gw))
+	require.Nil(t, findParentStatus(parents, gw, envoyGatewayController))
 
 	parents = append(parents, routeParentStatus(gw.ParentRef(), 1, metav1.ConditionTrue, "Accepted"))
-	require.Equal(t, &parents[1], findParentStatus(parents, gw))
+	require.Equal(t, &parents[1], findParentStatus(parents, gw, envoyGatewayController))
+}
+
+// Status another Gateway controller wrote for the same parent reference
+// does not count: only the expected controller's entry is used.
+func TestFindParentStatus_IgnoresOtherController(t *testing.T) {
+	gw := workload.DefaultGatewayRef()
+
+	foreign := routeParentStatus(gw.ParentRef(), 1, metav1.ConditionTrue, "Accepted")
+	foreign.ControllerName = "example.com/other-gateway-controller"
+	parents := []gatewayv1.RouteParentStatus{foreign}
+	require.Nil(t, findParentStatus(parents, gw, envoyGatewayController))
+
+	parents = append(parents, routeParentStatus(gw.ParentRef(), 1, metav1.ConditionFalse, "NotAllowedByListeners"))
+	require.Equal(t, &parents[1], findParentStatus(parents, gw, envoyGatewayController))
+}
+
+// acceptedRoute is a route at generation whose parent status was written
+// by controllerName for observed.
+func acceptedRoute(generation, observed int64, controllerName gatewayv1.GatewayController) *gatewayv1.HTTPRoute {
+	gw := workload.DefaultGatewayRef()
+	route := workload.HTTPRoute("alpha", alphaNS, "alpha.know-me.tools", gw)
+	route.Generation = generation
+	parent := routeParentStatus(gw.ParentRef(), observed, metav1.ConditionTrue, string(gatewayv1.RouteReasonAccepted))
+	parent.ControllerName = controllerName
+	route.Status.Parents = []gatewayv1.RouteParentStatus{parent}
+
+	return route
+}
+
+// RouteReady requires the expected controller to have accepted the route's
+// current generation; a stale generation or another controller's report
+// keeps the stage progressing (polled, not failed).
+func TestRouteAcceptance_RequiresCurrentGenerationAndController(t *testing.T) {
+	gw := workload.DefaultGatewayRef()
+
+	tests := []struct {
+		name       string
+		route      *gatewayv1.HTTPRoute
+		configured string
+		wantReason string
+	}{
+		{name: "current generation", route: acceptedRoute(2, 2, envoyGatewayController), wantReason: tenancyv1alpha1.ReasonSucceeded},
+		{name: "stale generation", route: acceptedRoute(2, 1, envoyGatewayController), wantReason: tenancyv1alpha1.ReasonRouteProgressing},
+		{name: "other controller", route: acceptedRoute(1, 1, "example.com/other"), wantReason: tenancyv1alpha1.ReasonRouteProgressing},
+		{
+			name: "configured controller", route: acceptedRoute(1, 1, "example.com/other"),
+			configured: "example.com/other", wantReason: tenancyv1alpha1.ReasonSucceeded,
+		},
+		{
+			name: "configured controller ignores envoy", route: acceptedRoute(1, 1, envoyGatewayController),
+			configured: "example.com/other", wantReason: tenancyv1alpha1.ReasonRouteProgressing,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &TenantReconciler{GatewayControllerName: tt.configured, WatchRoutes: true}
+
+			res := r.routeAcceptance(tt.route, gw, "alpha.know-me.tools")
+			require.Equal(t, tt.wantReason, res.reason, res.message)
+
+			if tt.wantReason == tenancyv1alpha1.ReasonRouteProgressing {
+				require.Equal(t, instanceProgressRequeue, res.requeueAfter)
+			}
+		})
+	}
+}
+
+// A ResolvedRefs condition from the previous generation also blocks
+// readiness even when Accepted is current.
+func TestRouteAcceptance_StaleResolvedRefs(t *testing.T) {
+	route := acceptedRoute(3, 3, envoyGatewayController)
+	meta.FindStatusCondition(route.Status.Parents[0].Conditions, string(gatewayv1.RouteConditionResolvedRefs)).ObservedGeneration = 2
+
+	res := (&TenantReconciler{}).routeAcceptance(route, workload.DefaultGatewayRef(), "alpha.know-me.tools")
+	require.Equal(t, tenancyv1alpha1.ReasonRouteProgressing, res.reason, res.message)
+	require.Equal(t, instanceProgressRequeue, res.requeueAfter)
+}
+
+// After the operator restores a drifted route the API server bumps its
+// generation, while status still carries Accepted=True for the previous
+// one: the tenant is not Ready until the Gateway reports on the new spec.
+func TestRouteDriftRestored_WaitsForNewGeneration(t *testing.T) {
+	ctx := context.Background()
+	funcs := kubeletInterceptor()
+	create := funcs.Create
+	funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if route, ok := obj.(*gatewayv1.HTTPRoute); ok {
+			route.Generation = 1
+			markRouteAccepted(route)
+
+			return c.Create(ctx, route, opts...)
+		}
+
+		return create(ctx, c, obj, opts...)
+	}
+	// The fake client does not maintain generations (and HTTPRoute has no
+	// status subresource on it); bump the generation on a spec update as
+	// the API server does. statusWrite marks the test's own status write,
+	// which must not bump it.
+	statusWrite := false
+	funcs.Update = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if route, ok := obj.(*gatewayv1.HTTPRoute); ok && !statusWrite {
+			route.Generation++
+		}
+
+		return c.Update(ctx, obj, opts...)
+	}
+
+	c := newFakeClientWith(t, funcs, newTenant("alpha"))
+	r := newReconciler(t, c)
+
+	_, err := reconcileTenant(t, r, "alpha")
+	require.NoError(t, err)
+	requireCondition(t, getTenant(t, c, "alpha"), tenancyv1alpha1.ConditionRouteReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
+
+	route := getRoute(t, c)
+	route.Spec.Hostnames = []gatewayv1.Hostname{"bravo.know-me.tools"}
+	require.NoError(t, c.Update(ctx, route)) // drift: generation 2, status still for 1
+
+	res, err := reconcileTenant(t, r, "alpha") // restore: generation 3
+	require.NoError(t, err)
+	require.Equal(t, instanceProgressRequeue, res.RequeueAfter)
+
+	tenant := getTenant(t, c, "alpha")
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionRouteReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonRouteProgressing)
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonStageFailed)
+
+	// The Gateway reports on the restored spec: Ready again.
+	route = getRoute(t, c)
+	require.Equal(t, int64(3), route.Generation)
+	markRouteAccepted(route)
+	statusWrite = true
+	require.NoError(t, c.Update(ctx, route))
+	statusWrite = false
+
+	_, err = reconcileTenant(t, r, "alpha")
+	require.NoError(t, err)
+	requireCondition(t, getTenant(t, c, "alpha"), tenancyv1alpha1.ConditionRouteReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
 }
 
 // An invalid Gateway reference is a configuration error, not an API call.

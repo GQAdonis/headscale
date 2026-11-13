@@ -45,14 +45,16 @@ type preAuthDecision struct {
 //     verify);
 //  2. the instance does not know the ID (deleted, or its database was
 //     replaced): mint;
-//  3. the key has expired: mint;
-//  4. otherwise keep it, including when it has been used.
+//  3. the key has been used: keep it, even once it has expired;
+//  4. the key expired unused: mint (one new key per expiry);
+//  5. otherwise keep it.
 //
 // A used key is not replaced: the key is single-use by design, the spec
 // requires reconciles (including after an operator restart) to create no
 // additional pre-auth keys, and further clients get keys minted with the
-// tenant's admin key. Expiry is replaced so a Ready tenant always holds a
-// key that can still join a first node. A failed listing is an error and
+// tenant's admin key. An expired unused key is replaced (operator decision
+// 2026-11-11) so a Ready tenant that has not joined a node yet always holds
+// a key that can still join one. A failed listing is an error and
 // never triggers a mint.
 func (r *TenantReconciler) decidePreAuthKey(ctx context.Context, api *headscaleapi.Client, secret *corev1.Secret) (preAuthDecision, error) {
 	if secret == nil {
@@ -70,10 +72,13 @@ func (r *TenantReconciler) decidePreAuthKey(ctx context.Context, api *headscalea
 		return preAuthDecision{}, err
 	case !found:
 		return preAuthDecision{mint: true, reason: "the instance no longer knows the stored pre-auth key"}, nil
-	case key.Expired(r.now()):
-		return preAuthDecision{mint: true, reason: "the stored pre-auth key has expired"}, nil
+	// Used is checked before Expired: a consumed key stays past its expiry
+	// (spec "Idempotent reconcile"); only an expired unused key is
+	// replaced, once per expiry.
 	case key.Used:
 		return preAuthDecision{reason: "the stored single-use pre-auth key has been used; mint more with the admin key"}, nil
+	case key.Expired(r.now()):
+		return preAuthDecision{mint: true, reason: "the stored pre-auth key expired unused"}, nil
 	}
 
 	return preAuthDecision{reason: preAuthKeyValid}, nil

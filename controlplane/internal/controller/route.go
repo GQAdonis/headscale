@@ -20,6 +20,19 @@ import (
 // checks for it at start to decide whether to watch HTTPRoutes.
 var HTTPRouteGroupKind = schema.GroupKind{Group: gatewayv1.GroupName, Kind: "HTTPRoute"}
 
+// DefaultGatewayControllerName is the controllerName Envoy Gateway's
+// default GatewayClass controller writes into route parent status. Only
+// status written under the expected controllerName counts as acceptance:
+// another controller reporting on the same parent reference must not make
+// a tenant Ready.
+//
+// The name is configured (TenantReconciler.GatewayControllerName,
+// --gateway-controller-name) rather than derived from the Gateway's
+// GatewayClass: deriving it would need cluster-wide read access to
+// GatewayClasses and Gateways the operator does not otherwise own, and a
+// GatewayClass edit would silently change which status the operator trusts.
+const DefaultGatewayControllerName = "gateway.envoyproxy.io/gatewayclass-controller"
+
 // maxGatewayMessage bounds the Gateway controller's condition message
 // copied into the tenant's RouteReady message.
 const maxGatewayMessage = 256
@@ -32,6 +45,16 @@ func (r *TenantReconciler) gatewayRef() workload.GatewayRef {
 	}
 
 	return r.RouteGateway
+}
+
+// gatewayControllerName is the controllerName whose route status counts;
+// empty GatewayControllerName means DefaultGatewayControllerName.
+func (r *TenantReconciler) gatewayControllerName() gatewayv1.GatewayController {
+	if r.GatewayControllerName == "" {
+		return DefaultGatewayControllerName
+	}
+
+	return gatewayv1.GatewayController(r.GatewayControllerName)
 }
 
 // isMissingAPI reports errors meaning the Gateway API is not served: the
@@ -98,14 +121,19 @@ func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alp
 }
 
 // routeAcceptance turns the Gateway controller's report on our parent
-// reference into the stage result.
+// reference into the stage result. Only conditions written by the expected
+// controller for the route's current generation count: after a spec update
+// the previous generation's Accepted=True is still in status until the
+// Gateway re-evaluates, and must not make the tenant Ready.
 func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw workload.GatewayRef, hostname string) stageResult {
-	parent := findParentStatus(route.Status.Parents, gw)
+	controllerName := r.gatewayControllerName()
+
+	parent := findParentStatus(route.Status.Parents, gw, controllerName)
 	if parent == nil {
 		return stageResult{
 			reason: tenancyv1alpha1.ReasonRouteProgressing,
-			message: fmt.Sprintf("HTTPRoute %s/%s for %s is waiting for Gateway %s to report on it",
-				route.Namespace, route.Name, hostname, gw),
+			message: fmt.Sprintf("HTTPRoute %s/%s for %s is waiting for Gateway %s (controller %s) to report on it",
+				route.Namespace, route.Name, hostname, gw, controllerName),
 			requeueAfter: instanceProgressRequeue,
 		}
 	}
@@ -119,6 +147,13 @@ func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw worklo
 				reason: tenancyv1alpha1.ReasonRouteProgressing,
 				message: fmt.Sprintf("HTTPRoute %s/%s: Gateway %s has not reported %s yet",
 					route.Namespace, route.Name, gw, condType),
+				requeueAfter: instanceProgressRequeue,
+			}
+		case cond.ObservedGeneration != route.Generation:
+			return stageResult{
+				reason: tenancyv1alpha1.ReasonRouteProgressing,
+				message: fmt.Sprintf("HTTPRoute %s/%s: Gateway %s has not reported %s for generation %d yet (last observed %d)",
+					route.Namespace, route.Name, gw, condType, route.Generation, cond.ObservedGeneration),
 				requeueAfter: instanceProgressRequeue,
 			}
 		case cond.Status != metav1.ConditionTrue:
@@ -139,10 +174,16 @@ func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw worklo
 	return succeeded(msg)
 }
 
-// findParentStatus returns the status the Gateway controller wrote for our
-// parent reference, matching namespace, name and listener.
-func findParentStatus(parents []gatewayv1.RouteParentStatus, gw workload.GatewayRef) *gatewayv1.RouteParentStatus {
+// findParentStatus returns the status the expected Gateway controller
+// wrote for our parent reference, matching controller name, namespace, name
+// and listener. Entries written by other controllers for the same parent
+// are ignored.
+func findParentStatus(parents []gatewayv1.RouteParentStatus, gw workload.GatewayRef, controllerName gatewayv1.GatewayController) *gatewayv1.RouteParentStatus {
 	for i := range parents {
+		if parents[i].ControllerName != controllerName {
+			continue
+		}
+
 		ref := parents[i].ParentRef
 
 		if string(ref.Name) != gw.Name {

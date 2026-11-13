@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"regexp"
 )
@@ -125,13 +126,20 @@ func KeyPrefix(nodeKey string) string {
 // exactly: encoding/json matches field names case-insensitively, so a body
 // such as {"allow":true} would otherwise decode as an admit even though it
 // is not the admit-client response headscale emits. Anything that is not
-// precisely {"Allow": <bool>} is malformed and the caller fails closed.
+// precisely one {"Allow": <bool>} value is malformed and the caller fails closed.
 func parseResponse(body []byte) (bool, error) {
 	var fields map[string]json.RawMessage
 
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(&fields); err != nil {
 		return false, fmt.Errorf("decode tenant response: %w", err)
+	}
+
+	// Exactly one JSON value: a second Decode must hit EOF. Trailing data
+	// (another object, garbage) is malformed, so the caller fails closed
+	// instead of acting on the first value.
+	if err := dec.Decode(&json.RawMessage{}); !errors.Is(err, io.EOF) {
+		return false, errors.New("tenant response has trailing data after the JSON value")
 	}
 
 	raw, ok := fields["Allow"]

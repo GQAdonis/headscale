@@ -146,6 +146,7 @@ type instanceOptions struct {
 	gatewayPodSelector          string
 	gatewayRef                  string
 	gatewayListener             string
+	gatewayControllerName       string
 	postgresNamespace           string
 	postgresPodSelector         string
 	dnsNamespace                string
@@ -185,6 +186,8 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 		"Shared Gateway (<namespace>/<name>) tenant HTTPRoutes attach to.")
 	fs.StringVar(&o.gatewayListener, "gateway-listener", workload.DefaultGatewayListener,
 		"Listener (sectionName) of --gateway serving *.<base-domain> over HTTPS.")
+	fs.StringVar(&o.gatewayControllerName, "gateway-controller-name", controller.DefaultGatewayControllerName,
+		"controllerName of the GatewayClass serving --gateway; only HTTPRoute status written by this controller counts as acceptance.")
 	fs.StringVar(&o.postgresNamespace, "postgres-namespace", "controlplane-postgres",
 		"Namespace of the tenant Postgres server tenant instances may reach on 5432.")
 	fs.StringVar(&o.postgresPodSelector, "postgres-pod-selector", "app.kubernetes.io/name=postgres",
@@ -222,7 +225,8 @@ func selector(flagName, value string) (map[string]string, error) {
 	return set, nil
 }
 
-// routeGateway validates --gateway and --gateway-listener.
+// routeGateway validates --gateway, --gateway-listener and
+// --gateway-controller-name.
 func (o instanceOptions) routeGateway() (workload.GatewayRef, error) {
 	namespace, name, found := strings.Cut(o.gatewayRef, "/")
 	if !found {
@@ -232,6 +236,13 @@ func (o instanceOptions) routeGateway() (workload.GatewayRef, error) {
 	ref := workload.GatewayRef{Namespace: namespace, Name: name, Listener: o.gatewayListener}
 	if err := ref.Validate(); err != nil {
 		return workload.GatewayRef{}, fmt.Errorf("--gateway/--gateway-listener: %w", err)
+	}
+
+	// Gateway API GatewayController: <domain>/<path>. An empty value would
+	// silently fall back to the default controller name.
+	domain, path, found := strings.Cut(o.gatewayControllerName, "/")
+	if !found || domain == "" || path == "" {
+		return workload.GatewayRef{}, fmt.Errorf("--gateway-controller-name %q must be <domain>/<path>", o.gatewayControllerName)
 	}
 
 	return ref, nil
@@ -512,6 +523,7 @@ func start(opts options) error {
 		Instance:                instance,
 		Executor:                executor,
 		RouteGateway:            gateway,
+		GatewayControllerName:   opts.instance.gatewayControllerName,
 		WatchRoutes:             watchRoutes,
 		OperatorServiceAccount:  types.NamespacedName{Namespace: opts.namespace, Name: opts.serviceAccount},
 		TenantDBConnectionLimit: opts.tenantDBConnectionLimit,

@@ -443,6 +443,15 @@ func TestPreAuthKeyRotation(t *testing.T) {
 			mutate: func(_ *testing.T, _ client.Client, f *instanceFakes) { f.hs.MarkPreAuthKeysUsed(alphaNS) },
 		},
 		{
+			// Spec "Idempotent reconcile": consumed keys are kept even once
+			// past their expiry; only an expired unused key is replaced.
+			name: "used key kept after it expires",
+			mutate: func(_ *testing.T, _ client.Client, f *instanceFakes) {
+				f.hs.MarkPreAuthKeysUsed(alphaNS)
+				f.hs.ExpirePreAuthKeys(alphaNS)
+			},
+		},
+		{
 			name:     "expired key replaced",
 			mutate:   func(_ *testing.T, _ client.Client, f *instanceFakes) { f.hs.ExpirePreAuthKeys(alphaNS) },
 			wantMint: true,

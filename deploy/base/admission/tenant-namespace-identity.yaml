@@ -8,6 +8,13 @@
 # the namespace named after the tenant:
 #   1. nobody but the operator ServiceAccount may add, change or remove
 #      either value (on create or update);
+#   1b. once set, neither value may be changed or removed on update, not even
+#      by the operator (final review, deploy-base). Otherwise a compromised
+#      operator could drop the tenant label, create a LoadBalancer, NodePort,
+#      ExternalName or externalIPs Service while tenant-service-type (which
+#      selects namespaces by that label) no longer matches, and restore the
+#      label afterwards. ensureNamespace never rewrites them: it creates the
+#      namespace with both or refuses it as NamespaceConflict;
 #   2. a tenant label <t> is allowed only on namespace tenant-<t>, whoever
 #      writes it (the operator cannot be tricked into labelling tenant-bravo
 #      for alpha);
@@ -64,6 +71,14 @@ spec:
   validations:
     - expression: "variables.isOperator || (variables.newT == variables.oldT && variables.newUID == variables.oldUID)"
       message: "only the controlplane operator may set or change the tenancy.know-me.tools/tenant label or tenant-uid annotation"
+      reason: Forbidden
+    # Rule 1b: on UPDATE an already-set label or UID is immutable for
+    # everyone, the operator included (rule 1 already fixes them for others).
+    - expression: >-
+        oldObject == null ||
+        ((variables.oldT == '' || variables.newT == variables.oldT) &&
+        (variables.oldUID == '' || variables.newUID == variables.oldUID))
+      message: "an already-set tenancy.know-me.tools/tenant label or tenant-uid annotation cannot be changed or removed"
       reason: Forbidden
     - expression: "variables.newT == '' || object.metadata.name == 'tenant-' + variables.newT"
       messageExpression: "'the tenancy.know-me.tools/tenant label ' + variables.newT + ' is only allowed on namespace tenant-' + variables.newT"

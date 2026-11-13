@@ -349,6 +349,38 @@ func TestNamespaceIdentityPolicy(t *testing.T) {
 			"must keep pod-security.kubernetes.io/enforce=restricted")
 	})
 
+	// Final review (deploy-base): on an existing tenant namespace even the
+	// operator may not remove or change the tenant label or UID; dropping
+	// the label would take the namespace out of tenant-service-type's
+	// selector while the operator still holds Service writes there.
+	t.Run("operator removes or changes the tenant label or uid", func(t *testing.T) {
+		ns := &corev1.Namespace{}
+		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-nsid"}, ns))
+
+		for name, mutate := range map[string]func(*corev1.Namespace){
+			"remove label": func(n *corev1.Namespace) { delete(n.Labels, tenancyv1alpha1.LabelTenant) },
+			"change label": func(n *corev1.Namespace) { n.Labels[tenancyv1alpha1.LabelTenant] = "other" },
+			"remove uid":   func(n *corev1.Namespace) { delete(n.Annotations, tenancyv1alpha1.AnnotationTenantUID) },
+			"change uid": func(n *corev1.Namespace) {
+				n.Annotations[tenancyv1alpha1.AnnotationTenantUID] = string(testTenantUID("other"))
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				changed := ns.DeepCopy()
+				mutate(changed)
+				// Sent as a merge patch, the only namespace write the
+				// operator holds (review 6.4 B1).
+				requireDenied(t, s.operator.Patch(ctx, changed, client.MergeFrom(ns), client.DryRunAll),
+					"cannot be changed or removed")
+			})
+		}
+
+		same := ns.DeepCopy()
+		same.Labels["team"] = "operator-keeps-identity"
+		require.NoError(t, s.operator.Patch(ctx, same, client.MergeFrom(ns), client.DryRunAll),
+			"a patch keeping the label and uid is allowed")
+	})
+
 	t.Run("non-operator changes the uid or removes the label", func(t *testing.T) {
 		ns := &corev1.Namespace{}
 		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-nsid"}, ns))

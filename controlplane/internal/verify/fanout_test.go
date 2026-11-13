@@ -285,3 +285,42 @@ func TestConfigValidate(t *testing.T) {
 		})
 	}
 }
+
+// Spec "Admit plus timeout": an admit already buffered when the overall
+// deadline fires still wins. Both select cases are ready on every
+// iteration (the context is cancelled before collect runs and the admit is
+// already in the channel), so without draining the buffer first the
+// timeout branch would win about half of the iterations.
+func TestCollect_BufferedAdmitWinsOverDeadline(t *testing.T) {
+	f, m := newTestFanout(t, &staticLister{}, fastConfig())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	const iterations = 200
+	for range iterations {
+		results := make(chan tenantResult, 3)
+		results <- tenantResult{tenant: "slow", outcome: OutcomeTimeout}
+		results <- tenantResult{tenant: "alpha", outcome: OutcomeAdmit}
+
+		d := f.collect(ctx, Request{NodeKey: testKey(20)}, results, 3)
+		require.Equal(t, Decision{Allow: true, Reason: ReasonTenantAdmit}, d)
+	}
+
+	require.InDelta(t, iterations, counter(m.TenantAdmits, "alpha"), 0)
+}
+
+// When nothing buffered admits, the deadline still fails closed and the
+// unanswered tenants count as timeouts.
+func TestCollect_DeadlineWithoutBufferedAdmitFailsClosed(t *testing.T) {
+	f, _ := newTestFanout(t, &staticLister{}, fastConfig())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	results := make(chan tenantResult, 3)
+	results <- tenantResult{tenant: "bravo", outcome: OutcomeDeny}
+
+	d := f.collect(ctx, Request{NodeKey: testKey(21)}, results, 3)
+	require.Equal(t, Decision{Reason: ReasonFailClosed, FailReason: OutcomeTimeout}, d)
+}

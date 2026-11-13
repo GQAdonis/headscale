@@ -334,40 +334,83 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 		}
 	}()
 
-	var received, denies int
+	return f.collect(ctx, req, results, len(targets))
+}
 
-	failures := map[string]int{}
+// collect receives up to total results and applies the decision table. When
+// ctx ends first, results already buffered are drained without blocking
+// before the remaining tenants are charged as timeouts: an admit that
+// arrived before the deadline wins even when select would otherwise pick
+// ctx.Done (Go chooses pseudo-randomly between ready cases).
+func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenantResult, total int) Decision {
+	tally := resultTally{failures: map[string]int{}}
 
-	for received < len(targets) {
+	for tally.received < total {
 		select {
 		case res := <-results:
-			received++
-
-			f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()
-
-			switch res.outcome {
-			case OutcomeAdmit:
-				f.recordAdmit(res.tenant, req)
-
+			if f.tallyResult(&tally, res, req) {
 				return Decision{Allow: true, Reason: ReasonTenantAdmit}
-			case OutcomeDeny:
-				denies++
-			default:
-				failures[res.outcome]++
 			}
 		case <-ctx.Done():
 			// The overall deadline (or the derper hanging up) ends the
-			// decision; tenants that have not answered count as timeouts.
-			failures[OutcomeTimeout] += len(targets) - received
-			received = len(targets)
+			// decision. Take what has already arrived, then count tenants
+			// that have not answered as timeouts.
+			if f.drainBuffered(&tally, results, req, total) {
+				return Decision{Allow: true, Reason: ReasonTenantAdmit}
+			}
+
+			tally.failures[OutcomeTimeout] += total - tally.received
+			tally.received = total
 		}
 	}
 
-	if len(failures) > 0 {
-		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(failures)}
+	if len(tally.failures) > 0 {
+		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(tally.failures)}
 	}
 
 	return Decision{Reason: ReasonAllDeny}
+}
+
+// resultTally accumulates the answers received so far.
+type resultTally struct {
+	received int
+	failures map[string]int
+}
+
+// drainBuffered takes every result already buffered in results without
+// blocking; it reports whether one of them admits.
+func (f *Fanout) drainBuffered(tally *resultTally, results <-chan tenantResult, req Request, total int) bool {
+	for tally.received < total {
+		select {
+		case res := <-results:
+			if f.tallyResult(tally, res, req) {
+				return true
+			}
+		default:
+			return false
+		}
+	}
+
+	return false
+}
+
+// tallyResult records one answer; it reports whether the answer admits.
+func (f *Fanout) tallyResult(tally *resultTally, res tenantResult, req Request) bool {
+	tally.received++
+
+	f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()
+
+	switch res.outcome {
+	case OutcomeAdmit:
+		f.recordAdmit(res.tenant, req)
+
+		return true
+	case OutcomeDeny:
+	default:
+		tally.failures[res.outcome]++
+	}
+
+	return false
 }
 
 // tenantResult is one tenant's answer.

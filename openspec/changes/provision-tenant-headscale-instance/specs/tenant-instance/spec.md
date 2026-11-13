@@ -62,11 +62,19 @@ Using the tenant's admin key and `/api/v1`, the system SHALL ensure a tenant use
 - **THEN** a pre-auth key Secret exists in `tenant-<name>`, `status.preAuthKeySecret` names it, and a tailscale client can join `https://<t>.know-me.tools` with that key
 
 ### Requirement: Idempotent reconcile
-Reconciling an already-provisioned Tenant, including after an operator restart, MUST NOT create additional users, pre-auth keys, API keys or Secrets.
+Reconciling an already-provisioned Tenant, including after an operator restart, MUST NOT create additional users, pre-auth keys, API keys or Secrets, except (operator decision 2026-11-11) that a pre-auth key which expired unused SHALL be replaced by one new key per expiry in the existing Secret. A used pre-auth key MUST be kept. Admin key replacement follows "Admin API key bootstrap".
 
 #### Scenario: Operator restart
 - **WHEN** the operator restarts and reconciles a Ready Tenant
 - **THEN** the tenant's user, pre-auth key Secret and admin key are unchanged and no new key is created
+
+#### Scenario: Expired unused pre-auth key replaced
+- **WHEN** a Ready Tenant's stored pre-auth key expires without having been used and the Tenant is reconciled repeatedly
+- **THEN** exactly one new single-use pre-auth key is created and written to the existing pre-auth key Secret, the user is not recreated, no other key or Secret is created, and later reconciles before the new key expires create no further key
+
+#### Scenario: Consumed pre-auth key kept
+- **WHEN** a Ready Tenant's stored pre-auth key has been used to register a node, including after that key's expiry time has passed
+- **THEN** reconciling the Tenant keeps the stored key and creates no new pre-auth key
 
 ### Requirement: Secrets are never exposed
 The system MUST NOT write API keys, pre-auth keys or database passwords to Tenant status, Kubernetes events or operator logs; status SHALL reference Secrets by name only.

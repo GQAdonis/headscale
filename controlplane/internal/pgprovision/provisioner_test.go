@@ -94,8 +94,15 @@ type fakeConn struct {
 	reserved       int
 	tenantRoles    int
 
+	// lockErr is returned by the capacity advisory lock statement.
+	lockErr error
+	// onRoleLookup runs before each role lookup is answered.
+	onRoleLookup func()
+
 	execs []string
 	args  [][]any
+	// stmts records every statement and query, in order.
+	stmts []string
 }
 
 func newFakeConn() *fakeConn {
@@ -109,8 +116,11 @@ func (f *fakeConn) dialer() dialFunc {
 func (f *fakeConn) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.execs = append(f.execs, sql)
 	f.args = append(f.args, args)
+	f.stmts = append(f.stmts, sql)
 
 	switch {
+	case sql == capacityLockSQL && f.lockErr != nil:
+		return pgconn.CommandTag{}, f.lockErr
 	case strings.HasPrefix(sql, "CREATE ROLE"):
 		f.roleExists = true
 		f.tenantRoles++
@@ -127,6 +137,8 @@ func (f *fakeConn) Exec(_ context.Context, sql string, args ...any) (pgconn.Comm
 }
 
 func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	f.stmts = append(f.stmts, sql)
+
 	switch {
 	case strings.Contains(sql, "current_setting"):
 		return fakeRow{vals: []any{f.maxConnections, f.reserved, f.tenantRoles}}
@@ -137,6 +149,10 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 
 		return fakeRow{vals: []any{f.dbOwner, f.dbComment}}
 	case strings.Contains(sql, "pg_roles WHERE rolname = $1"):
+		if f.onRoleLookup != nil {
+			f.onRoleLookup()
+		}
+
 		if !f.roleExists {
 			return fakeRow{err: pgx.ErrNoRows}
 		}
@@ -389,4 +405,119 @@ func TestEnsure_AcceptsSameUID(t *testing.T) {
 	fc.execs = nil
 	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
 	require.False(t, fc.executed("COMMENT ON ROLE"), "an existing role stamp is not rewritten")
+}
+
+// stmtKind classifies a recorded statement for order assertions.
+func stmtKind(sql string) string {
+	switch {
+	case sql == capacityLockSQL:
+		return "LOCK"
+	case strings.Contains(sql, "current_setting('max_connections')"):
+		return "COUNT"
+	case strings.Contains(sql, "pg_roles WHERE rolname = $1"):
+		return "ROLE?"
+	case strings.Contains(sql, "pg_database"):
+		return "DB?"
+	}
+
+	fields := strings.Fields(sql)
+	if len(fields) >= 2 && (fields[0] == "CREATE" || fields[0] == "COMMENT" || fields[0] == "ALTER") {
+		if fields[0] == "COMMENT" {
+			return "COMMENT ON " + fields[2]
+		}
+
+		return fields[0] + " " + fields[1]
+	}
+
+	return fields[0]
+}
+
+// kindsBetween returns the statement kinds from the first BEGIN through the
+// first COMMIT or ROLLBACK.
+func kindsBetween(stmts []string) []string {
+	var out []string
+
+	started := false
+
+	for _, sql := range stmts {
+		k := stmtKind(sql)
+		if k == "BEGIN" {
+			started = true
+		}
+
+		if !started {
+			continue
+		}
+
+		out = append(out, k)
+
+		if k == "COMMIT" || k == "ROLLBACK" {
+			break
+		}
+	}
+
+	return out
+}
+
+// Final review (pgprovision): the capacity count and CREATE ROLE run in one
+// transaction under the server-wide advisory lock, in this order, so
+// concurrent provisioners cannot jointly exceed the connection budget.
+func TestEnsure_CapacityCheckSerializedUnderAdvisoryLock(t *testing.T) {
+	fc := newFakeConn()
+	p := newTestProvisioner(t, fc.dialer())
+
+	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
+	require.Equal(t,
+		[]string{"BEGIN", "LOCK", "ROLE?", "COUNT", "CREATE ROLE", "COMMENT ON ROLE", "COMMIT"},
+		kindsBetween(fc.stmts), fc.stmts)
+	require.Contains(t, capacityLockSQL, "pg_advisory_xact_lock(pg_catalog.hashtext('tenancy.know-me.tools/capacity'))")
+}
+
+// Over budget, the refusal happens under the lock and rolls back.
+func TestEnsure_CapacityRefusalRollsBackUnderLock(t *testing.T) {
+	fc := newFakeConn()
+	fc.maxConnections, fc.reserved, fc.tenantRoles = 100, 3, 11
+	p := newTestProvisioner(t, fc.dialer())
+
+	err := p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID)
+	require.ErrorIs(t, err, ErrCapacity)
+	require.Equal(t, []string{"BEGIN", "LOCK", "ROLE?", "COUNT", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
+}
+
+// A lock wait beyond lock_timeout is a transient error: nothing is
+// created, the transaction is rolled back, and it is not one of the
+// permanent refusals.
+func TestEnsure_CapacityLockTimeoutIsTransient(t *testing.T) {
+	fc := newFakeConn()
+	fc.lockErr = &pgconn.PgError{Code: sqlStateLockNotAvailable, Message: "canceling statement due to lock timeout"}
+	p := newTestProvisioner(t, fc.dialer())
+
+	err := p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID)
+	require.ErrorIs(t, err, ErrCapacityLockBusy)
+	require.NotErrorIs(t, err, ErrCapacity)
+	require.False(t, fc.touchedRole())
+	require.Equal(t, []string{"BEGIN", "LOCK", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
+}
+
+// A role another creator made while we waited for the lock is not counted
+// against us: the transaction is abandoned and the role's stamp checked.
+func TestEnsure_RoleCreatedWhileWaitingForLock(t *testing.T) {
+	fc := newFakeConn()
+	p := newTestProvisioner(t, fc.dialer())
+
+	// Ensure looks the role up (absent), then the competing creator
+	// commits it before our lock is granted.
+	lookups := 0
+	fc.onRoleLookup = func() {
+		lookups++
+		if lookups == 2 {
+			fc.roleExists, fc.roleConnLimit, fc.roleComment = true, DefaultConnectionLimit, OwnerComment(testOwnerUID)
+			fc.tenantRoles = 11 // would fail the capacity check if counted
+			fc.maxConnections = 100
+		}
+	}
+
+	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
+	require.Equal(t, []string{"BEGIN", "LOCK", "ROLE?", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
+	require.False(t, fc.executed("CREATE ROLE"))
 }

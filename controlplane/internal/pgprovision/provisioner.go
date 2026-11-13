@@ -19,7 +19,19 @@ const roleAttributes = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION 
 const (
 	sqlStateDuplicateObject   = "42710" // CREATE ROLE raced with another creator
 	sqlStateDuplicateDatabase = "42P04" // CREATE DATABASE raced with another creator
+	sqlStateLockNotAvailable  = "55P03" // lock_timeout expired waiting for a lock
 )
+
+// capacityLockName names the server-wide advisory lock that serializes the
+// capacity check with role creation across every provisioner (operator
+// replicas included). pg_advisory_xact_lock takes the bigint key
+// hashtext(capacityLockName): a fixed value, the same on every server
+// and operator version, held until the creating transaction ends.
+const capacityLockName = "tenancy.know-me.tools/capacity"
+
+// capacityLockSQL acquires the capacity lock for the current transaction.
+// The wait is bounded by the connection's lock_timeout.
+const capacityLockSQL = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('" + capacityLockName + "'))"
 
 // closeTimeout bounds the graceful close of the admin connection.
 const closeTimeout = 5 * time.Second
@@ -232,10 +244,6 @@ type roleSpec struct {
 // validated integer formatted with %d, never user text.
 func ensureRole(ctx context.Context, c conn, role roleInfo, spec roleSpec) error {
 	if !role.exists {
-		if err := checkCapacity(ctx, c, spec.limit); err != nil {
-			return err
-		}
-
 		created, err := createStampedRole(ctx, c, spec)
 		if err != nil || created {
 			return err
@@ -279,10 +287,16 @@ func ensureRole(ctx context.Context, c conn, role roleInfo, spec roleSpec) error
 	return nil
 }
 
-// createStampedRole runs CREATE ROLE and COMMENT ON ROLE in one
-// transaction, so a role never exists without its owner stamp (NM1). It
-// reports created=false, err=nil when another creator won the race
-// (duplicate_object); the transaction is then rolled back.
+// createStampedRole creates the role in one transaction that, in order:
+// takes the server-wide capacity advisory lock, re-checks that the role
+// still does not exist, re-counts tenant roles against the connection
+// budget (ErrCapacity), runs CREATE ROLE and COMMENT ON ROLE, and commits.
+// The lock serializes count-then-create across operator replicas, so two
+// concurrent creators cannot both pass the check and jointly exceed the
+// budget (final review, pgprovision). A role never exists without its owner
+// stamp (NM1). It reports created=false, err=nil when another creator won
+// the race; the transaction is then rolled back. A lock wait that exceeds
+// lock_timeout returns ErrCapacityLockBusy, a transient error.
 func createStampedRole(ctx context.Context, c conn, spec roleSpec) (created bool, err error) {
 	if _, err := c.Exec(ctx, "BEGIN"); err != nil {
 		return false, fmt.Errorf("begin create role: %w", err)
@@ -293,11 +307,39 @@ func createStampedRole(ctx context.Context, c conn, spec roleSpec) (created bool
 			return
 		}
 
-		// A failed ROLLBACK leaves the connection unusable; the next
-		// statement on it fails and Ensure discards the connection, so the
-		// rollback error itself adds nothing.
-		_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+		// Bounded even when ctx is already cancelled. A failed ROLLBACK
+		// leaves the connection unusable; the next statement on it fails and
+		// Ensure discards the connection, so the rollback error itself adds
+		// nothing.
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+
+		_, _ = c.Exec(rollbackCtx, "ROLLBACK")
 	}()
+
+	if _, err := c.Exec(ctx, capacityLockSQL); err != nil {
+		if hasSQLState(err, sqlStateLockNotAvailable) {
+			return false, fmt.Errorf("%w: %w", ErrCapacityLockBusy, err)
+		}
+
+		return false, fmt.Errorf("acquire capacity lock: %w", err)
+	}
+
+	// Under the lock: a creator that held it before us may have created
+	// this very role; it is then counted below and must not be refused as
+	// over capacity. The caller re-checks its stamp.
+	role, err := lookupRole(ctx, c, spec.name)
+	if err != nil {
+		return false, err
+	}
+
+	if role.exists {
+		return false, nil
+	}
+
+	if err := checkCapacity(ctx, c, spec.limit); err != nil {
+		return false, err
+	}
 
 	_, err = c.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", spec.ident, roleAttributes, spec.limit),
 		queryExecModeSimple, spec.verifier)

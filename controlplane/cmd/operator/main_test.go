@@ -113,18 +113,28 @@ func TestRouteGatewayFlags(t *testing.T) {
 	require.Equal(t, workload.GatewayRef{Namespace: "envoy-gateway-system", Name: "tenants", Listener: "https"}, ref)
 
 	for _, tt := range []struct {
-		name     string
-		gateway  string
-		listener string
+		name       string
+		gateway    string
+		listener   string
+		controller string
 	}{
 		{name: "no namespace", gateway: "tenants", listener: "https"},
 		{name: "empty name", gateway: "envoy-gateway-system/", listener: "https"},
 		{name: "bad namespace", gateway: "Envoy/tenants", listener: "https"},
 		{name: "empty listener", gateway: "envoy-gateway-system/tenants", listener: ""},
+		{name: "empty controller name", gateway: "envoy-gateway-system/tenants", listener: "https", controller: "-"},
+		{name: "controller name without path", gateway: "envoy-gateway-system/tenants", listener: "https", controller: "example.com"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			o := defaultInstanceOptions(t)
 			o.gatewayRef, o.gatewayListener = tt.gateway, tt.listener
+			switch tt.controller {
+			case "":
+			case "-":
+				o.gatewayControllerName = ""
+			default:
+				o.gatewayControllerName = tt.controller
+			}
 
 			_, err := o.routeGateway()
 			require.Error(t, err)
