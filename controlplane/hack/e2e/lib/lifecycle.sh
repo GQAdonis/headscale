@@ -410,8 +410,12 @@ lc_verdict() {
 # SEC-9 Operator namespace deletion is confined (contract; L2 extended).
 
 restore_sec9() {
+	local rc=0
 	run_cmd -- kubectl --context "${KCTX}" delete namespace tenant-fake --ignore-not-found --wait=false
-	((RC == 0))
+	((RC == 0)) || rc=1
+	run_cmd -- kubectl --context "${KCTX}" delete namespace sec9-plain --ignore-not-found --wait=false
+	((RC == 0)) || rc=1
+	((rc == 0))
 }
 
 # dry_delete_as_operator NAMESPACE: server-side dry-run delete as the
@@ -434,11 +438,25 @@ sec9() {
 	[[ ${fp} == Fail && ${rule:-0} -ge 1 && ,${acts}, == *,Deny,* && ${mr} == absent ]] || ok=false
 	obs="policy tenant-namespace-identity failurePolicy=${fp:-?}, rules matching namespaces DELETE: ${rule:-?}; binding validationActions=[${acts}], matchResources ${mr:-?} (must be absent: nothing excluded); "
 
+	# default: Kubernetes' NamespaceLifecycle refuses deleting default before
+	# any admission policy runs, so only the refusal is required here; which
+	# component refused is recorded. The policy itself is proven on an
+	# ordinary non-tenant namespace (sec9-plain) below (contract amendment 2).
 	dry_delete_as_operator default
-	[[ ${RC} != 0 ]] && grep -q 'tenant-namespace-identity' "${ERR}" || ok=false
+	[[ ${RC} != 0 ]] || ok=false
 	obs="${obs}dry-run delete namespace default as the operator: exit ${RC} ($(head -c 240 "${ERR}" | tr '\n' ' ')); "
 
 	restore_push restore_sec9
+	run_cmd -- kubectl --context "${KCTX}" create namespace sec9-plain
+	v=${RC}
+	if ((v != 0)); then
+		ok=false
+		obs="${obs}creating non-tenant namespace sec9-plain failed (exit ${v}); "
+	else
+		dry_delete_as_operator sec9-plain
+		[[ ${RC} != 0 ]] && grep -q 'tenant-namespace-identity' "${ERR}" || ok=false
+		obs="${obs}dry-run delete of non-tenant namespace sec9-plain as the operator: exit ${RC} ($(head -c 240 "${ERR}" | tr '\n' ' ')); "
+	fi
 	run_cmd -- kubectl --context "${KCTX}" create namespace tenant-fake
 	v=${RC}
 	dry_delete_as_operator tenant-fake
@@ -451,7 +469,7 @@ sec9() {
 	fi
 	if restore_sec9; then restore_pop restore_sec9; fi
 	part SEC-9 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"policy tenant-namespace-identity has failurePolicy Fail and matches namespace DELETE; its binding exists with validationActions Deny and no matchResources; kubectl delete namespace default and unlabelled tenant-fake --dry-run=server --as ${SA_OPERATOR} are both refused by tenant-namespace-identity" \
+		"policy tenant-namespace-identity has failurePolicy Fail and matches namespace DELETE; its binding exists with validationActions Deny and no matchResources; kubectl delete namespace --dry-run=server --as ${SA_OPERATOR}: default is refused (by Kubernetes namespace protection or the policy), and non-tenant sec9-plain and unlabelled tenant-fake are both refused by tenant-namespace-identity" \
 		"${obs}"
 
 	SECTION=SEC-9.negativeControl

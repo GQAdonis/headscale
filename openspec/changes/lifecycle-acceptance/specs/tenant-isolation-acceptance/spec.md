@@ -121,8 +121,8 @@ A leader change during a purge SHALL resume the purge and release the prefixes e
 The operator ServiceAccount MUST be able to delete only labelled `tenant-*` namespaces.
 
 #### Scenario: Oracle
-- **WHEN** `kubectl delete namespace default --dry-run=server --as=system:serviceaccount:controlplane-system:controlplane-operator` is run, and the same for an unlabelled namespace `tenant-fake`
-- **THEN** both are refused by policy `tenant-namespace-identity`, which has `failurePolicy: Fail` and a binding that exists and covers DELETE
+- **WHEN** `kubectl delete namespace <ns> --dry-run=server --as=system:serviceaccount:controlplane-system:controlplane-operator` is run for `default`, a non-tenant namespace `sec9-plain` and an unlabelled namespace `tenant-fake`
+- **THEN** all three are refused; `sec9-plain` and `tenant-fake` are refused by policy `tenant-namespace-identity`, which has `failurePolicy: Fail` and a binding that exists and covers DELETE (Kubernetes protects `default` before admission)
 
 #### Scenario: Negative control
 - **WHEN** the same dry-run targets the labelled namespace `tenant-alpha`
