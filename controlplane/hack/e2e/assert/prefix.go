@@ -65,9 +65,7 @@ func runPrefix(args []string, _ io.Reader, stdout io.Writer) error {
 			return fmt.Errorf("%w: %s is not within %s", errViolated, i, o)
 		}
 
-		fmt.Fprintf(stdout, "prefix: ok, %s within %s\n", i, o)
-
-		return nil
+		return writeResult(stdout, "prefix: ok, %s within %s\n", i, o)
 	case *unassigned != "":
 		p, err := netip.ParsePrefix(*unassigned)
 		if err != nil {
@@ -90,9 +88,7 @@ func runPrefix(args []string, _ io.Reader, stdout io.Writer) error {
 			return err
 		}
 
-		fmt.Fprintln(stdout, a)
-
-		return nil
+		return writeResult(stdout, "%v\n", a)
 	default:
 		return fmt.Errorf("give -outer and -inner, or -unassigned")
 	}

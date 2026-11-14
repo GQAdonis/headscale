@@ -45,10 +45,10 @@ func logCapture() (context.Context, *bytes.Buffer) {
 	return logf.IntoContext(context.Background(), logger), &logs
 }
 
-func reconcileCtx(t *testing.T, ctx context.Context, r *TenantReconciler, name string) (ctrl.Result, error) {
+func reconcileAlpha(ctx context.Context, t *testing.T, r *TenantReconciler) (ctrl.Result, error) {
 	t.Helper()
 
-	return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+	return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "alpha"}})
 }
 
 func newWiredReconciler(t *testing.T, c client.Client, f *instanceFakes) *TenantReconciler {
@@ -95,7 +95,7 @@ func TestInstanceFirstBootstrap(t *testing.T) {
 	f := newInstanceFakes(t)
 	r := newWiredReconciler(t, c, f)
 
-	res, err := reconcileCtx(t, ctx, r, "alpha")
+	res, err := reconcileAlpha(ctx, t, r)
 	require.NoError(t, err)
 	require.Zero(t, res.RequeueAfter)
 
@@ -296,13 +296,13 @@ func TestAdminKeyReMintedOn401(t *testing.T) {
 	f := newInstanceFakes(t)
 	r := newWiredReconciler(t, c, f)
 
-	_, err := reconcileCtx(t, ctx, r, "alpha")
+	_, err := reconcileAlpha(ctx, t, r)
 	require.NoError(t, err)
 
 	oldKey := string(getSecret(t, c, AdminKeySecretName).Data[AdminKeySecretKey])
 	f.hs.RevokeAPIKeys(alphaNS)
 
-	_, err = reconcileCtx(t, ctx, r, "alpha")
+	_, err = reconcileAlpha(ctx, t, r)
 	require.NoError(t, err)
 
 	newKey := string(getSecret(t, c, AdminKeySecretName).Data[AdminKeySecretKey])
@@ -364,7 +364,7 @@ func TestAdminKeyUnparseableOutputNotExposed(t *testing.T) {
 	f.exec.stdout = []byte("Error: secret-looking-output-0123456789\n")
 	r := newWiredReconciler(t, c, f)
 
-	res, err := reconcileCtx(t, ctx, r, "alpha")
+	res, err := reconcileAlpha(ctx, t, r)
 	require.NoError(t, err)
 	require.Equal(t, permanentFailureRequeue, res.RequeueAfter)
 

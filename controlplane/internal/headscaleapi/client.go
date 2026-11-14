@@ -214,7 +214,7 @@ func (c *Client) Ready(ctx context.Context) error {
 	if err != nil {
 		return transportError(op, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	_, _ = io.Copy(io.Discard, resp.Body) // bounded by limitBodyTransport
 

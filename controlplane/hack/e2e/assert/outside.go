@@ -71,7 +71,5 @@ func runOutside(args []string, _ io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("%w: %s overlap %s", errViolated, strings.Join(overlapping, ","), outer)
 	}
 
-	fmt.Fprintf(stdout, "outside: ok, %d prefixes outside %s\n", len(items), outer)
-
-	return nil
+	return writeResult(stdout, "outside: ok, %d prefixes outside %s\n", len(items), outer)
 }

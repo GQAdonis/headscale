@@ -321,7 +321,7 @@ func (p *Provisioner) dropRole(ctx context.Context, c conn, name, ident string) 
 	for _, database := range databases {
 		if database.allowsConnect {
 			if err := p.dropOwnedIn(ctx, database.name, ident); err != nil {
-				return reconnected, err
+				return reopened, err
 			}
 
 			continue

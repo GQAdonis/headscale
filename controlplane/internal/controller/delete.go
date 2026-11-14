@@ -273,11 +273,19 @@ func (r *TenantReconciler) ownedNamespace(ctx context.Context, tenant *tenancyv1
 // again.
 func (r *TenantReconciler) quiesce(ctx context.Context, tenant *tenancyv1alpha1.Tenant) error {
 	if naming.Validate(tenant.Name) != nil {
-		return nil
+		return nil //nolint:nilerr // an invalid name was never provisioned: nothing to quiesce.
 	}
 
 	ns, found, owned, err := r.ownedNamespace(ctx, tenant)
 	if err != nil || !found || !owned || !ns.DeletionTimestamp.IsZero() {
+		return err
+	}
+
+	// The quiesce writes below run under the tenant RoleBinding. It can be
+	// missing (a crash between namespace creation and binding, or an admin
+	// removed it), so restore it first, exactly as the create path does.
+	// Only reached for a namespace this Tenant owns that is not terminating.
+	if err := r.ensureQuiesceRBAC(ctx, ns.Name, tenant); err != nil {
 		return err
 	}
 
@@ -296,6 +304,21 @@ func (r *TenantReconciler) quiesce(ctx context.Context, tenant *tenancyv1alpha1.
 	}
 
 	return nil
+}
+
+// ensureQuiesceRBAC re-ensures the tenant RoleBinding before quiesce and
+// turns a failed stage into an error naming the binding.
+func (r *TenantReconciler) ensureQuiesceRBAC(ctx context.Context, namespace string, tenant *tenancyv1alpha1.Tenant) error {
+	_, res := r.ensureTenantRBAC(ctx, namespace, tenant)
+	if res.ok {
+		return nil
+	}
+
+	if res.err != nil {
+		return fmt.Errorf("ensure RoleBinding %s/%s before quiesce: %w", namespace, OperatorRoleBindingName, res.err)
+	}
+
+	return fmt.Errorf("ensure RoleBinding %s/%s before quiesce: %s", namespace, OperatorRoleBindingName, res.message)
 }
 
 // scaleDeploymentToZero sets the tenant Deployment in namespace to 0
@@ -695,9 +718,9 @@ func (r *TenantReconciler) recordSkip(ctx context.Context, tenant *tenancyv1alph
 // recordEvent writes a core Event about the Tenant into the operator's own
 // namespace, where its Role already grants events create. A cluster-scoped
 // object's events would otherwise go to namespace default, which would need
-// cluster-wide event access. `kubectl describe tenant` and
+// cluster-wide event access.
 // `kubectl get events -A --field-selector involvedObject.name=<tenant>`
-// find it there. Failure to write an event is logged, never fatal.
+// finds it there. Failure to write an event is logged, never fatal.
 func (r *TenantReconciler) recordEvent(ctx context.Context, tenant *tenancyv1alpha1.Tenant, eventType, reason, message string) {
 	now := metav1.NewTime(r.now())
 	event := &corev1.Event{
@@ -706,9 +729,14 @@ func (r *TenantReconciler) recordEvent(ctx context.Context, tenant *tenancyv1alp
 			GenerateName: tenant.Name + ".",
 			Namespace:    r.operatorServiceAccount().Namespace,
 		},
+		// The API server refuses a core/v1 Event (no eventTime) whose
+		// involvedObject.namespace differs from its own namespace unless
+		// the event is in default, so the cluster-scoped Tenant is
+		// referenced in the operator namespace the event lives in.
 		InvolvedObject: corev1.ObjectReference{
 			APIVersion: tenancyv1alpha1.GroupVersion.String(),
 			Kind:       "Tenant",
+			Namespace:  r.operatorServiceAccount().Namespace,
 			Name:       tenant.Name,
 			UID:        tenant.UID,
 		},

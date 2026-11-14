@@ -49,11 +49,11 @@ func markAvailable(t *testing.T, c client.Client, namespace string) {
 	require.NoError(t, c.Status().Update(context.Background(), d))
 }
 
-func getPVC(t *testing.T, c client.Client, namespace string) *corev1.PersistentVolumeClaim {
+func getAlphaPVC(t *testing.T, c client.Client) *corev1.PersistentVolumeClaim {
 	t.Helper()
 
 	pvc := &corev1.PersistentVolumeClaim{}
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: workload.PVCName}, pvc))
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: alphaNS, Name: workload.PVCName}, pvc))
 
 	return pvc
 }
@@ -88,7 +88,7 @@ func TestSuspendScalesToZeroAndSetsConditions(t *testing.T) {
 
 	callsBefore := f.hs.Calls(alphaNS)
 	execBefore := len(f.exec.Calls())
-	pvcUID := getPVC(t, c, alphaNS).UID
+	pvcUID := getAlphaPVC(t, c).UID
 	preBefore := getSecret(t, c, PreAuthKeySecretName)
 
 	setSuspend(t, c, "alpha", true)
@@ -107,7 +107,7 @@ func TestSuspendScalesToZeroAndSetsConditions(t *testing.T) {
 	requireNoKeyFailure(t, tenant)
 
 	require.Equal(t, int32(0), *getDeployment(t, c, alphaNS).Spec.Replicas)
-	require.Equal(t, pvcUID, getPVC(t, c, alphaNS).UID, "the PVC is kept")
+	require.Equal(t, pvcUID, getAlphaPVC(t, c).UID, "the PVC is kept")
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: alphaNS, Name: workload.RouteName}, &gatewayv1.HTTPRoute{}),
 		"the route is kept while suspended")
 	require.Equal(t, preBefore.Data, getSecret(t, c, PreAuthKeySecretName).Data)
@@ -154,7 +154,7 @@ func TestResumeRestoresReplicaWithoutMinting(t *testing.T) {
 	_, err := reconcileTenant(t, r, "alpha")
 	require.NoError(t, err)
 
-	pvcUID := getPVC(t, c, alphaNS).UID
+	pvcUID := getAlphaPVC(t, c).UID
 	preBefore := getSecret(t, c, PreAuthKeySecretName)
 	keyID := preBefore.Annotations[AnnotationPreAuthKeyID]
 	adminBefore := getSecret(t, c, AdminKeySecretName).Data[AdminKeySecretKey]
@@ -187,7 +187,7 @@ func TestResumeRestoresReplicaWithoutMinting(t *testing.T) {
 	require.Equal(t, keyID, pre.Annotations[AnnotationPreAuthKeyID], "pre-auth key ID annotation unchanged")
 	require.Equal(t, preBefore.Data, pre.Data)
 	require.Equal(t, adminBefore, getSecret(t, c, AdminKeySecretName).Data[AdminKeySecretKey])
-	require.Equal(t, pvcUID, getPVC(t, c, alphaNS).UID, "resume uses the same PVC")
+	require.Equal(t, pvcUID, getAlphaPVC(t, c).UID, "resume uses the same PVC")
 
 	calls := f.hs.Calls(alphaNS)
 	require.Equal(t, 1, calls.CreatePreAuthKey, "no new pre-auth key")

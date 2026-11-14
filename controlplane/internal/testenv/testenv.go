@@ -8,6 +8,7 @@
 package testenv
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -61,8 +62,8 @@ func SkipIfUnavailable(t *testing.T) {
 // sigs.k8s.io/gateway-api version in go.mod, read from the module cache
 // (the module ships config/crd). The cluster installs the same channel
 // through the Envoy Gateway Helm chart.
-func GatewayAPICRDDirectory() (string, error) {
-	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/gateway-api")
+func GatewayAPICRDDirectory(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/gateway-api")
 	cmd.Dir = filepath.Join(RepoRoot(), "controlplane")
 
 	out, err := cmd.Output()
@@ -81,7 +82,7 @@ func GatewayAPICRDDirectory() (string, error) {
 // New returns an envtest environment that installs the shipped CRDs and
 // the Gateway API CRDs.
 func New() (*envtest.Environment, error) {
-	gatewayCRDs, err := GatewayAPICRDDirectory()
+	gatewayCRDs, err := GatewayAPICRDDirectory(context.Background())
 	if err != nil {
 		return nil, err
 	}

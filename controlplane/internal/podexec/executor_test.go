@@ -60,7 +60,7 @@ func serveWebSocketExec(t *testing.T, w http.ResponseWriter, req *http.Request, 
 
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	// An empty message tells the client the connection is established.
 	_, _ = streams[remotecommand.StreamStdOut].Write([]byte{})

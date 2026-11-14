@@ -244,8 +244,7 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 			mutate: func(t *testing.T, h *deleteHarness) {
 				t.Helper()
 				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, func(o client.Object) {
-					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.ValidationActions =
-						[]admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn, admissionregistrationv1.Audit}
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn, admissionregistrationv1.Audit}
 				})
 			},
 			want: "must use validationActions Deny",
@@ -327,8 +326,7 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 			mutate: func(t *testing.T, h *deleteHarness) {
 				t.Helper()
 				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, func(o client.Object) {
-					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.ParamRef =
-						&admissionregistrationv1.ParamRef{Name: "params"}
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.ParamRef = &admissionregistrationv1.ParamRef{Name: "params"}
 				})
 			},
 			want: "must not set paramRef",
@@ -338,8 +336,7 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 			mutate: func(t *testing.T, h *deleteHarness) {
 				t.Helper()
 				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, func(o client.Object) {
-					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.MatchResources =
-						&admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{}}
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{}}
 				})
 			},
 			want: "must not narrow matchResources",

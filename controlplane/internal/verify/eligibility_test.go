@@ -26,8 +26,8 @@ func keyTenant(t *testing.T, keys ...string) *tenant {
 	return newTenant(t, func(w http.ResponseWriter, _ *http.Request, req admitRequest) { allowJSON(w, known[req.NodePublic]) })
 }
 
-func skipped(name, reason string) Target {
-	return Target{Tenant: name, Skip: reason}
+func skippedGamma(reason string) Target {
+	return Target{Tenant: "gamma", Skip: reason}
 }
 
 func noCacheConfig() Config {
@@ -94,7 +94,7 @@ func TestIneligibleTenantKeyDenied(t *testing.T) {
 
 			require.True(t, f.Decide(context.Background(), Request{NodeKey: gammaKey}).Allow, "admitted before")
 
-			lister.targets = []Target{skipped("gamma", reason), bravo.target("bravo")}
+			lister.targets = []Target{skippedGamma(reason), bravo.target("bravo")}
 			gammaCalls := gamma.calls.Load()
 
 			d := f.Decide(context.Background(), Request{NodeKey: gammaKey})
@@ -115,7 +115,7 @@ func TestEligibilityNormalTenantsAndUnknownKeys(t *testing.T) {
 	aKey := testKey(310)
 	alpha := keyTenant(t, aKey)
 
-	lister := &staticLister{targets: []Target{alpha.target("alpha"), skipped("gamma", ReasonTenantDeleting)}}
+	lister := &staticLister{targets: []Target{alpha.target("alpha"), skippedGamma(ReasonTenantDeleting)}}
 	f, m := newTestFanout(t, lister, noCacheConfig())
 
 	require.Equal(t, Decision{Allow: true, Reason: ReasonTenantAdmit}, f.Decide(context.Background(), Request{NodeKey: aKey}))
@@ -123,7 +123,7 @@ func TestEligibilityNormalTenantsAndUnknownKeys(t *testing.T) {
 		"an unknown key is not attributed to the deleting tenant")
 	require.InDelta(t, 0, counter(m.Decisions, DecisionDeny, ReasonTenantDeleting), 0)
 
-	lister.targets = []Target{skipped("gamma", ReasonTenantDeleting)}
+	lister.targets = []Target{skippedGamma(ReasonTenantDeleting)}
 	require.Equal(t, Decision{Reason: ReasonNoTenants}, f.Decide(context.Background(), Request{NodeKey: testKey(312)}),
 		"with only skipped tenants an unknown key keeps reason no_tenants")
 }
@@ -145,7 +145,7 @@ func TestCachedAdmitFromIneligibleTenantDropped(t *testing.T) {
 	require.Equal(t, Decision{Allow: true, Reason: ReasonCache}, f.Decide(context.Background(), Request{NodeKey: key}),
 		"cached while gamma is eligible")
 
-	lister.targets = []Target{skipped("gamma", ReasonTenantDeleting), bravo.target("bravo")}
+	lister.targets = []Target{skippedGamma(ReasonTenantDeleting), bravo.target("bravo")}
 
 	d := f.Decide(context.Background(), Request{NodeKey: key})
 	require.Equal(t, Decision{Reason: ReasonTenantDeleting}, d, "denied within the TTL")
@@ -179,7 +179,7 @@ func TestAttributedDenyKeepsFailClosedMetric(t *testing.T) {
 
 	require.True(t, f.Decide(context.Background(), Request{NodeKey: key}).Allow)
 
-	lister.targets = []Target{skipped("gamma", ReasonTenantSuspended), unreachable(t)}
+	lister.targets = []Target{skippedGamma(ReasonTenantSuspended), unreachable(t)}
 
 	d := f.Decide(context.Background(), Request{NodeKey: key})
 	require.Equal(t, Decision{Reason: ReasonTenantSuspended, FailReason: OutcomeError}, d)

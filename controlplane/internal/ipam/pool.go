@@ -96,7 +96,7 @@ func (f Family) overlapping(p netip.Prefix) (lo, hi int, ok bool) {
 	}
 
 	start := uint128FromAddr(p.Addr()).sub(uint128FromAddr(f.Prefix.Addr())).shr(f.shift())
-	lo = int(start.lo)
+	lo = int(start.lo) //nolint:gosec // G115: p lies inside f.Prefix, so start < f.Slots(), an int.
 
 	if p.Bits() >= f.SlotBits {
 		return lo, lo + 1, true

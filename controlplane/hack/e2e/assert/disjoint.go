@@ -100,7 +100,5 @@ func runDisjoint(args []string, stdin io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("%w: %w", errViolated, err)
 	}
 
-	fmt.Fprintf(stdout, "disjoint: ok, %d tenants pairwise disjoint\n", len(allocs))
-
-	return nil
+	return writeResult(stdout, "disjoint: ok, %d tenants pairwise disjoint\n", len(allocs))
 }

@@ -67,8 +67,10 @@ func (c *testClock) AtLeast(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// metav1.Time decodes in the local zone; keep the clock in UTC like
+	// newTestClock, so formatted times compare equal to the operator's.
 	if t.After(c.now) {
-		c.now = t
+		c.now = t.UTC()
 	}
 }
 
@@ -157,7 +159,9 @@ type deleteHarness struct {
 	nsName string
 	// nsDeleteErr, when set, fails namespace deletes (step 2 injection).
 	nsDeleteErr error
-	mu          sync.Mutex
+	// deleteHook, when set, runs before every delete and can fail it.
+	deleteHook func(ctx context.Context, c client.WithWatch, obj client.Object) error
+	mu         sync.Mutex
 }
 
 func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...client.Object) *deleteHarness {
@@ -169,6 +173,16 @@ func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...clie
 	base := newFakeClient(t, append([]client.Object{tenant}, objs...)...)
 	h.c = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			h.mu.Lock()
+			hook := h.deleteHook
+			h.mu.Unlock()
+
+			if hook != nil {
+				if err := hook(ctx, c, obj); err != nil {
+					return err
+				}
+			}
+
 			if _, ok := obj.(*corev1.Namespace); ok {
 				h.mu.Lock()
 				err := h.nsDeleteErr
@@ -405,7 +419,9 @@ func TestDeletePurgeAfterSetOnceAcrossRestart(t *testing.T) {
 func TestDeletePurgeAfterGraceReleasesEverything(t *testing.T) {
 	h := newDeleteHarness(t, newTenant("alpha"))
 	h.rel.beforeRelease = func() {
-		require.Len(t, h.fp.Drops(), 1, "database dropped before release")
+		// Each purge pass re-runs the idempotent drop from the top, so
+		// the count is at least one, not exactly one.
+		require.NotEmpty(t, h.fp.Drops(), "database dropped before release")
 		require.False(t, h.namespaceExists(), "namespace gone before release")
 	}
 
@@ -490,6 +506,13 @@ func TestDeletePurgeFailureAtEachStep(t *testing.T) {
 
 			h.clock.Advance(testGrace)
 			tt.inject(h)
+
+			if tt.step == "purge step 3" {
+				// Step 3 runs only once step 2 has seen the namespace gone:
+				// the first pass requests its deletion and requeues.
+				_, err = h.reconcile()
+				require.NoError(t, err)
+			}
 
 			// Several attempts: the fault holds, and nothing later runs.
 			for range 3 {

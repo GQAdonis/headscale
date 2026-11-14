@@ -27,7 +27,7 @@ var httpRouteGVK = schema.GroupVersionKind{Group: gatewayv1.GroupName, Version: 
 // testRouteWatch returns a routeWatch over a mapper that does not serve
 // HTTPRoute yet (install adds it) and a counter of watch starts.
 func testRouteWatch() (w *routeWatch, install func(), starts *atomic.Int32) {
-	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{gatewayv1.GroupVersion})
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: gatewayv1.GroupName, Version: "v1"}})
 	starts = &atomic.Int32{}
 
 	w = &routeWatch{

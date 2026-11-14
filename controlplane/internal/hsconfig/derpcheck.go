@@ -3,6 +3,7 @@ package hsconfig
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -19,10 +20,7 @@ var ErrDERPConfig = errors.New("tenant DERP configuration")
 // files is the ConfigMap's data. The e2e harness runs it through
 // controlplane/hack/checkderpmap on `kubectl get configmap -o json` output.
 func CheckDERPConfig(files map[string]string, wantHost string) error {
-	var errs []error
-
-	errs = append(errs, checkConfigDERP(files[ConfigFileName])...)
-	errs = append(errs, checkDERPMap(files[DERPMapFileName], wantHost)...)
+	errs := slices.Concat(checkConfigDERP(files[ConfigFileName]), checkDERPMap(files[DERPMapFileName], wantHost))
 
 	if len(errs) > 0 {
 		return fmt.Errorf("%w: %w", ErrDERPConfig, errors.Join(errs...))

@@ -10,21 +10,19 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -183,7 +181,7 @@ func applyManifest(ctx context.Context, c client.Client, path string) error {
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	dec := utilyaml.NewYAMLOrJSONDecoder(f, 4096)
 
@@ -219,22 +217,22 @@ func applyManifest(ctx context.Context, c client.Client, path string) error {
 // waitForNamespacePolicy waits until the admission policies are enforced:
 // a non-operator labelling a namespace for a tenant is refused.
 func waitForNamespacePolicy(ctx context.Context, admin client.Client) error {
-	deadline := time.Now().Add(envTimeout)
-
-	for time.Now().Before(deadline) {
+	err := wait.PollUntilContextTimeout(ctx, envTick, envTimeout, true, func(ctx context.Context) (bool, error) {
 		probe := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 			Name:   "tenant-policy-probe",
 			Labels: map[string]string{tenancyv1alpha1.LabelTenant: "policy-probe"},
 		}}
 
-		if err := admin.Create(ctx, probe, client.DryRunAll); err != nil {
-			return nil
-		}
+		// A refused dry-run create means the policy is enforced.
+		refused := admin.Create(ctx, probe, client.DryRunAll) != nil
 
-		time.Sleep(envTick)
+		return refused, nil
+	})
+	if err != nil {
+		return fmt.Errorf("admission policy tenant-namespace-identity never took effect: %w", err)
 	}
 
-	return errors.New("admission policy tenant-namespace-identity never took effect")
+	return nil
 }
 
 // requireDenied fails unless err is an admission or authorization refusal
@@ -586,20 +584,7 @@ func TestEnvtest_OperatorRBACScope(t *testing.T) {
 		}
 		newInstanceFakes(t).wire(r)
 
-		tenant := &tenancyv1alpha1.Tenant{}
-		deadline := time.Now().Add(2 * envTimeout)
-
-		for {
-			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "rbac-alpha"}})
-			require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "rbac-alpha"}, tenant))
-
-			if meta.IsStatusConditionTrue(tenant.Status.Conditions, tenancyv1alpha1.ConditionReady) {
-				break
-			}
-
-			require.True(t, time.Now().Before(deadline), "tenant not Ready as the operator (last error %v): %+v", err, tenant.Status.Conditions)
-			time.Sleep(min(max(res.RequeueAfter, envTick), time.Second))
-		}
+		tenant := reconcileUntilReady(ctx, t, s, r, "rbac-alpha")
 
 		rb := &rbacv1.RoleBinding{}
 		require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Namespace: "tenant-rbac-alpha", Name: OperatorRoleBindingName}, rb))

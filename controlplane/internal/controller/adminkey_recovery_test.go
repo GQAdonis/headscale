@@ -119,13 +119,13 @@ func newAdminKeyFaultReconciler(t *testing.T, faults *adminKeyFaults) (client.Cl
 	return c, r, f, rec
 }
 
-func namespaceAnnotation(t *testing.T, c client.Client, key string) string {
+func orphanedKeyAnnotation(t *testing.T, c client.Client) string {
 	t.Helper()
 
 	ns := &corev1.Namespace{}
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: alphaNS}, ns))
 
-	return ns.Annotations[key]
+	return ns.Annotations[AnnotationAdminKeyOrphaned]
 }
 
 // Spec "Secret write fails after mint": the key is expired at once, the
@@ -137,17 +137,17 @@ func TestEnsureAdminKey_SecretWriteFailureExpiresMintedKey(t *testing.T) {
 	faults.failSecretWrite.Store(true)
 	c, r, f, rec := newAdminKeyFaultReconciler(t, faults)
 
-	_, err := reconcileCtx(t, ctx, r, "alpha")
+	_, err := reconcileAlpha(ctx, t, r)
 	require.Error(t, err, "the failed write is a transient error")
 
 	require.Len(t, rec.minted(), 1)
 	require.Zero(t, validMinted(f, rec), "the key whose Secret write failed must be expired")
-	require.Empty(t, namespaceAnnotation(t, c, AnnotationAdminKeyOrphaned), "nothing to record: the key was expired")
+	require.Empty(t, orphanedKeyAnnotation(t, c), "nothing to record: the key was expired")
 	requireCondition(t, getTenant(t, c, "alpha"), tenancyv1alpha1.ConditionAdminKeyReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonAPIError)
 
 	faults.failSecretWrite.Store(false)
 
-	_, err = reconcileCtx(t, ctx, r, "alpha")
+	_, err = reconcileAlpha(ctx, t, r)
 	require.NoError(t, err)
 
 	require.Len(t, rec.minted(), 2)
@@ -167,22 +167,22 @@ func TestEnsureAdminKey_SecretWriteAndExpiryFailureRecordedOnNamespace(t *testin
 	c, r, f, rec := newAdminKeyFaultReconciler(t, faults)
 	f.hs.SetFailExpire(alphaNS, true)
 
-	_, err := reconcileCtx(t, ctx, r, "alpha")
+	_, err := reconcileAlpha(ctx, t, r)
 	require.Error(t, err)
 
 	orphan := rec.minted()[0]
-	require.Equal(t, apiKeyID(orphan), namespaceAnnotation(t, c, AnnotationAdminKeyOrphaned))
+	require.Equal(t, apiKeyID(orphan), orphanedKeyAnnotation(t, c))
 	require.True(t, f.hs.APIKeyValid(alphaNS, orphan), "expiry failed, so the key is still valid until the next reconcile")
 
 	faults.failSecretWrite.Store(false)
 	f.hs.SetFailExpire(alphaNS, false)
 
-	_, err = reconcileCtx(t, ctx, r, "alpha")
+	_, err = reconcileAlpha(ctx, t, r)
 	require.NoError(t, err)
 
 	require.False(t, f.hs.APIKeyValid(alphaNS, orphan), "the recorded key must be expired by the next reconcile")
 	require.Equal(t, 1, validMinted(f, rec))
-	require.Empty(t, namespaceAnnotation(t, c, AnnotationAdminKeyOrphaned), "the record is cleared once the key is expired")
+	require.Empty(t, orphanedKeyAnnotation(t, c), "the record is cleared once the key is expired")
 	require.Empty(t, getSecret(t, c, AdminKeySecretName).Annotations[AnnotationAdminKeyPendingExpire])
 	requireCondition(t, getTenant(t, c, "alpha"), tenancyv1alpha1.ConditionAdminKeyReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
 	requireNoSecretValues(t, getTenant(t, c, "alpha"), logs.String(), rec.minted()...)
@@ -208,7 +208,7 @@ func TestEnsureAdminKey_OrphanExpiredWithStoredKey(t *testing.T) {
 	require.NoError(t, err)
 
 	require.False(t, f.hs.APIKeyValid(alphaNS, orphan))
-	require.Empty(t, namespaceAnnotation(t, c, AnnotationAdminKeyOrphaned))
+	require.Empty(t, orphanedKeyAnnotation(t, c))
 	require.Len(t, rec.minted(), 1, "the stored key stays; nothing new is minted")
 }
 
@@ -222,7 +222,7 @@ func TestEnsureAdminKey_UnrecoverableOrphanIsReported(t *testing.T) {
 	c, r, f, rec := newAdminKeyFaultReconciler(t, faults)
 	f.hs.SetFailExpire(alphaNS, true)
 
-	_, err := reconcileCtx(t, ctx, r, "alpha")
+	_, err := reconcileAlpha(ctx, t, r)
 	require.Error(t, err)
 
 	tenant := getTenant(t, c, "alpha")

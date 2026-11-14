@@ -112,11 +112,9 @@ func (f *fakeProvisioner) Drop(_ context.Context, name, ownerUID string) (pgprov
 
 	f.drops = append(f.drops, provisionCall{name: name, ownerUID: ownerUID})
 
-	if f.dropErr != nil {
-		return pgprovision.DropResult{}, f.dropErr
-	}
-
-	return f.dropResult, nil
+	// Like the real Drop, a failing call still reports what it did before
+	// the error (dropped objects, databases it reopened).
+	return f.dropResult, f.dropErr
 }
 
 func (f *fakeProvisioner) setDrop(result pgprovision.DropResult, err error) {

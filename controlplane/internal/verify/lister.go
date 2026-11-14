@@ -93,7 +93,7 @@ func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
 // returned, and the caller treats it as not eligible (fail closed).
 func (l KubeTenantLister) TenantEligible(ctx context.Context, tenant string) (bool, error) {
 	if naming.Validate(tenant) != nil {
-		return false, nil
+		return false, nil //nolint:nilerr // an invalid name names no Tenant: not eligible.
 	}
 
 	var t tenancyv1alpha1.Tenant

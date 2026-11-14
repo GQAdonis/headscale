@@ -292,7 +292,7 @@ func TestManagerClientOptionsBypassCacheForSecretsAndConfigMaps(t *testing.T) {
 	opts := managerClientOptions()
 	require.NotNil(t, opts.Cache)
 
-	var kinds []string
+	kinds := make([]string, 0, len(opts.Cache.DisableFor))
 	for _, obj := range opts.Cache.DisableFor {
 		kinds = append(kinds, fmt.Sprintf("%T", obj))
 	}
@@ -321,7 +321,7 @@ func TestListenerCheck(t *testing.T) {
 	_, port, err := net.SplitHostPort(ln.Addr().String())
 	require.NoError(t, err)
 
-	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil)
 
 	for _, addr := range []string{":" + port, "127.0.0.1:" + port, "0.0.0.0:" + port} {
 		require.NoError(t, listenerCheck(addr)(req), "listener bound, addr %s", addr)
@@ -337,7 +337,7 @@ type fakeSyncer struct{ synced bool }
 func (f fakeSyncer) WaitForCacheSync(context.Context) bool { return f.synced }
 
 func TestCacheSyncCheck(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil)
 
 	require.NoError(t, cacheSyncCheck(fakeSyncer{synced: true})(req))
 	require.Error(t, cacheSyncCheck(fakeSyncer{synced: false})(req))

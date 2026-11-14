@@ -147,9 +147,11 @@ func TestSlowTenantDeniesBeforeDeadline(t *testing.T) {
 // The overall deadline ends the decision even when queued calls have not
 // started; they count as timeouts.
 func TestOverallDeadlineCountsUnansweredAsTimeout(t *testing.T) {
-	var targets []Target
+	const calls = 3
 
-	for range 3 {
+	targets := make([]Target, 0, calls)
+
+	for range calls {
 		tn, _ := hanging(t)
 		targets = append(targets, tn.target("slow"))
 	}
@@ -303,7 +305,7 @@ func TestCollect_BufferedAdmitWinsOverDeadline(t *testing.T) {
 		results <- tenantResult{tenant: "slow", outcome: OutcomeTimeout}
 		results <- tenantResult{tenant: "alpha", outcome: OutcomeAdmit}
 
-		d := f.collect(ctx, Request{NodeKey: testKey(20)}, results, 3)
+		d, _ := f.collect(ctx, Request{NodeKey: testKey(20)}, results, 3)
 		require.Equal(t, Decision{Allow: true, Reason: ReasonTenantAdmit}, d)
 	}
 
@@ -321,6 +323,6 @@ func TestCollect_DeadlineWithoutBufferedAdmitFailsClosed(t *testing.T) {
 	results := make(chan tenantResult, 3)
 	results <- tenantResult{tenant: "bravo", outcome: OutcomeDeny}
 
-	d := f.collect(ctx, Request{NodeKey: testKey(21)}, results, 3)
+	d, _ := f.collect(ctx, Request{NodeKey: testKey(21)}, results, 3)
 	require.Equal(t, Decision{Reason: ReasonFailClosed, FailReason: OutcomeTimeout}, d)
 }

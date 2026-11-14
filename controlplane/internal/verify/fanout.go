@@ -226,6 +226,7 @@ func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics
 }
 
 func shuffleTargets(targets []Target) {
+	//nolint:gosec // G404: spreads load across tenants; the order is not a secret.
 	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
 }
 
@@ -561,7 +562,7 @@ func (f *Fanout) call(ctx context.Context, t Target, body []byte) string {
 	if err != nil {
 		return f.transportOutcome(t, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))

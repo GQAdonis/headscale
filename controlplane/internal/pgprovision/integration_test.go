@@ -1032,8 +1032,10 @@ func TestIntegration_DropRevokesGrantInDatabaseRefusingConnections(t *testing.T)
 	ctx := context.Background()
 	hostPassword := s.l4Pair(t, "hs_r02a_host", "hs_r02a_guest")
 
-	s.tenantExec(t, "hs_r02a_host", hostPassword, "hs_r02a_host",
-		`ALTER DATABASE hs_r02a_host ALLOW_CONNECTIONS false`)
+	// PostgreSQL refuses ALLOW_CONNECTIONS false on the session's own
+	// database (SQLSTATE 22023) and the tenant role may connect to no other
+	// database, so the admin sets the state the tenant is assumed to reach.
+	s.adminExec(t, "postgres", `ALTER DATABASE hs_r02a_host ALLOW_CONNECTIONS false`)
 	require.False(t, s.adminQueryBool(t,
 		`SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'hs_r02a_host'`),
 		"positive control: the host database refuses connections")

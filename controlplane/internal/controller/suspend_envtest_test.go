@@ -94,7 +94,7 @@ func TestEnvtest_SuspendResume(t *testing.T) {
 	require.NoError(t, s.admin.Create(ctx, newTenant(name)))
 
 	r, f := suspendReconciler(t, s, newTestClock())
-	reconcileUntilReady(t, s, r, name)
+	reconcileUntilReady(ctx, t, s, r, name)
 
 	pvc := &corev1.PersistentVolumeClaim{}
 	envGet(t, s, ns, workload.PVCName, pvc)
@@ -121,7 +121,7 @@ func TestEnvtest_SuspendResume(t *testing.T) {
 	require.Len(t, f.exec.Calls(), execBefore)
 
 	envSetSuspend(t, s, name, false)
-	reconcileUntilReady(t, s, r, name)
+	reconcileUntilReady(ctx, t, s, r, name)
 
 	tenant = envTenant(t, s, name)
 	requireCondition(t, tenant, tenancyv1alpha1.ConditionSuspended, metav1.ConditionFalse, tenancyv1alpha1.ReasonResumed)
@@ -154,7 +154,7 @@ func TestEnvtest_DeletingTenantIgnoresResume(t *testing.T) {
 
 	clock := newTestClock()
 	r, _ := suspendReconciler(t, s, clock)
-	reconcileUntilReady(t, s, r, name)
+	reconcileUntilReady(ctx, t, s, r, name)
 
 	envSetSuspend(t, s, name, true)
 
@@ -186,5 +186,5 @@ func TestEnvtest_DeletingTenantIgnoresResume(t *testing.T) {
 
 	// Clean up: purge after the grace period.
 	clock.Advance(testGrace)
-	drivePurge(t, s, r, name)
+	drivePurge(ctx, t, s, r, name)
 }

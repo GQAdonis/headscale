@@ -115,7 +115,9 @@ func runMonitorSelect(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	for _, s := range selected {
-		fmt.Fprintln(stdout, s)
+		if err := writeResult(stdout, "%v\n", s); err != nil {
+			return err
+		}
 	}
 
 	for _, e := range splitKeys(*expect) {

@@ -48,8 +48,12 @@ func keepOrder([]Target) {}
 func TestFanout_EarlyAdmitCountsEveryDispatchedCall(t *testing.T) {
 	var arrived atomic.Int32
 
+	bothArrived := make(chan struct{})
 	slowAnswer := func(_ http.ResponseWriter, r *http.Request, _ admitRequest) {
-		arrived.Add(1)
+		if arrived.Add(1) == 2 {
+			close(bothArrived)
+		}
+
 		<-r.Context().Done()
 	}
 	slowA := newTenant(t, slowAnswer)
@@ -58,9 +62,9 @@ func TestFanout_EarlyAdmitCountsEveryDispatchedCall(t *testing.T) {
 	// The admit waits until both other calls are in flight, so all three
 	// are dispatched before the decision is reached.
 	admit := newTenant(t, func(w http.ResponseWriter, _ *http.Request, _ admitRequest) {
-		deadline := time.Now().Add(time.Second)
-		for arrived.Load() < 2 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
+		select {
+		case <-bothArrived:
+		case <-time.After(time.Second):
 		}
 
 		allowJSON(w, true)
@@ -104,10 +108,12 @@ func TestFanout_DeadlineCountsInFlightCalls(t *testing.T) {
 // is a race (select between a free slot and ctx.Done), so the upper bound
 // is the number of targets, not the number reached.
 func TestFanout_DeadlineCountsEachCallOnce(t *testing.T) {
-	targets := []Target{}
-	tenants := []*tenant{}
+	const calls = 4
 
-	for range 4 {
+	targets := make([]Target, 0, calls)
+	tenants := make([]*tenant, 0, calls)
+
+	for range calls {
 		tn, _ := hanging(t)
 		tenants = append(tenants, tn)
 		targets = append(targets, tn.target("slow"))

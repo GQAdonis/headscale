@@ -266,7 +266,7 @@ var _ LoginDisabler = (*pgprovision.Provisioner)(nil)
 func (r *TenantReconciler) disableTenantLogin(ctx context.Context, tenant *tenancyv1alpha1.Tenant) error {
 	uid := string(tenant.UID)
 	if naming.Validate(tenant.Name) != nil || pgprovision.ValidateOwnerUID(uid) != nil {
-		return nil
+		return nil //nolint:nilerr // no role was provisioned for an invalid name or UID.
 	}
 
 	admin, res := r.loadAdminConfig(ctx)

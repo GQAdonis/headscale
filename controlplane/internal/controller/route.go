@@ -275,10 +275,9 @@ func normalizedMatches(matches []gatewayv1.HTTPRouteMatch) []gatewayv1.HTTPRoute
 	for i := range matches {
 		m := *matches[i].DeepCopy()
 
-		switch {
-		case m.Path == nil:
+		if m.Path == nil {
 			m.Path = defaultPathMatch()
-		default:
+		} else {
 			if m.Path.Type == nil {
 				m.Path.Type = ptr.To(gatewayv1.PathMatchPathPrefix)
 			}

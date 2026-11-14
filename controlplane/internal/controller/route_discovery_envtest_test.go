@@ -14,9 +14,11 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -105,7 +107,7 @@ func waitCondition(t *testing.T, c client.Client, name, condType string, status 
 func installGatewayAPI(t *testing.T, cfg *rest.Config) {
 	t.Helper()
 
-	dir, err := testenv.GatewayAPICRDDirectory()
+	dir, err := testenv.GatewayAPICRDDirectory(t.Context())
 	require.NoError(t, err)
 
 	_, err = envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{Paths: []string{dir}, ErrorIfPathMissing: true})
@@ -150,6 +152,9 @@ func startLateGatewayManager(t *testing.T, disableRediscovery bool) (client.Clie
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
+		// Each test starts its own manager in this process; controller
+		// names are otherwise process-wide unique.
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
 		Cache: cache.Options{
 			DefaultLabelSelector: managed,
 			ByObject:             map[client.Object]cache.ByObject{&tenancyv1alpha1.Tenant{}: {Label: labels.Everything()}},

@@ -48,13 +48,19 @@ func ImageRepository(image string) string {
 // registry serves, which is rarely what was meant. Allowing a whole
 // registry takes an explicit trailing "/" (ghcr.io/).
 func ValidateRepositoryPrefix(prefix string) error {
-	if !repositoryPrefixPattern.MatchString(prefix) || ImageRepository(prefix) != prefix {
+	if !repositoryPrefixPattern.MatchString(prefix) {
 		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
 	}
 
+	// Checked before the tag test: without a "/" a colon is a registry port
+	// (localhost:5000), which ImageRepository would otherwise read as a tag.
 	if !strings.Contains(prefix, "/") {
 		return fmt.Errorf("%w: %q has no path component; name a repository (registry/path) "+
 			"or write %q to allow the whole registry", ErrInvalidRepositoryPrefix, prefix, prefix+"/")
+	}
+
+	if ImageRepository(prefix) != prefix {
+		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
 	}
 
 	return nil

@@ -46,11 +46,19 @@ func rolloutInterceptor() interceptor.Funcs {
 			return err
 		}
 
-		if deploymentImage(old) != deploymentImage(d) {
-			d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation}
+		if err := c.Update(ctx, d, opts...); err != nil {
+			return err
 		}
 
-		return c.Update(ctx, d, opts...)
+		if deploymentImage(old) == deploymentImage(d) {
+			return nil
+		}
+
+		// The fake client serves Deployment status as a subresource, so
+		// Update ignores status: restart the rollout through it.
+		d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation}
+
+		return c.Status().Update(ctx, d)
 	}
 
 	return funcs
@@ -70,10 +78,10 @@ func newRolloutFakeClient(t *testing.T, objs ...client.Object) client.Client {
 		Build()
 }
 
-func setHeadscaleImage(t *testing.T, c client.Client, name, image string) {
+func setBravoImage(t *testing.T, c client.Client, image string) {
 	t.Helper()
 
-	tenant := getTenant(t, c, name)
+	tenant := getTenant(t, c, "bravo")
 	tenant.Spec.HeadscaleImage = image
 	require.NoError(t, c.Update(context.Background(), tenant))
 }
@@ -154,7 +162,7 @@ func TestImageOverrideAppliesToOneTenantOnly(t *testing.T) {
 
 	alphaBefore := getDeployment(t, c, alphaNS)
 
-	setHeadscaleImage(t, c, "bravo", secondBuildImage)
+	setBravoImage(t, c, secondBuildImage)
 
 	res, err := reconcileTenant(t, r, "bravo")
 	require.NoError(t, err)
@@ -195,14 +203,14 @@ func TestClearingImageOverrideReturnsToDefault(t *testing.T) {
 	r := newWiredReconciler(t, c, f)
 
 	reconcileReady(t, r, c, "bravo")
-	setHeadscaleImage(t, c, "bravo", secondBuildImage)
+	setBravoImage(t, c, secondBuildImage)
 
 	_, err := reconcileTenant(t, r, "bravo")
 	require.NoError(t, err)
 	markAvailable(t, c, bravoNS)
 	require.Equal(t, secondBuildImage, reconcileReady(t, r, c, "bravo").Status.HeadscaleImage)
 
-	setHeadscaleImage(t, c, "bravo", "")
+	setBravoImage(t, c, "")
 
 	_, err = reconcileTenant(t, r, "bravo")
 	require.NoError(t, err)
@@ -246,7 +254,7 @@ func TestRefusedImageOverrideLeavesDeploymentUnchanged(t *testing.T) {
 			reconcileReady(t, r, c, "bravo")
 			before := getDeployment(t, c, bravoNS)
 
-			setHeadscaleImage(t, c, "bravo", tt.image)
+			setBravoImage(t, c, tt.image)
 
 			res, err := reconcileTenant(t, r, "bravo")
 			require.NoError(t, err)
@@ -274,7 +282,7 @@ func TestDefaultImageAlwaysAllowed(t *testing.T) {
 
 	require.Equal(t, testHeadscaleImage, reconcileReady(t, r, c, "bravo").Status.HeadscaleImage)
 
-	setHeadscaleImage(t, c, "bravo", testHeadscaleImage)
+	setBravoImage(t, c, testHeadscaleImage)
 	require.Equal(t, testHeadscaleImage, reconcileReady(t, r, c, "bravo").Status.HeadscaleImage)
 }
 
@@ -288,7 +296,7 @@ func TestExplicitAllowlistAdmitsOverride(t *testing.T) {
 	r.Instance.AllowedImageRepositories = []string{"ghcr.io/org/"}
 
 	reconcileReady(t, r, c, "bravo")
-	setHeadscaleImage(t, c, "bravo", other)
+	setBravoImage(t, c, other)
 
 	_, err := reconcileTenant(t, r, "bravo")
 	require.NoError(t, err)
@@ -312,7 +320,7 @@ func TestImageChangeWhileSuspendedReportedAfterResume(t *testing.T) {
 	_, err := reconcileTenant(t, r, "bravo")
 	require.NoError(t, err)
 
-	setHeadscaleImage(t, c, "bravo", secondBuildImage)
+	setBravoImage(t, c, secondBuildImage)
 	_, err = reconcileTenant(t, r, "bravo")
 	require.NoError(t, err)
 

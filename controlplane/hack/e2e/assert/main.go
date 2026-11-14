@@ -60,16 +60,18 @@ func main() {
 	os.Exit(dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+// dispatch reports to stderr best-effort: the exit code carries the
+// verdict, and a failed diagnostic write has no one left to tell.
 func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: assert <netmap-clean|disjoint|same-nodes|monitor-select|prefix|outside|freeslot> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: assert <netmap-clean|disjoint|same-nodes|monitor-select|prefix|outside|freeslot> [flags]")
 
 		return exitUsage
 	}
 
 	cmd, ok := subcommands()[args[0]]
 	if !ok {
-		fmt.Fprintf(stderr, "assert: unknown subcommand %q\n", args[0])
+		_, _ = fmt.Fprintf(stderr, "assert: unknown subcommand %q\n", args[0])
 
 		return exitUsage
 	}
@@ -80,11 +82,11 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case err == nil:
 		return exitHolds
 	case errors.Is(err, errViolated):
-		fmt.Fprintf(stderr, "assert %s: %v\n", args[0], err)
+		_, _ = fmt.Fprintf(stderr, "assert %s: %v\n", args[0], err)
 
 		return exitViolated
 	default:
-		fmt.Fprintf(stderr, "assert %s: %v\n", args[0], err)
+		_, _ = fmt.Fprintf(stderr, "assert %s: %v\n", args[0], err)
 
 		return exitUsage
 	}
@@ -110,7 +112,17 @@ func readFileBounded(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // read-only: a close error cannot lose data.
 
 	return readAllBounded(f)
+}
+
+// writeResult writes a subcommand's result line; a failed write fails the
+// subcommand, since the harness parses stdout.
+func writeResult(w io.Writer, format string, args ...any) error {
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return fmt.Errorf("write result: %w", err)
+	}
+
+	return nil
 }

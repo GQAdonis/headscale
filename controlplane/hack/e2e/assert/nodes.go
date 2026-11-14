@@ -112,7 +112,5 @@ func runSameNodes(args []string, _ io.Reader, stdout io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(stdout, "same-nodes: ok, %s kept id, keys and addresses and are online\n", *names)
-
-	return nil
+	return writeResult(stdout, "same-nodes: ok, %s kept id, keys and addresses and are online\n", *names)
 }

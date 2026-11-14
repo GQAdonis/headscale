@@ -249,8 +249,10 @@ func TestPlanDrop(t *testing.T) {
 			name: "forged foreign stamp, owned by our role",
 			role: role,
 			db:   databaseInfo{exists: true, owner: "hs_gamma", comment: theirs},
-			expected: dropPlan{dropDatabase: true, dropRole: true,
-				result: DropResult{DatabaseAttributedByRole: true, DatabaseStampForged: true}},
+			expected: dropPlan{
+				dropDatabase: true, dropRole: true,
+				result: DropResult{DatabaseAttributedByRole: true, DatabaseStampForged: true},
+			},
 		},
 		{
 			name:     "nulled stamp, owned by our role",

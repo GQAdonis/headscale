@@ -394,9 +394,8 @@ func TestFindParentStatus(t *testing.T) {
 	gw := workload.DefaultGatewayRef()
 	other := workload.GatewayRef{Namespace: "envoy-gateway-system", Name: "tenants", Listener: "http"}
 
-	parents := []gatewayv1.RouteParentStatus{
-		routeParentStatus(other.ParentRef(), 1, metav1.ConditionTrue, "Accepted"),
-	}
+	parents := make([]gatewayv1.RouteParentStatus, 0, 2)
+	parents = append(parents, routeParentStatus(other.ParentRef(), 1, metav1.ConditionTrue, "Accepted"))
 	require.Nil(t, findParentStatus(parents, gw, envoyGatewayController))
 
 	parents = append(parents, routeParentStatus(gw.ParentRef(), 1, metav1.ConditionTrue, "Accepted"))
@@ -410,7 +409,8 @@ func TestFindParentStatus_IgnoresOtherController(t *testing.T) {
 
 	foreign := routeParentStatus(gw.ParentRef(), 1, metav1.ConditionTrue, "Accepted")
 	foreign.ControllerName = "example.com/other-gateway-controller"
-	parents := []gatewayv1.RouteParentStatus{foreign}
+	parents := make([]gatewayv1.RouteParentStatus, 0, 2)
+	parents = append(parents, foreign)
 	require.Nil(t, findParentStatus(parents, gw, envoyGatewayController))
 
 	parents = append(parents, routeParentStatus(gw.ParentRef(), 1, metav1.ConditionFalse, "NotAllowedByListeners"))

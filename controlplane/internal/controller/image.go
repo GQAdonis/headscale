@@ -116,9 +116,14 @@ func (r *TenantReconciler) recordImageChange(ctx context.Context, tenant *tenanc
 			GenerateName: tenant.Name + ".",
 			Namespace:    r.operatorServiceAccount().Namespace,
 		},
+		// The API server refuses a core/v1 Event (no eventTime) whose
+		// involvedObject.namespace differs from its own namespace unless
+		// the event is in default, so the cluster-scoped Tenant is
+		// referenced in the operator namespace the event lives in.
 		InvolvedObject: corev1.ObjectReference{
 			APIVersion: tenancyv1alpha1.GroupVersion.String(),
 			Kind:       "Tenant",
+			Namespace:  r.operatorServiceAccount().Namespace,
 			Name:       tenant.Name,
 			UID:        tenant.UID,
 		},

@@ -81,7 +81,7 @@ jobs:
           cache-dependency-path: controlplane/go.sum
       - uses: golangci/golangci-lint-action@v8
         with:
-          version: v2.6
+          version: v2.15.0
           working-directory: controlplane
           args: --timeout 5m
 

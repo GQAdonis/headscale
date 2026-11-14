@@ -132,8 +132,6 @@ func runNetmapClean(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(stdout, "netmap-clean: ok, %d keys in netmap, none of %d forbidden\n",
+	return writeResult(stdout, "netmap-clean: ok, %d keys in netmap, none of %d forbidden\n",
 		len(netmapKeys(st)), len(splitKeys(string(raw))))
-
-	return nil
 }
