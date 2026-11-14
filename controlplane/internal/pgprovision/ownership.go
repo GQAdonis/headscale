@@ -47,10 +47,11 @@ var (
 	// ErrCapacity means creating one more tenant role would let tenant
 	// connection limits exceed the server's max_connections budget.
 	ErrCapacity = errors.New("postgres connection capacity exhausted")
-	// ErrCapacityLockBusy means another provisioner held the capacity
-	// advisory lock past lock_timeout. Unlike the other errors here it
-	// is transient: the caller retries with backoff.
-	ErrCapacityLockBusy = errors.New("postgres capacity lock busy; retry")
+	// ErrCapacityLockBusy means another session held the provisioning
+	// advisory lock past the bounded wait (lock_timeout derived from the
+	// reconcile deadline, or DefaultLockWait). Unlike the other errors
+	// here it is transient: the caller retries with backoff.
+	ErrCapacityLockBusy = errors.New("postgres provisioning lock busy (lock contention); retry")
 	// ErrInvalidOwner means the owner UID is not a UUID.
 	ErrInvalidOwner = errors.New("invalid tenant owner uid")
 	// ErrInvalidConnectionLimit means the connection limit is below

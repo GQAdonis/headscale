@@ -48,9 +48,15 @@ upgrade until an administrator vouches for them once:
 2. Database (`DatabaseRefused`). Stamp the role; the operator then accepts
    the unstamped database it owns and stamps that itself:
 
+   The role and database are named `hs_` plus the Tenant name with every
+   hyphen mapped to an underscore (`team-a` → `hs_team_a`), as
+   `internal/naming` derives them; the raw name would neither name the role
+   nor be valid unquoted SQL:
+
    ```sh
+   db=hs_$(printf '%s' "$t" | tr '-' '_')
    psql -h <postgres> -U <admin> -d postgres \
-     -c "COMMENT ON ROLE hs_${t} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
+     -c "COMMENT ON ROLE ${db} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
    ```
 
    Do this only for a role and database you know belong to this Tenant

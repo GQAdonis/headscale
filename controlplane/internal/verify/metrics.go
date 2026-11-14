@@ -38,6 +38,10 @@ const (
 	OutcomeTimeout = "timeout"
 	OutcomeStatus  = "status"
 	OutcomeError   = "error"
+	// OutcomeCancelled is a call cancelled before it answered because the
+	// decision was already reached (an early admit) or the derper hung up.
+	// It is a tenant-call outcome only, never a fail-closed reason.
+	OutcomeCancelled = "cancelled"
 	// OutcomeTenantList is a fail-closed reason only: Ready tenants could
 	// not be listed.
 	OutcomeTenantList = "tenant_list"
@@ -56,7 +60,13 @@ type Metrics struct {
 	//
 	// Alert: rate(controlplane_verify_fail_closed_total[5m]) > 0 for 10m
 	FailClosed *prometheus.CounterVec
-	// TenantCalls counts individual tenant /verify calls by outcome.
+	// TenantCalls counts individual tenant /verify calls by outcome, one
+	// per call dispatched, including calls cancelled because the decision
+	// was reached early (outcome cancelled) or cut off by the overall
+	// deadline (W-17). Tenants never dispatched before the decision are not
+	// calls and are not counted.
+	//
+	// sum by (outcome) (rate(controlplane_verify_tenant_calls_total[5m]))
 	TenantCalls *prometheus.CounterVec
 	// TenantAdmits counts admits by the tenant that admitted (security
 	// review 6.4, M5). Any Ready tenant's admit wins (accepted risk A2), so

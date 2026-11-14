@@ -309,7 +309,7 @@ func TestRouteGatewayAPIMissing(t *testing.T) {
 
 	res, err := reconcileTenant(t, r, "alpha")
 	require.NoError(t, err, "a missing API is reported, not returned as a transient error")
-	require.Equal(t, permanentFailureRequeue, res.RequeueAfter)
+	require.Equal(t, DefaultGatewayAPIRecheck, res.RequeueAfter, "the API may be installed later (D-02): rechecked, not parked")
 
 	tenant := getTenant(t, c, "alpha")
 	requireCondition(t, tenant, tenancyv1alpha1.ConditionInstanceReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)

@@ -1,13 +1,22 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/verify"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
@@ -230,4 +239,104 @@ func TestVerifyFlagsRejectInvalid(t *testing.T) {
 			require.ErrorIs(t, err, verify.ErrInvalidConfig)
 		})
 	}
+}
+
+// Final review W-04: zero expirations are refused in every unit and the
+// error names the flag; positive ones are accepted.
+func TestAPIKeyExpirationMustBePositive(t *testing.T) {
+	for _, value := range []string{"0d", "0s", "0ms", "0h0m", "00d", "0y0w"} {
+		t.Run("refuses "+value, func(t *testing.T) {
+			o := defaultInstanceOptions(t)
+			o.apiKeyExpiration = value
+
+			_, err := o.instanceConfig("controlplane-system")
+			require.ErrorContains(t, err, "--api-key-expiration")
+			require.ErrorContains(t, err, "greater than zero")
+		})
+	}
+
+	for _, value := range []string{"90d", "1h", "0d1h", "720h", "1ms"} {
+		t.Run("accepts "+value, func(t *testing.T) {
+			o := defaultInstanceOptions(t)
+			o.apiKeyExpiration = value
+
+			cfg, err := o.instanceConfig("controlplane-system")
+			require.NoError(t, err)
+			require.Equal(t, value, cfg.APIKeyExpiration)
+		})
+	}
+}
+
+// Final review W-02: every informer is restricted to operator-labelled
+// objects except Tenants, and Secrets and ConfigMaps never get one.
+func TestManagerCacheOptions(t *testing.T) {
+	opts := managerCacheOptions()
+
+	managed := labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue}
+	require.NotNil(t, opts.DefaultLabelSelector)
+	require.True(t, opts.DefaultLabelSelector.Matches(managed))
+	require.False(t, opts.DefaultLabelSelector.Matches(labels.Set{}), "unlabelled objects must not be cached")
+	require.False(t, opts.DefaultLabelSelector.Matches(labels.Set{"app": "x"}))
+
+	require.Len(t, opts.ByObject, 1, "only Tenants are exempt from the default selector")
+
+	for obj, by := range opts.ByObject {
+		require.IsType(t, &tenancyv1alpha1.Tenant{}, obj)
+		require.True(t, by.Label.Empty(), "Tenants are not labelled and must all be cached")
+	}
+}
+
+func TestManagerClientOptionsBypassCacheForSecretsAndConfigMaps(t *testing.T) {
+	opts := managerClientOptions()
+	require.NotNil(t, opts.Cache)
+
+	var kinds []string
+	for _, obj := range opts.Cache.DisableFor {
+		kinds = append(kinds, fmt.Sprintf("%T", obj))
+	}
+
+	require.ElementsMatch(t, []string{"*v1.Secret", "*v1.ConfigMap"}, kinds)
+}
+
+// Final review W-03: /verify runs on every replica, not only the leader.
+func TestVerifyServerIsNotLeaderElected(t *testing.T) {
+	srv := verify.NewServer(":0", http.NotFoundHandler(), logr.Discard())
+
+	var runnable manager.Runnable = srv
+
+	le, ok := runnable.(manager.LeaderElectionRunnable)
+	require.True(t, ok)
+	require.False(t, le.NeedLeaderElection())
+}
+
+// Final review W-03: readiness follows the /verify listener.
+func TestListenerCheck(t *testing.T) {
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+
+	for _, addr := range []string{":" + port, "127.0.0.1:" + port, "0.0.0.0:" + port} {
+		require.NoError(t, listenerCheck(addr)(req), "listener bound, addr %s", addr)
+	}
+
+	require.NoError(t, ln.Close())
+	require.Error(t, listenerCheck(":"+port)(req), "a closed listener must fail readiness")
+	require.Error(t, listenerCheck("no-port")(req))
+}
+
+type fakeSyncer struct{ synced bool }
+
+func (f fakeSyncer) WaitForCacheSync(context.Context) bool { return f.synced }
+
+func TestCacheSyncCheck(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+
+	require.NoError(t, cacheSyncCheck(fakeSyncer{synced: true})(req))
+	require.Error(t, cacheSyncCheck(fakeSyncer{synced: false})(req))
 }

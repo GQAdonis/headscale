@@ -43,7 +43,18 @@ const (
 	// retried on every reconcile until it succeeds (security review 6.4,
 	// M3).
 	AnnotationAdminKeyPendingExpire = "tenancy.know-me.tools/admin-key-pending-expire"
+	// AnnotationAdminKeyOrphaned lists, comma-separated, on the tenant
+	// namespace, identifiers of admin keys minted by a reconcile whose
+	// Secret write failed and whose immediate expiry also failed. The next
+	// reconcile expires them first (W-06). Identifiers are display
+	// prefixes, never key material.
+	AnnotationAdminKeyOrphaned = "tenancy.know-me.tools/admin-key-orphaned"
 )
+
+// orphanCleanupTimeout bounds the expiry of a minted key whose Secret write
+// failed, and the namespace write recording it. It runs on a context
+// detached from the reconcile's, which may be the reason the write failed.
+const orphanCleanupTimeout = 10 * time.Second
 
 // DefaultExecTimeout bounds `headscale apikeys create` (security review
 // 6.4, N1): a hung exec stream cannot pin a reconcile worker.
@@ -130,7 +141,9 @@ func parseAPIKey(stdout []byte) (string, error) {
 // A replaced key is expired on the instance once the new one verifies. Its
 // identifier stays in annotation admin-key-pending-expire until expiry
 // succeeds; until then AdminKeyReady is False (AdminKeyExpirePending) and
-// expiry is retried.
+// expiry is retried. Identifiers recorded on the namespace by a reconcile
+// whose Secret write failed after a mint (adminkey_orphan.go) join the
+// pending expiries.
 //
 // The key is never logged, put in status, an event or an error.
 func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
@@ -141,7 +154,12 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		return res
 	}
 
-	pending := pendingKeyIDs(existing)
+	orphaned, res := r.orphanedKeyIDs(ctx, namespace)
+	if !res.ok {
+		return res
+	}
+
+	pending := unionIDs(pendingKeyIDs(existing), orphaned)
 
 	if stored != "" {
 		err := r.verifyAdminKey(ctx, namespace, stored)
@@ -149,7 +167,7 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 		case err == nil:
 			tenant.Status.AdminKeySecret = AdminKeySecretName
 
-			return r.expireReplacedKeys(ctx, namespace, stored, pending, adminKeyVerifiedMessage(namespace))
+			return r.expireReplacedKeys(ctx, namespace, stored, pending, orphaned)
 		case !errors.Is(err, headscaleapi.ErrUnauthorized):
 			return instanceUnreachable(err)
 		}
@@ -183,7 +201,9 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 
 	desired := keySecret(namespace, tenant, AdminKeySecretName, map[string][]byte{AdminKeySecretKey: []byte(key)}, annotations)
 	if res := r.writeKeySecret(ctx, existing, desired); !res.ok {
-		return res
+		// The key is valid on the instance but stored nowhere: it must not
+		// stay valid and untracked (W-06).
+		return r.discardMintedKey(ctx, namespace, key, res)
 	}
 
 	tenant.Status.AdminKeySecret = AdminKeySecretName
@@ -202,7 +222,7 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
 
 	// The mint is logged by mintAdminKey; the condition describes the
 	// resulting state so the next reconcile does not rewrite it.
-	return r.expireReplacedKeys(ctx, namespace, key, pending, adminKeyVerifiedMessage(namespace))
+	return r.expireReplacedKeys(ctx, namespace, key, pending, orphaned)
 }
 
 // adminKeyVerifiedMessage is the AdminKeyReady message for a verified key.
@@ -216,9 +236,28 @@ func pendingKeyIDs(secret *corev1.Secret) []string {
 		return nil
 	}
 
-	var ids []string
+	return splitIDs(secret.Annotations[AnnotationAdminKeyPendingExpire])
+}
 
-	for id := range strings.SplitSeq(secret.Annotations[AnnotationAdminKeyPendingExpire], ",") {
+// unionIDs returns a followed by the identifiers of b not already in a.
+func unionIDs(a, b []string) []string {
+	out := slices.Clone(a)
+
+	for _, id := range b {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+
+	return out
+}
+
+// splitIDs parses a comma-separated identifier list, dropping blanks and
+// duplicates.
+func splitIDs(value string) []string {
+	ids := []string{}
+
+	for id := range strings.SplitSeq(value, ",") {
 		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
@@ -228,9 +267,17 @@ func pendingKeyIDs(secret *corev1.Secret) []string {
 }
 
 // expireReplacedKeys expires every pending key identifier except the
-// current key's, with the current key, then records what is still pending.
-// A key the instance no longer knows counts as expired.
-func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, currentKey string, pending []string, okMessage string) stageResult {
+// current key's, with the current key, then records what is still pending
+// on the Secret and drops the namespace's orphaned identifiers, which are
+// now either expired or tracked there. A key the instance no longer knows
+// counts as expired.
+//
+// The success message is the same whether or not keys were just expired,
+// so a successful replacement is not followed by a status rewrite on the
+// next reconcile (W-07); the expiry itself is logged.
+func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, currentKey string, pending, orphaned []string) stageResult {
+	okMessage := adminKeyVerifiedMessage(namespace)
+
 	if len(pending) == 0 {
 		return succeeded(okMessage)
 	}
@@ -268,6 +315,10 @@ func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, cu
 		return res
 	}
 
+	if res := r.forgetOrphanedKeyIDs(ctx, namespace, orphaned); !res.ok {
+		return res
+	}
+
 	if len(remaining) > 0 {
 		err := errors.Join(errs...)
 
@@ -279,7 +330,9 @@ func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, cu
 		}
 	}
 
-	return succeeded(okMessage + "; replaced keys expired")
+	logf.FromContext(ctx).Info("replaced admin API keys expired", "namespace", namespace, "count", len(pending))
+
+	return succeeded(okMessage)
 }
 
 // recordPendingKeyIDs rewrites (or removes) annotation

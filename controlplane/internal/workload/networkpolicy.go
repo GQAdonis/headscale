@@ -3,6 +3,7 @@ package workload
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -28,6 +29,9 @@ const (
 	AnnotationPeers = "tenancy.know-me.tools/peers"
 
 	labelNamespaceName = "kubernetes.io/metadata.name"
+	// tenantNamespacePrefix starts every tenant namespace; it equals the
+	// prefix internal/naming derives (tenant-<name>), pinned by a test.
+	tenantNamespacePrefix = "tenant-"
 	postgresPort       = 5432
 	dnsPort            = 53
 )
@@ -100,15 +104,30 @@ func DefaultNetworkConfig(operatorNamespace string) NetworkConfig {
 	}
 }
 
-// Validate checks every namespace name and label.
+// Validate checks every namespace name and label (W-21):
+//
+//   - every peer namespace is a DNS-1123 label and is not a tenant
+//     namespace (tenant-*), so a misconfigured flag cannot open a tenant's
+//     headscale to another tenant's pods;
+//   - the gateway and operator peers select pods by a non-empty label set:
+//     an empty set would admit every pod of their namespace on port 8080.
+//
+// Postgres and DNS peers may select a whole namespace (empty labels).
 func (c NetworkConfig) Validate() error {
-	for what, p := range map[string]Peer{"gateway": c.Gateway, "operator": c.Operator, "postgres": c.Postgres, "dns": c.DNS} {
-		if errs := validation.IsDNS1123Label(p.Namespace); len(errs) > 0 {
-			return fmt.Errorf("%w: %s namespace %q", ErrNetworkConfig, what, p.Namespace)
-		}
+	peers := []struct {
+		what           string
+		peer           Peer
+		requiresLabels bool
+	}{
+		{what: "gateway", peer: c.Gateway, requiresLabels: true},
+		{what: "operator", peer: c.Operator, requiresLabels: true},
+		{what: "postgres", peer: c.Postgres},
+		{what: "dns", peer: c.DNS},
+	}
 
-		if err := validateLabels(p.PodLabels); err != nil {
-			return fmt.Errorf("%w: %s pod labels: %w", ErrNetworkConfig, what, err)
+	for _, p := range peers {
+		if err := p.peer.validate(p.requiresLabels); err != nil {
+			return fmt.Errorf("%w: %s %w", ErrNetworkConfig, p.what, err)
 		}
 	}
 
@@ -118,6 +137,27 @@ func (c NetworkConfig) Validate() error {
 
 	if err := validateLabels(c.MonitoringNamespaceLabels); err != nil {
 		return fmt.Errorf("%w: monitoring namespace labels: %w", ErrNetworkConfig, err)
+	}
+
+	return nil
+}
+
+// validate checks one peer; requiresLabels refuses an empty pod selector.
+func (p Peer) validate(requiresLabels bool) error {
+	if errs := validation.IsDNS1123Label(p.Namespace); len(errs) > 0 {
+		return fmt.Errorf("namespace %q: %v", p.Namespace, errs)
+	}
+
+	if strings.HasPrefix(p.Namespace, tenantNamespacePrefix) {
+		return fmt.Errorf("namespace %q is a tenant namespace (%s*)", p.Namespace, tenantNamespacePrefix)
+	}
+
+	if requiresLabels && len(p.PodLabels) == 0 {
+		return errors.New("pod labels are empty (would admit every pod in the namespace)")
+	}
+
+	if err := validateLabels(p.PodLabels); err != nil {
+		return fmt.Errorf("pod labels: %w", err)
 	}
 
 	return nil

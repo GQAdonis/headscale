@@ -29,7 +29,12 @@ spec:
           targetLabel: tenant
           action: replace
         # Drop targets whose tenant label is empty (defensive; the selector
-        # already requires the label).
+        # already requires the label). The regex must be stated and
+        # non-empty (W-12): the Prometheus Operator omits an empty regex
+        # from the generated relabel config, Prometheus then defaults it to
+        # (.*), and the rule drops every target. Prometheus anchors relabel
+        # regexes, so ^$ matches only the empty value.
+        # controlplane/hack/check_monitoring_render.sh asserts this rule.
         - sourceLabels: [__meta_kubernetes_service_label_tenant]
-          regex: ""
+          regex: "^$"
           action: drop

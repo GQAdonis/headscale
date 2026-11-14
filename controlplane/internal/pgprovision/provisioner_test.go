@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -96,6 +98,16 @@ type fakeConn struct {
 
 	// lockErr is returned by the capacity advisory lock statement.
 	lockErr error
+	// onLock runs before each advisory lock statement is answered.
+	onLock func()
+	// restrictErrs are returned, one per call, by the tenant database's
+	// REVOKE ... FROM PUBLIC; a nil entry (or an exhausted list) succeeds.
+	restrictErrs []error
+	// grantees are the roles holding an explicit CONNECT or TEMPORARY
+	// grant on the tenant database.
+	grantees []string
+	// rollbacks record the context state each ROLLBACK ran with.
+	rollbacks []rollbackCall
 	// onRoleLookup runs before each role lookup is answered.
 	onRoleLookup func()
 
@@ -103,6 +115,14 @@ type fakeConn struct {
 	args  [][]any
 	// stmts records every statement and query, in order.
 	stmts []string
+}
+
+// rollbackCall is the state of the context a ROLLBACK ran with, captured
+// at the call (the context is cancelled once the rollback returns).
+type rollbackCall struct {
+	err         error
+	deadline    time.Time
+	hasDeadline bool
 }
 
 func newFakeConn() *fakeConn {
@@ -113,14 +133,36 @@ func (f *fakeConn) dialer() dialFunc {
 	return func(context.Context, *pgx.ConnConfig) (conn, error) { return f, nil }
 }
 
-func (f *fakeConn) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+func (f *fakeConn) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	f.execs = append(f.execs, sql)
 	f.args = append(f.args, args)
 	f.stmts = append(f.stmts, sql)
 
+	tenantPublicRevoke := strings.HasPrefix(sql, `REVOKE CONNECT, TEMPORARY ON DATABASE "`) && strings.HasSuffix(sql, " FROM PUBLIC")
+
 	switch {
-	case sql == capacityLockSQL && f.lockErr != nil:
-		return pgconn.CommandTag{}, f.lockErr
+	case sql == "ROLLBACK":
+		deadline, ok := ctx.Deadline()
+		f.rollbacks = append(f.rollbacks, rollbackCall{err: ctx.Err(), deadline: deadline, hasDeadline: ok})
+	case sql == capacityLockSQL:
+		if f.onLock != nil {
+			f.onLock()
+		}
+
+		if f.lockErr != nil {
+			return pgconn.CommandTag{}, f.lockErr
+		}
+	case tenantPublicRevoke && len(f.restrictErrs) > 0:
+		err := f.restrictErrs[0]
+		f.restrictErrs = f.restrictErrs[1:]
+
+		if err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	case strings.HasPrefix(sql, `REVOKE CONNECT, TEMPORARY ON DATABASE "`):
+		quoted := sql[strings.LastIndex(sql, " FROM ")+len(" FROM "):]
+		grantee := strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(quoted, `"`), `"`), `""`, `"`)
+		f.grantees = slices.DeleteFunc(f.grantees, func(g string) bool { return g == grantee })
 	case strings.HasPrefix(sql, "CREATE ROLE"):
 		f.roleExists = true
 		f.tenantRoles++
@@ -140,6 +182,8 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	f.stmts = append(f.stmts, sql)
 
 	switch {
+	case strings.Contains(sql, "aclexplode"):
+		return fakeRow{vals: []any{slices.Clone(f.grantees)}}
 	case strings.Contains(sql, "current_setting"):
 		return fakeRow{vals: []any{f.maxConnections, f.reserved, f.tenantRoles}}
 	case strings.Contains(sql, "pg_database"):
@@ -203,6 +247,8 @@ func (r fakeRow) Scan(dest ...any) error {
 			*d, _ = r.vals[i].(bool)
 		case *int:
 			*d, _ = r.vals[i].(int)
+		case *[]string:
+			*d, _ = r.vals[i].([]string)
 		default:
 			return fmt.Errorf("fake row: unsupported target %T", d)
 		}
@@ -412,6 +458,8 @@ func stmtKind(sql string) string {
 	switch {
 	case sql == capacityLockSQL:
 		return "LOCK"
+	case strings.Contains(sql, "aclexplode"):
+		return "ACL?"
 	case strings.Contains(sql, "current_setting('max_connections')"):
 		return "COUNT"
 	case strings.Contains(sql, "pg_roles WHERE rolname = $1"):
@@ -435,24 +483,37 @@ func stmtKind(sql string) string {
 // kindsBetween returns the statement kinds from the first BEGIN through the
 // first COMMIT or ROLLBACK.
 func kindsBetween(stmts []string) []string {
-	var out []string
+	txs := transactions(stmts)
+	if len(txs) == 0 {
+		return nil
+	}
 
-	started := false
+	return txs[0]
+}
+
+// transactions returns the statement kinds of every transaction, each from
+// its BEGIN through its COMMIT or ROLLBACK.
+func transactions(stmts []string) [][]string {
+	var (
+		out [][]string
+		cur []string
+	)
 
 	for _, sql := range stmts {
 		k := stmtKind(sql)
 		if k == "BEGIN" {
-			started = true
+			cur = []string{}
 		}
 
-		if !started {
+		if cur == nil {
 			continue
 		}
 
-		out = append(out, k)
+		cur = append(cur, k)
 
 		if k == "COMMIT" || k == "ROLLBACK" {
-			break
+			out = append(out, cur)
+			cur = nil
 		}
 	}
 
@@ -468,7 +529,7 @@ func TestEnsure_CapacityCheckSerializedUnderAdvisoryLock(t *testing.T) {
 
 	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
 	require.Equal(t,
-		[]string{"BEGIN", "LOCK", "ROLE?", "COUNT", "CREATE ROLE", "COMMENT ON ROLE", "COMMIT"},
+		[]string{"BEGIN", "SET", "LOCK", "ROLE?", "COUNT", "CREATE ROLE", "COMMENT ON ROLE", "COMMIT"},
 		kindsBetween(fc.stmts), fc.stmts)
 	require.Contains(t, capacityLockSQL, "pg_advisory_xact_lock(pg_catalog.hashtext('tenancy.know-me.tools/capacity'))")
 }
@@ -481,7 +542,7 @@ func TestEnsure_CapacityRefusalRollsBackUnderLock(t *testing.T) {
 
 	err := p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID)
 	require.ErrorIs(t, err, ErrCapacity)
-	require.Equal(t, []string{"BEGIN", "LOCK", "ROLE?", "COUNT", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
+	require.Equal(t, []string{"BEGIN", "SET", "LOCK", "ROLE?", "COUNT", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
 }
 
 // A lock wait beyond lock_timeout is a transient error: nothing is
@@ -496,7 +557,7 @@ func TestEnsure_CapacityLockTimeoutIsTransient(t *testing.T) {
 	require.ErrorIs(t, err, ErrCapacityLockBusy)
 	require.NotErrorIs(t, err, ErrCapacity)
 	require.False(t, fc.touchedRole())
-	require.Equal(t, []string{"BEGIN", "LOCK", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
+	require.Equal(t, []string{"BEGIN", "SET", "LOCK", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
 }
 
 // A role another creator made while we waited for the lock is not counted
@@ -518,6 +579,6 @@ func TestEnsure_RoleCreatedWhileWaitingForLock(t *testing.T) {
 	}
 
 	require.NoError(t, p.Ensure(context.Background(), "hs_alpha", GeneratePassword(), testOwnerUID))
-	require.Equal(t, []string{"BEGIN", "LOCK", "ROLE?", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
+	require.Equal(t, []string{"BEGIN", "SET", "LOCK", "ROLE?", "ROLLBACK"}, kindsBetween(fc.stmts), fc.stmts)
 	require.False(t, fc.executed("CREATE ROLE"))
 }

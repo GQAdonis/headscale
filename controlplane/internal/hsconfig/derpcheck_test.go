@@ -44,6 +44,14 @@ func TestCheckDERPConfig(t *testing.T) {
 		{name: "second region", mutate: func(f map[string]string) { f[DERPMapFileName] = twoRegions }},
 		{name: "missing DERP map", mutate: func(f map[string]string) { delete(f, DERPMapFileName) }},
 		{name: "missing config", mutate: func(f map[string]string) { delete(f, ConfigFileName) }},
+		// W-19: a missing urls key means headscale's default (the public
+		// Tailscale DERP map), not an empty list.
+		{name: "missing derp.urls key", mutate: func(f map[string]string) {
+			f[ConfigFileName] = strings.Replace(f[ConfigFileName], "\n  urls: []", "", 1)
+		}},
+		{name: "null derp.urls", mutate: func(f map[string]string) {
+			f[ConfigFileName] = strings.Replace(f[ConfigFileName], "urls: []", "urls: null", 1)
+		}},
 		{name: "extra derp path", mutate: func(f map[string]string) {
 			f[ConfigFileName] = strings.Replace(f[ConfigFileName], "- /etc/headscale/derp.yaml", "- /etc/headscale/derp.yaml\n    - /tmp/other.yaml", 1)
 		}},

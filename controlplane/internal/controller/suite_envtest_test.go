@@ -7,9 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -20,7 +18,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/fakeheadscale"
@@ -154,14 +151,16 @@ func startManager(env *envtest.Environment, cfg *rest.Config) (*envSuite, error)
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
+		// As cmd/operator managerCacheOptions and managerClientOptions.
 		Cache: cache.Options{
+			DefaultLabelSelector: managed,
 			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Namespace{}:           {Label: managed},
-				&networkingv1.NetworkPolicy{}: {Label: managed},
-				&appsv1.Deployment{}:          {Label: managed},
-				&gatewayv1.HTTPRoute{}:        {Label: managed},
+				&tenancyv1alpha1.Tenant{}: {Label: labels.Everything()},
 			},
 		},
+		Client: client.Options{Cache: &client.CacheOptions{
+			DisableFor: []client.Object{&corev1.Secret{}, &corev1.ConfigMap{}},
+		}},
 	})
 	if err != nil {
 		cancel()

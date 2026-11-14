@@ -1,7 +1,7 @@
 # Control plane module tasks. Run from controlplane/.
 #
 # Root `go build ./...` / `go test ./...` never descend into this nested
-# module; these targets (and ci/controlplane.yml) are the only checks that
+# module; these targets (and .github/workflows/controlplane.yml) are the only checks that
 # cover it.
 
 SHELL := /usr/bin/env bash
@@ -31,9 +31,18 @@ manifests: ## Generate the Tenant CRD, the operator ClusterRole/Role and the per
 	$(CONTROLLER_GEN) rbac:roleName=controlplane-operator paths=./internal/controller/... output:rbac:artifacts:config=$(DEPLOY_DIR)/base/rbac
 	$(CONTROLLER_GEN) rbac:roleName=controlplane-tenant-workload paths=./internal/tenantrbac/... output:rbac:artifacts:config=$(DEPLOY_DIR)/base/rbac/tenant-workload
 
+# Every path controller-gen writes to (generate and manifests above).
+GENERATED_PATHS := ./api $(DEPLOY_DIR)/base/crd $(DEPLOY_DIR)/base/rbac
+
 .PHONY: verify-generated
-verify-generated: generate manifests ## Fail if generated files are stale.
-	git diff --exit-code -- . $(DEPLOY_DIR)/base/crd $(DEPLOY_DIR)/base/rbac
+verify-generated: generate manifests ## Fail if generated files are stale or new generated files are untracked (W-05).
+	git diff --exit-code -- . $(GENERATED_PATHS)
+	@changed=$$(git status --porcelain --untracked-files=all -- $(GENERATED_PATHS)); \
+	if [ -n "$$changed" ]; then \
+		echo "verify-generated: generated output is not committed (untracked or modified):"; \
+		echo "$$changed"; \
+		exit 1; \
+	fi
 
 ##@ Checks
 
@@ -77,5 +86,9 @@ import-guard: ## Constraint controlplane-isolated-from-core: only gen/client/v1 
 deploy-render: ## kustomize build every entry point under deploy/ and check for Secret data.
 	./hack/check-deploy.sh $(DEPLOY_DIR)
 
+.PHONY: monitoring-render
+monitoring-render: ## DB-1: ServiceMonitor relabel check on overlays/dev-monitoring, plus its negative control.
+	./hack/check_monitoring_render.sh
+
 .PHONY: ci
-ci: verify-generated vet build import-guard test test-postgres test-race lint deploy-render
+ci: verify-generated vet build import-guard test test-postgres test-race lint deploy-render monitoring-render

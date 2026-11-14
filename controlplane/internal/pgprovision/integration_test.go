@@ -44,8 +44,6 @@ const (
 	sqlStateInsufficientPrivilege = "42501"
 	// sqlStateTooManyConnections is returned past a role's CONNECTION LIMIT.
 	sqlStateTooManyConnections = "53300"
-	// sqlStateInternalError carries "tuple concurrently updated".
-	sqlStateInternalError = "XX000"
 	// maxTransientRetries bounds retries of transient errors in the
 	// concurrency test, as the controller's backoff would.
 	maxTransientRetries = 5
@@ -539,10 +537,11 @@ func TestIntegration_ConcurrentProvisionersRespectCapacity(t *testing.T) {
 
 			password := GeneratePassword()
 
-			// Concurrent GRANT/REVOKE on the shared maintenance database
-			// can fail with "tuple concurrently updated" (XX000); the
-			// controller retries such transient errors with backoff, and
-			// so does this test. Capacity refusals are never retried.
+			// The PUBLIC revoke is serialized under the provisioning lock
+			// (D-01), so XX000 is not expected; the retry only mirrors the
+			// controller's backoff for transient errors and is pinned to
+			// zero by TestIntegration_ConcurrentProvisioningNoConcurrentUpdateError.
+			// Capacity refusals are never retried.
 			for range maxTransientRetries {
 				errs[i] = New(s.admin, WithConnectionLimit(limit)).Ensure(ctx, name, password, ownerUID(name))
 				if !hasSQLState(errs[i], sqlStateInternalError) {
@@ -573,4 +572,152 @@ func TestIntegration_ConcurrentProvisionersRespectCapacity(t *testing.T) {
 		"only budget-allowed roles exist")
 	require.Equal(t, allowed,
 		s.adminQueryInt(t, `SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname LIKE 'hs\_cap\_race\_%'`))
+}
+
+// holdProvisioningLock takes the provisioning advisory lock in a separate
+// admin session and returns a function that releases it.
+func (s *postgresServer) holdProvisioningLock(t *testing.T) func() {
+	t.Helper()
+
+	ctx := context.Background()
+
+	cfg, err := s.admin.adminConnConfig("postgres")
+	require.NoError(t, err)
+
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+
+	// A session-level lock on the same key conflicts with the
+	// provisioner's transaction-level lock.
+	_, err = c.Exec(ctx, "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext('"+capacityLockName+"'))")
+	require.NoError(t, err)
+
+	var once sync.Once
+
+	release := func() {
+		once.Do(func() { _ = c.Close(ctx) }) // closing the session releases the lock
+	}
+	t.Cleanup(release)
+
+	return release
+}
+
+// W-13 "Lock held by another session" and "Deadline-free context still
+// bounded": with the provisioning lock held elsewhere, Ensure returns the
+// lock-busy error within the reconcile deadline, or within the default
+// bound when the context has none; it never blocks and never succeeds.
+func TestIntegration_LockWaitBounded(t *testing.T) {
+	s := requirePostgres(t)
+
+	release := s.holdProvisioningLock(t)
+
+	t.Run("reconcile deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		err := New(s.admin).Ensure(ctx, "hs_lockwait_a", GeneratePassword(), ownerUID("hs_lockwait_a"))
+		require.ErrorIs(t, err, ErrCapacityLockBusy)
+		require.Less(t, time.Since(start), 3*time.Second)
+	})
+
+	t.Run("no deadline uses the default bound", func(t *testing.T) {
+		start := time.Now()
+		err := New(s.admin, WithLockWait(time.Second)).Ensure(context.Background(),
+			"hs_lockwait_b", GeneratePassword(), ownerUID("hs_lockwait_b"))
+		require.ErrorIs(t, err, ErrCapacityLockBusy)
+		require.Less(t, time.Since(start), 3*time.Second)
+	})
+
+	require.Zero(t, s.adminQueryInt(t,
+		`SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname LIKE 'hs\_lockwait\_%'`),
+		"nothing is created while the lock is held")
+
+	// Positive control: once the lock is released the same call converges.
+	release()
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres", `DROP DATABASE IF EXISTS hs_lockwait_a`, `DROP ROLE IF EXISTS hs_lockwait_a`)
+	})
+	require.NoError(t, New(s.admin, WithConnectionLimit(MinConnectionLimit)).Ensure(context.Background(),
+		"hs_lockwait_a", GeneratePassword(), ownerUID("hs_lockwait_a")))
+}
+
+// D-01 "Concurrent provisioning": five tenants provisioned at once against
+// one server all succeed on the first attempt; the PUBLIC revoke is
+// serialized under the provisioning lock, so no XX000 reaches the caller.
+func TestIntegration_ConcurrentProvisioningNoConcurrentUpdateError(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	const tenants = 5
+
+	names := make([]string, tenants)
+	for i := range names {
+		names[i] = fmt.Sprintf("hs_d01_%d", i)
+	}
+
+	t.Cleanup(func() {
+		for _, name := range names {
+			ident := pgx.Identifier{name}.Sanitize()
+			s.adminExec(t, "postgres", "DROP DATABASE IF EXISTS "+ident, "DROP ROLE IF EXISTS "+ident)
+		}
+	})
+
+	start := make(chan struct{})
+	errs := make([]error, tenants)
+
+	var wg sync.WaitGroup
+
+	for i, name := range names {
+		wg.Go(func() {
+			<-start
+
+			// No retry here: the controller's backoff must not be needed.
+			errs[i] = New(s.admin, WithConnectionLimit(MinConnectionLimit)).
+				Ensure(ctx, name, GeneratePassword(), ownerUID(name))
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		require.NoError(t, err, "tenant %s", names[i])
+		require.False(t, hasSQLState(err, sqlStateInternalError))
+	}
+
+	require.Equal(t, tenants, s.adminQueryInt(t,
+		`SELECT count(*)::int FROM pg_catalog.pg_database
+		  WHERE datname LIKE 'hs\_d01\_%' AND NOT has_database_privilege('public', oid, 'CONNECT')`))
+}
+
+// W-15 "Explicit cross-tenant grant removed": an out-of-band GRANT CONNECT
+// to another tenant's role is revoked by the next Ensure of the database's
+// tenant; the owner and the admin still connect.
+func TestIntegration_ExplicitCrossTenantGrantRemoved(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	alphaPassword := GeneratePassword()
+	bravoPassword := GeneratePassword()
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_w15_alpha", alphaPassword, ownerUID("hs_w15_alpha")))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_w15_bravo", bravoPassword, ownerUID("hs_w15_bravo")))
+
+	s.adminExec(t, "postgres",
+		`GRANT CONNECT ON DATABASE hs_w15_bravo TO hs_w15_alpha`,
+		`GRANT TEMPORARY ON DATABASE hs_w15_bravo TO hs_w15_alpha`)
+
+	// Positive control: the planted grant really lets alpha in.
+	require.NoError(t, s.ping(ctx, "hs_w15_alpha", Password(alphaPassword), "hs_w15_bravo"))
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_w15_bravo", bravoPassword, ownerUID("hs_w15_bravo")))
+
+	requireSQLState(t, s.ping(ctx, "hs_w15_alpha", Password(alphaPassword), "hs_w15_bravo"), sqlStateInsufficientPrivilege)
+	require.NoError(t, s.ping(ctx, "hs_w15_bravo", Password(bravoPassword), "hs_w15_bravo"), "owner still connects")
+	require.NoError(t, s.ping(ctx, adminUser, s.admin.Password, "hs_w15_bravo"), "admin still connects")
+	require.Zero(t, s.adminQueryInt(t,
+		`SELECT count(*)::int FROM pg_catalog.pg_database
+		  WHERE datname = 'hs_w15_bravo' AND has_database_privilege('hs_w15_alpha', oid, 'TEMPORARY')`),
+		"TEMPORARY is revoked too")
 }

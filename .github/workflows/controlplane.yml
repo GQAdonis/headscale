@@ -1,14 +1,12 @@
-# Module-scoped CI for the nested controlplane module and deploy/.
+# Module-scoped CI for the nested controlplane module and deploy/ (D-03).
 #
 # Root workflows run `go build ./...` / `go test ./...` from the repository
-# root, which never descends into controlplane/ (its own go.mod). This job is
-# the only CI that compiles, vets, tests and lints the operator and renders
-# deploy/.
+# root, which never descends into controlplane/ (its own go.mod). This
+# workflow is the only CI that builds, vets, tests and lints the operator
+# and renders deploy/.
 #
-# Placement: this file is kept outside .github/ on purpose so it is not part
-# of upstream headscale PRs. To activate it on the fork, copy it to
-# .github/workflows/controlplane.yml on the multi-tenant branch only (the
-# lead decides; see the add-tenant-operator-foundation report).
+# Fork-only: this file is excluded when preparing upstream headscale pull
+# requests (operator decision 6). Replaces the former controlplane/ci/controlplane.yml.
 name: controlplane
 
 on:
@@ -38,18 +36,20 @@ defaults:
 
 jobs:
   go:
+    name: build, vet, test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@v6
         with:
+          # The Go version comes from the module's own go.mod.
           go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
 
       - name: go mod tidy is clean
         run: go mod tidy && git diff --exit-code -- go.mod go.sum
 
-      - name: generated code and manifests are current
+      - name: generated code and manifests are current (incl. untracked output)
         run: make verify-generated
 
       - name: build
@@ -71,9 +71,10 @@ jobs:
         run: make test-race
 
   lint:
+    name: golangci-lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@v6
         with:
           go-version-file: controlplane/go.mod
@@ -85,14 +86,34 @@ jobs:
           args: --timeout 5m
 
   deploy:
+    name: kustomize render
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - name: install kustomize
-        uses: imranismail/setup-kustomize@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@v6
         with:
-          kustomize-version: "5.7.1"
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+
+      - name: install kustomize
+        run: |
+          GOBIN="${RUNNER_TEMP}/bin" go install sigs.k8s.io/kustomize/kustomize/v5@v5.7.1
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
       - name: install PyYAML
         run: python3 -m pip install --user pyyaml
-      - name: render every deploy/ entry point (deploy-renders, no-credentials-in-deploy)
+
+      - name: kustomize build every entry point
+        working-directory: .
+        run: |
+          set -euo pipefail
+          for d in deploy/base deploy/overlays/*/; do
+            echo "kustomize build ${d}"
+            kustomize build "${d}" >/dev/null
+          done
+
+      - name: rendered policy checks (deploy-renders, no-credentials-in-deploy)
         run: ./hack/check-deploy.sh ../deploy
+
+      - name: ServiceMonitor relabel check and negative control (DB-1)
+        run: ./hack/check_monitoring_render.sh

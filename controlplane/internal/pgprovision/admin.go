@@ -14,7 +14,9 @@
 //     is built without the password, and any error whose text contains
 //     credential material is replaced by a generic one.
 //
-// The package does not log.
+// The package logs only bounded retries of a concurrent catalog update,
+// through the logr logger carried by the context; it never logs
+// credential material.
 package pgprovision
 
 import (

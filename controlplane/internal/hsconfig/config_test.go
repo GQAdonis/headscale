@@ -183,6 +183,11 @@ func TestRenderRefusesUnsafeServerURL(t *testing.T) {
 		{name: "deep subdomain", serverURL: "https://hs.alpha.know-me.tools", base: "know-me.tools", wantErr: ErrServerURLSuffix},
 		{name: "http scheme", serverURL: "http://alpha.know-me.tools", base: "alpha.ts.know-me.tools", wantErr: ErrServerURLInvalid},
 		{name: "no host", serverURL: "https://", base: "alpha.ts.know-me.tools", wantErr: ErrServerURLInvalid},
+		// W-20: non-canonical base domains are refused, not rendered.
+		{name: "empty base domain", serverURL: "https://alpha.know-me.tools", base: "", wantErr: ErrBaseDomainInvalid},
+		{name: "uppercase base domain", serverURL: "https://alpha.know-me.tools", base: "Alpha.TS.know-me.tools", wantErr: ErrBaseDomainInvalid},
+		{name: "trailing-dot base domain", serverURL: "https://alpha.know-me.tools", base: "alpha.ts.know-me.tools.", wantErr: ErrBaseDomainInvalid},
+		{name: "invalid characters", serverURL: "https://alpha.know-me.tools", base: "alpha_ts.know-me.tools", wantErr: ErrBaseDomainInvalid},
 	}
 
 	for _, tt := range tests {
@@ -212,6 +217,14 @@ func TestCheckServerURL(t *testing.T) {
 		{name: "port ignored", serverURL: "https://alpha.know-me.tools:443", base: "alpha.know-me.tools", wantErr: ErrServerURLSame},
 		{name: "same", serverURL: "https://know-me.tools", base: "know-me.tools", wantErr: ErrServerURLSame},
 		{name: "suffix", serverURL: "https://a.b.know-me.tools", base: "b.know-me.tools", wantErr: ErrServerURLSuffix},
+		// W-20: the server host is compared as DNS compares names, so
+		// case and a trailing dot cannot hide an equal or nested host.
+		{name: "uppercase host same", serverURL: "https://Know-Me.Tools", base: "know-me.tools", wantErr: ErrServerURLSame},
+		{name: "trailing-dot host same", serverURL: "https://know-me.tools.", base: "know-me.tools", wantErr: ErrServerURLSame},
+		{name: "uppercase host suffix", serverURL: "https://A.B.Know-Me.Tools", base: "b.know-me.tools", wantErr: ErrServerURLSuffix},
+		{name: "empty base", serverURL: "https://alpha.know-me.tools", base: "", wantErr: ErrBaseDomainInvalid},
+		{name: "uppercase base", serverURL: "https://alpha.know-me.tools", base: "Know-Me.Tools", wantErr: ErrBaseDomainInvalid},
+		{name: "trailing-dot base", serverURL: "https://alpha.know-me.tools", base: "ts.know-me.tools.", wantErr: ErrBaseDomainInvalid},
 	}
 
 	for _, tt := range tests {

@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Errors returned by the safety checks. They mirror headscale's own config
@@ -20,6 +22,11 @@ var (
 	ErrServerURLSuffix = errors.New("server_url host is a subdomain of dns.base_domain")
 	// ErrServerURLInvalid means server_url is not an absolute https URL.
 	ErrServerURLInvalid = errors.New("server_url is not an absolute https URL with a host")
+	// ErrBaseDomainInvalid means dns.base_domain is empty or not in
+	// canonical form: a lowercase DNS-1123 subdomain without a trailing
+	// dot (W-20). It is refused, not rewritten, so the comparison with
+	// server_url and the rendered value are the same string.
+	ErrBaseDomainInvalid = errors.New("dns.base_domain is not a canonical domain name")
 	// ErrPrefixOutOfRange means a tenant prefix is not inside the Tailscale
 	// range for its family (100.64.0.0/10 or fd7a:115c:a1e0::/48).
 	ErrPrefixOutOfRange = errors.New("prefix is outside the Tailscale range")
@@ -45,13 +52,24 @@ var (
 // MagicDNS would resolve the control server's own name inside the tailnet
 // and clients could lose the control plane and DERP. It also requires an
 // absolute https URL, which headscale does not but every tenant URL is.
+//
+// baseDomain must be canonical (CheckBaseDomain); the server_url host is
+// compared case-insensitively and without a trailing dot, as DNS does, so
+// "Alpha.Know-Me.Tools." cannot slip past a lowercase base domain.
 func CheckServerURL(serverURL, baseDomain string) error {
+	if err := CheckBaseDomain(baseDomain); err != nil {
+		return err
+	}
+
 	u, err := url.Parse(serverURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 		return fmt.Errorf("%w: %q", ErrServerURLInvalid, serverURL)
 	}
 
-	host := u.Hostname()
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return fmt.Errorf("%w: %q", ErrServerURLInvalid, serverURL)
+	}
 
 	if host == baseDomain {
 		return fmt.Errorf("%w: %q", ErrServerURLSame, host)
@@ -59,6 +77,25 @@ func CheckServerURL(serverURL, baseDomain string) error {
 
 	if strings.HasSuffix(host, "."+baseDomain) {
 		return fmt.Errorf("%w: %q under %q", ErrServerURLSuffix, host, baseDomain)
+	}
+
+	return nil
+}
+
+// CheckBaseDomain requires a non-empty, lowercase DNS-1123 subdomain with
+// no trailing dot (W-20).
+func CheckBaseDomain(baseDomain string) error {
+	switch {
+	case baseDomain == "":
+		return fmt.Errorf("%w: empty", ErrBaseDomainInvalid)
+	case strings.HasSuffix(baseDomain, "."):
+		return fmt.Errorf("%w: %q has a trailing dot", ErrBaseDomainInvalid, baseDomain)
+	case strings.ToLower(baseDomain) != baseDomain:
+		return fmt.Errorf("%w: %q is not lowercase", ErrBaseDomainInvalid, baseDomain)
+	}
+
+	if msgs := validation.IsDNS1123Subdomain(baseDomain); len(msgs) > 0 {
+		return fmt.Errorf("%w: %q: %s", ErrBaseDomainInvalid, baseDomain, strings.Join(msgs, "; "))
 	}
 
 	return nil

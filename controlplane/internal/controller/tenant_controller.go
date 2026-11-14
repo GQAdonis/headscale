@@ -87,11 +87,20 @@ type TenantReconciler struct {
 	// GatewayControllerName is the controllerName whose HTTPRoute parent
 	// status counts as acceptance; empty means DefaultGatewayControllerName.
 	GatewayControllerName string
-	// WatchRoutes registers a watch on HTTPRoutes. cmd/operator sets it when
-	// the Gateway API CRDs are installed at start; without them the watch
-	// would stop the manager from starting, and RouteReady reports
-	// GatewayAPIUnavailable instead.
+	// WatchRoutes registers a watch on HTTPRoutes at setup. cmd/operator
+	// sets it when the Gateway API CRDs are installed at start; without them
+	// the watch would stop the manager from starting. Otherwise the route
+	// stage re-discovers the API on each reconcile that finds it absent,
+	// starts the watch once it is served, and reports GatewayAPIUnavailable
+	// until then (D-02).
 	WatchRoutes bool
+	// DisableGatewayAPIRediscovery is a test hook (scenario DB-2's negative
+	// control): when set, a Gateway API missing at setup is never looked
+	// for again and RouteReady stays GatewayAPIUnavailable.
+	DisableGatewayAPIRediscovery bool
+	// GatewayAPIRecheck is the requeue while the Gateway API is absent; 0
+	// means DefaultGatewayAPIRecheck.
+	GatewayAPIRecheck time.Duration
 	// InstanceURL maps a tenant namespace to its /api/v1 base URL; nil means
 	// http://headscale.<namespace>.svc:8080. Tests point it at a fake.
 	InstanceURL func(namespace string) string
@@ -113,6 +122,10 @@ type TenantReconciler struct {
 	// ExecTimeout bounds `headscale apikeys create`; 0 means
 	// DefaultExecTimeout.
 	ExecTimeout time.Duration
+
+	// routeWatch is the deferred HTTPRoute watch, set by SetupWithManager
+	// when WatchRoutes is false.
+	routeWatch *routeWatch
 }
 
 // stageResult is the outcome of one provisioning stage.
@@ -352,10 +365,19 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		b = b.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(tenantForObject))
 	}
 
-	return b.
+	ctrlr, err := b.
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Named("tenant").
-		Complete(r)
+		Build(r)
+	if err != nil {
+		return fmt.Errorf("build tenant controller: %w", err)
+	}
+
+	if !r.WatchRoutes {
+		r.routeWatch = newRouteWatch(mgr.GetRESTMapper(), mgr.GetCache(), ctrlr)
+	}
+
+	return nil
 }
 
 func tenantForObject(_ context.Context, obj client.Object) []reconcile.Request {

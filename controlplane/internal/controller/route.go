@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
@@ -90,6 +91,12 @@ func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alp
 		return configInvalid(err)
 	}
 
+	// The Gateway API may have been installed after the operator started
+	// (D-02): re-discover it and start the HTTPRoute watch before writing.
+	if res, ready := r.ensureRouteWatch(ctx); !ready {
+		return res
+	}
+
 	ids := r.identifiers(tenant.Name)
 	desired := workload.HTTPRoute(tenant.Name, ids.Namespace, ids.Hostname, gw)
 	existing := &gatewayv1.HTTPRoute{}
@@ -100,12 +107,7 @@ func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alp
 
 	switch {
 	case isMissingAPI(err):
-		return stageResult{
-			reason: tenancyv1alpha1.ReasonGatewayAPIUnavailable,
-			message: fmt.Sprintf("the Gateway API (%s, %s) is not installed; install it with Envoy Gateway",
-				HTTPRouteGroupKind, gatewayv1.GroupVersion),
-			requeueAfter: permanentFailureRequeue,
-		}
+		return gatewayAPIUnavailable(r.gatewayAPIRecheck())
 	case err != nil:
 		return apiError("apply HTTPRoute "+workload.RouteName+" in "+ids.Namespace, err)
 	}
@@ -166,12 +168,7 @@ func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw worklo
 		}
 	}
 
-	msg := fmt.Sprintf("https://%s routed by Gateway %s to Service %s/%s", hostname, gw, route.Namespace, workload.ServiceName)
-	if !r.WatchRoutes {
-		msg += "; HTTPRoutes are not watched (Gateway API was missing at operator start), restart the operator to restore route drift promptly"
-	}
-
-	return succeeded(msg)
+	return succeeded(fmt.Sprintf("https://%s routed by Gateway %s to Service %s/%s", hostname, gw, route.Namespace, workload.ServiceName))
 }
 
 // findParentStatus returns the status the expected Gateway controller
@@ -209,8 +206,14 @@ func findParentStatus(parents []gatewayv1.RouteParentStatus, gw workload.Gateway
 // Fields the API server or a newer Gateway API version may add or default
 // (timeouts, retry, session persistence, useDefaultGateways) do not count
 // as drift, so a converged route is never rewritten in a loop.
+//
+// Inside the compared fields, values the API server fills in by default
+// (parentRef group and kind, backendRef group, kind and weight, the default
+// path match, match types) are normalized on both sides first, so a
+// server-defaulted route and a desired route that leaves them unset compare
+// equal (final review W-09). Neither input is modified.
 func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
-	if !equality.Semantic.DeepEqual(have.ParentRefs, want.ParentRefs) ||
+	if !equality.Semantic.DeepEqual(normalizedParentRefs(have.ParentRefs), normalizedParentRefs(want.ParentRefs)) ||
 		!equality.Semantic.DeepEqual(have.Hostnames, want.Hostnames) ||
 		len(have.Rules) != len(want.Rules) {
 		return false
@@ -219,15 +222,120 @@ func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
 	for i := range want.Rules {
 		h, w := have.Rules[i], want.Rules[i]
 
-		sameRule := equality.Semantic.DeepEqual(h.Matches, w.Matches) &&
+		sameRule := equality.Semantic.DeepEqual(normalizedMatches(h.Matches), normalizedMatches(w.Matches)) &&
 			equality.Semantic.DeepEqual(h.Filters, w.Filters) &&
-			equality.Semantic.DeepEqual(h.BackendRefs, w.BackendRefs)
+			equality.Semantic.DeepEqual(normalizedBackendRefs(h.BackendRefs), normalizedBackendRefs(w.BackendRefs))
 		if !sameRule {
 			return false
 		}
 	}
 
 	return true
+}
+
+// Gateway API v1 defaults (kubebuilder:default markers of the CRDs).
+const (
+	defaultParentKind  gatewayv1.Kind = "Gateway"
+	defaultBackendKind gatewayv1.Kind = "Service"
+	defaultPathValue                  = "/"
+	defaultWeight      int32          = 1
+)
+
+// normalizedParentRefs returns copies of refs with group and kind defaulted.
+func normalizedParentRefs(refs []gatewayv1.ParentReference) []gatewayv1.ParentReference {
+	out := make([]gatewayv1.ParentReference, len(refs))
+
+	for i := range refs {
+		ref := *refs[i].DeepCopy()
+		if ref.Group == nil {
+			ref.Group = ptr.To(gatewayv1.Group(gatewayv1.GroupName))
+		}
+
+		if ref.Kind == nil {
+			ref.Kind = ptr.To(defaultParentKind)
+		}
+
+		out[i] = ref
+	}
+
+	return out
+}
+
+// normalizedMatches returns copies of matches with the server defaults
+// applied: no matches means one PathPrefix "/" match, a match without a
+// path gets that path, and path, header and query parameter match types
+// default to PathPrefix and Exact.
+func normalizedMatches(matches []gatewayv1.HTTPRouteMatch) []gatewayv1.HTTPRouteMatch {
+	if len(matches) == 0 {
+		return []gatewayv1.HTTPRouteMatch{{Path: defaultPathMatch()}}
+	}
+
+	out := make([]gatewayv1.HTTPRouteMatch, len(matches))
+
+	for i := range matches {
+		m := *matches[i].DeepCopy()
+
+		switch {
+		case m.Path == nil:
+			m.Path = defaultPathMatch()
+		default:
+			if m.Path.Type == nil {
+				m.Path.Type = ptr.To(gatewayv1.PathMatchPathPrefix)
+			}
+
+			if m.Path.Value == nil {
+				m.Path.Value = ptr.To(defaultPathValue)
+			}
+		}
+
+		for j := range m.Headers {
+			if m.Headers[j].Type == nil {
+				m.Headers[j].Type = ptr.To(gatewayv1.HeaderMatchExact)
+			}
+		}
+
+		for j := range m.QueryParams {
+			if m.QueryParams[j].Type == nil {
+				m.QueryParams[j].Type = ptr.To(gatewayv1.QueryParamMatchExact)
+			}
+		}
+
+		out[i] = m
+	}
+
+	return out
+}
+
+func defaultPathMatch() *gatewayv1.HTTPPathMatch {
+	return &gatewayv1.HTTPPathMatch{
+		Type:  ptr.To(gatewayv1.PathMatchPathPrefix),
+		Value: ptr.To(defaultPathValue),
+	}
+}
+
+// normalizedBackendRefs returns copies of refs with group (core), kind
+// (Service) and weight (1) defaulted.
+func normalizedBackendRefs(refs []gatewayv1.HTTPBackendRef) []gatewayv1.HTTPBackendRef {
+	out := make([]gatewayv1.HTTPBackendRef, len(refs))
+
+	for i := range refs {
+		ref := *refs[i].DeepCopy()
+		if ref.Group == nil {
+			ref.Group = ptr.To(gatewayv1.Group(""))
+		}
+
+		if ref.Kind == nil {
+			ref.Kind = ptr.To(defaultBackendKind)
+		}
+
+		if ref.Weight == nil {
+			ref.Weight = ptr.To(defaultWeight)
+		}
+
+		out[i] = ref
+	}
+
+	return out
 }
 
 func truncate(s string, n int) string {

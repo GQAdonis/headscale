@@ -12,6 +12,7 @@ import (
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
+	"github.com/juanfont/headscale/controlplane/internal/naming"
 )
 
 // testImage has the shape of the image the e2e harness builds from this
@@ -236,4 +237,45 @@ func TestNetworkConfigValidate(t *testing.T) {
 	cfg = DefaultNetworkConfig("controlplane-system")
 	cfg.Gateway.PodLabels = map[string]string{"bad key!": "x"}
 	require.ErrorIs(t, cfg.Validate(), ErrNetworkConfig)
+}
+
+// W-21: flag misconfigurations that would widen the allow policies are
+// refused.
+func TestNetworkConfigValidate_RefusesWideningPeers(t *testing.T) {
+	require.NoError(t, DefaultNetworkConfig("controlplane-system").Validate(), "positive control")
+
+	tests := []struct {
+		name   string
+		mutate func(*NetworkConfig)
+	}{
+		{name: "gateway labels empty", mutate: func(c *NetworkConfig) { c.Gateway.PodLabels = nil }},
+		{name: "gateway labels empty map", mutate: func(c *NetworkConfig) { c.Gateway.PodLabels = map[string]string{} }},
+		{name: "operator labels empty", mutate: func(c *NetworkConfig) { c.Operator.PodLabels = nil }},
+		{name: "gateway in a tenant namespace", mutate: func(c *NetworkConfig) { c.Gateway.Namespace = "tenant-alpha" }},
+		{name: "operator in a tenant namespace", mutate: func(c *NetworkConfig) { c.Operator.Namespace = "tenant-bravo" }},
+		{name: "postgres in a tenant namespace", mutate: func(c *NetworkConfig) { c.Postgres.Namespace = "tenant-alpha" }},
+		{name: "dns in a tenant namespace", mutate: func(c *NetworkConfig) { c.DNS.Namespace = "tenant-x" }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultNetworkConfig("controlplane-system")
+			tt.mutate(&cfg)
+			require.ErrorIs(t, cfg.Validate(), ErrNetworkConfig)
+		})
+	}
+
+	// Postgres and DNS may still select a whole (non-tenant) namespace.
+	cfg := DefaultNetworkConfig("controlplane-system")
+	cfg.Postgres.PodLabels, cfg.DNS.PodLabels = nil, nil
+	require.NoError(t, cfg.Validate())
+
+	// "tenants" is not the tenant- prefix.
+	cfg = DefaultNetworkConfig("tenants")
+	require.NoError(t, cfg.Validate())
+}
+
+// The local tenant namespace prefix matches what internal/naming derives.
+func TestTenantNamespacePrefixMatchesNaming(t *testing.T) {
+	require.Equal(t, tenantNamespacePrefix+"alpha", naming.Derive("alpha").Namespace)
 }

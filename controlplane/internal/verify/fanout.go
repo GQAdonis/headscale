@@ -329,7 +329,17 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 				defer wg.Done()
 				defer func() { <-slots }()
 
-				results <- tenantResult{tenant: t.Tenant, outcome: f.call(ctx, t, body)}
+				outcome := f.call(ctx, t, body)
+
+				// Counted here, once per dispatched call, not where the
+				// result is collected (W-17): a decision that returns early
+				// (first admit, overall deadline) never collects the
+				// remaining results, but those calls were still made. The
+				// deferred wg.Wait in fanOut makes every count land before
+				// Decide returns.
+				f.metrics.TenantCalls.WithLabelValues(outcome).Inc()
+
+				results <- tenantResult{tenant: t.Tenant, outcome: outcome}
 			}(t)
 		}
 	}()
@@ -397,8 +407,6 @@ func (f *Fanout) drainBuffered(tally *resultTally, results <-chan tenantResult, 
 // tallyResult records one answer; it reports whether the answer admits.
 func (f *Fanout) tallyResult(tally *resultTally, res tenantResult, req Request) bool {
 	tally.received++
-
-	f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()
 
 	switch res.outcome {
 	case OutcomeAdmit:
@@ -494,7 +502,13 @@ func (f *Fanout) transportOutcome(t Target, err error) string {
 	outcome := OutcomeError
 
 	var netErr net.Error
-	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+
+	switch {
+	case errors.Is(err, context.Canceled):
+		// Cancelled by the decision (an early admit) or by the derper
+		// hanging up; not a tenant failure.
+		outcome = OutcomeCancelled
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
 		outcome = OutcomeTimeout
 	}
 

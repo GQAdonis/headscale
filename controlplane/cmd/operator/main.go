@@ -9,17 +9,19 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
@@ -216,6 +218,32 @@ var defaultGatewayPodSelector = labels.SelectorFromSet(
 // accepts (Prometheus model durations).
 var headscaleDuration = regexp.MustCompile(`^([0-9]+(ms|s|m|h|d|w|y))+$`)
 
+// headscaleDurationTerm is one <number><unit> term of a headscaleDuration.
+var headscaleDurationTerm = regexp.MustCompile(`([0-9]+)(ms|s|m|h|d|w|y)`)
+
+// validateAPIKeyExpiration requires a headscaleDuration greater than zero
+// (final review W-04): every unit is positive, so the duration is positive
+// exactly when some term's number is. "0d" or "0h0m" would mint keys that
+// are expired on creation.
+func validateAPIKeyExpiration(value string) error {
+	if !headscaleDuration.MatchString(value) {
+		return fmt.Errorf("--api-key-expiration %q is not a duration like 90d", value)
+	}
+
+	for _, term := range headscaleDurationTerm.FindAllStringSubmatch(value, -1) {
+		n, err := strconv.ParseUint(term[1], 10, 64)
+		if err != nil {
+			return fmt.Errorf("--api-key-expiration %q: %w", value, err)
+		}
+
+		if n > 0 {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("--api-key-expiration %q must be greater than zero", value)
+}
+
 func selector(flagName, value string) (map[string]string, error) {
 	set, err := labels.ConvertSelectorToLabelsMap(value)
 	if err != nil {
@@ -262,8 +290,8 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
 		return controller.InstanceConfig{}, fmt.Errorf("--headscale-image: %w", err)
 	}
 
-	if !headscaleDuration.MatchString(o.apiKeyExpiration) {
-		return controller.InstanceConfig{}, fmt.Errorf("--api-key-expiration %q is not a duration like 90d", o.apiKeyExpiration)
+	if err := validateAPIKeyExpiration(o.apiKeyExpiration); err != nil {
+		return controller.InstanceConfig{}, err
 	}
 
 	if o.preAuthKeyExpiration <= 0 {
@@ -467,19 +495,9 @@ func start(opts options) error {
 		return err
 	}
 
-	// Only objects the operator labels are cached; the reconciler reads
-	// namespaces and NetworkPolicies it may not own through the API reader.
-	managed := labels.SelectorFromSet(labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue})
-
-	byObject := map[client.Object]cache.ByObject{
-		&corev1.Namespace{}:           {Label: managed},
-		&networkingv1.NetworkPolicy{}: {Label: managed},
-		&appsv1.Deployment{}:          {Label: managed},
-	}
-	if watchRoutes {
-		byObject[&gatewayv1.HTTPRoute{}] = cache.ByObject{Label: managed}
-	} else {
-		ctrl.Log.WithName("setup").Info("Gateway API not installed; HTTPRoutes are not watched and RouteReady reports GatewayAPIUnavailable",
+	if !watchRoutes {
+		ctrl.Log.WithName("setup").Info("Gateway API not installed; RouteReady reports GatewayAPIUnavailable "+
+			"and HTTPRoutes are watched once the API is discovered",
 			"groupVersion", gatewayv1.GroupVersion.String())
 	}
 
@@ -491,7 +509,8 @@ func start(opts options) error {
 		LeaderElectionID:              leaderElectionID,
 		LeaderElectionNamespace:       opts.namespace,
 		LeaderElectionReleaseOnCancel: true,
-		Cache:                         cache.Options{ByObject: byObject},
+		Cache:                         managerCacheOptions(),
+		Client:                        managerClientOptions(),
 	})
 	if err != nil {
 		return fmt.Errorf("create manager: %w", err)
@@ -544,8 +563,8 @@ func start(opts options) error {
 		return fmt.Errorf("add health check: %w", err)
 	}
 
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		return fmt.Errorf("add ready check: %w", err)
+	if err := addReadyChecks(mgr, opts.verify.addr, verifyEnabled); err != nil {
+		return err
 	}
 
 	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace,
@@ -558,6 +577,110 @@ func start(opts options) error {
 	}
 
 	return nil
+}
+
+// managerCacheOptions restricts every informer to objects the operator
+// labels (final review W-02). Tenants are the only exception: they are not
+// labelled, and the reconciler and /verify read them from the cache. The
+// default selector also covers HTTPRoutes, whose informer may only be
+// created after the Gateway API is discovered (D-02), and any type a later
+// change reads through the cached client by mistake. The reconciler reads
+// namespaces and NetworkPolicies it may not own through the API reader.
+func managerCacheOptions() cache.Options {
+	managed := labels.SelectorFromSet(labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue})
+
+	return cache.Options{
+		DefaultLabelSelector: managed,
+		ByObject: map[client.Object]cache.ByObject{
+			&tenancyv1alpha1.Tenant{}: {Label: labels.Everything()},
+		},
+	}
+}
+
+// managerClientOptions makes the cached client read Secrets and ConfigMaps
+// straight from the API server, so no Secret or ConfigMap informer is ever
+// created (W-02): a cluster-wide one would need list/watch on every Secret,
+// which the shipped RBAC does not grant and must not. The operator reads
+// exactly two objects of these kinds in its own namespace (the admin Secret
+// and the address ledger) plus its tenant Secrets, all by name.
+func managerClientOptions() client.Options {
+	return client.Options{
+		Cache: &client.CacheOptions{
+			DisableFor: []client.Object{&corev1.Secret{}, &corev1.ConfigMap{}},
+		},
+	}
+}
+
+// readyCheckTimeout bounds each readiness check.
+const readyCheckTimeout = time.Second
+
+// addReadyChecks makes readiness mean "able to answer": the informer cache
+// has synced (the /verify fan-out and the reconciler read Tenants from it)
+// and, when enabled, the /verify listener accepts connections (final review
+// W-03). /verify does not need leader election (verify.Server), so every
+// replica becomes ready and serves it.
+func addReadyChecks(mgr ctrl.Manager, verifyAddr string, verifyEnabled bool) error {
+	if err := mgr.AddReadyzCheck("informer-cache", cacheSyncCheck(mgr.GetCache())); err != nil {
+		return fmt.Errorf("add cache ready check: %w", err)
+	}
+
+	if !verifyEnabled {
+		return nil
+	}
+
+	if err := mgr.AddReadyzCheck("verify-listener", listenerCheck(verifyAddr)); err != nil {
+		return fmt.Errorf("add /verify ready check: %w", err)
+	}
+
+	return nil
+}
+
+// cacheSyncer is the part of cache.Cache cacheSyncCheck needs.
+type cacheSyncer interface {
+	WaitForCacheSync(ctx context.Context) bool
+}
+
+// cacheSyncCheck passes once the informer cache has synced.
+func cacheSyncCheck(c cacheSyncer) healthz.Checker {
+	return func(req *http.Request) error {
+		ctx, cancel := context.WithTimeout(req.Context(), readyCheckTimeout)
+		defer cancel()
+
+		if !c.WaitForCacheSync(ctx) {
+			return errors.New("informer cache has not synced")
+		}
+
+		return nil
+	}
+}
+
+// listenerCheck passes when a TCP connection to addr succeeds. An address
+// without a host, or with an unspecified one, is dialled on loopback.
+func listenerCheck(addr string) healthz.Checker {
+	host, port, err := net.SplitHostPort(addr)
+
+	return func(req *http.Request) error {
+		if err != nil {
+			return fmt.Errorf("/verify address %q: %w", addr, err)
+		}
+
+		target := host
+		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+			target = "localhost"
+		}
+
+		ctx, cancel := context.WithTimeout(req.Context(), readyCheckTimeout)
+		defer cancel()
+
+		var d net.Dialer
+
+		conn, dialErr := d.DialContext(ctx, "tcp", net.JoinHostPort(target, port))
+		if dialErr != nil {
+			return fmt.Errorf("/verify listener %s is not accepting connections: %w", addr, dialErr)
+		}
+
+		return conn.Close()
+	}
 }
 
 // addVerifyServer adds the /verify fan-out as its own Runnable. It reads

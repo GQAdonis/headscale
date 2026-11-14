@@ -12,7 +12,9 @@ var ErrDERPConfig = errors.New("tenant DERP configuration")
 
 // CheckDERPConfig is the SC-7 oracle for a rendered tenant ConfigMap (spec
 // "Tenant DERP map / Rendered DERP map"): config.yaml disables the embedded
-// DERP server, has no derp.urls and loads exactly the derp.yaml path; derp.yaml
+// DERP server, has a derp.urls key holding an empty list (a missing or null
+// key is a failure, W-19: headscale's own default for urls is the public
+// Tailscale DERP map) and loads exactly the derp.yaml path; derp.yaml
 // has exactly one region with exactly one node whose hostname is wantHost.
 // files is the ConfigMap's data. The e2e harness runs it through
 // controlplane/hack/checkderpmap on `kubectl get configmap -o json` output.
@@ -39,7 +41,9 @@ func checkConfigDERP(body string) []error {
 			Server struct {
 				Enabled *bool `yaml:"enabled"`
 			} `yaml:"server"`
-			URLs  []string `yaml:"urls"`
+			// URLs is a pointer so a missing (or null) key is told
+			// apart from an explicit empty list.
+			URLs  *[]string `yaml:"urls"`
 			Paths []string `yaml:"paths"`
 		} `yaml:"derp"`
 	}
@@ -58,8 +62,11 @@ func checkConfigDERP(body string) []error {
 		errs = append(errs, errors.New("derp.server.enabled must be false"))
 	}
 
-	if len(cfg.DERP.URLs) != 0 {
-		errs = append(errs, fmt.Errorf("derp.urls must be empty, has %d entries", len(cfg.DERP.URLs)))
+	switch {
+	case cfg.DERP.URLs == nil:
+		errs = append(errs, errors.New("derp.urls is missing; it must be present as an empty list"))
+	case len(*cfg.DERP.URLs) != 0:
+		errs = append(errs, fmt.Errorf("derp.urls must be empty, has %d entries", len(*cfg.DERP.URLs)))
 	}
 
 	wantPath := ConfigDir + "/" + DERPMapFileName
