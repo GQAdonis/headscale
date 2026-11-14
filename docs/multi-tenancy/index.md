@@ -9,15 +9,16 @@ headscale itself is unmodified for this purpose; each tenant runs a headscale im
 
 !!! warning "Early release with deliberate gaps"
 
-    Tenants can be created. They cannot yet be upgraded, backed up, suspended or deleted through the operator, and there
-    is no self-service API. Read [Limitations](limitations.md) before you depend on it.
+    Tenants can be created, suspended and resumed, upgraded (roll forward only) and deleted, with their data kept for a
+    grace period and then purged irreversibly. They cannot be backed up or restored through the operator, and there is
+    no self-service API. Read [Limitations](limitations.md) before you depend on it.
 
 ## Pages
 
 | Page                                  | Read it to                                                                          |
 | ------------------------------------- | ----------------------------------------------------------------------------------- |
 | [Install](install.md)                 | Meet the prerequisites, build the images and apply the manifests                    |
-| [Tenants](tenants.md)                 | Create a tenant, read its status, fetch its keys and join a client                  |
+| [Tenants](tenants.md)                 | Create, suspend, upgrade and delete a tenant, read its status, fetch its keys and join a client |
 | [Shared DERP](derp.md)                | Understand the shared relay, its admission checks and its revocation bound          |
 | [Metrics](metrics.md)                 | Scrape per-tenant and operator metrics                                              |
 | [Limitations](limitations.md)         | See what is not supported and which risks are accepted                              |

@@ -1,7 +1,9 @@
 # Tenants
 
-A tenant is one `Tenant` object. Only cluster administrators create them, and the spec is empty: the name is the only
-input. Everything else is derived from it (see [names and hostnames](index.md#names-and-hostnames)).
+A tenant is one `Tenant` object. Only cluster administrators create them. The name is the only required input and
+everything else is derived from it (see [names and hostnames](index.md#names-and-hostnames)). The spec has two optional
+fields: `suspend` (see [Suspend and resume](#suspend-and-resume)) and `headscaleImage` (see
+[Upgrade a tenant's headscale](#upgrade-a-tenants-headscale)). An empty spec is valid.
 
 ## Create a tenant
 
@@ -42,8 +44,10 @@ reason `Pending` until it succeeds.
 | 7     | `PreAuthKeyReady`    | The tenant user exists and Secret `tenant-preauth` holds a pre-auth key the instance knows.            |
 
 `Ready` is `True` (reason `Succeeded`) only when all seven are `True`. Otherwise it is `False` with reason `StageFailed`
-and a message that names the failed condition and its reason. `Deleting` appears only after a deletion request; see
-[Delete a tenant](#delete-a-tenant).
+and a message that names the failed condition and its reason. While a tenant is suspended, `Ready` is `False` with reason
+`Suspended` and the stages that need a running instance are not run; see [Suspend and resume](#suspend-and-resume).
+`Deleting` appears only after a deletion request; see [Delete a tenant](#delete-a-tenant). The reasons the lifecycle
+adds are listed under [Conditions and reasons](#conditions-and-reasons).
 
 Successful reconciles are idempotent: a Ready tenant is not rewritten, and a reconcile after an operator restart creates
 no additional keys.
@@ -64,6 +68,8 @@ kubectl get tenant alpha -o yaml
 | `status.ipv6Prefix`         | The tenant's `/64` inside `fd7a:115c:a1e0::/48`; empty until allocated |
 | `status.adminKeySecret`     | `headscale-admin` (the Secret name, never the key)           |
 | `status.preAuthKeySecret`   | `tenant-preauth` (the Secret name, never the key)            |
+| `status.purgeAfter`         | For a deleted Tenant, the time its data is purged; mirrors the `tenancy.know-me.tools/purge-after` annotation |
+| `status.headscaleImage`     | The image the instance has fully rolled out; it changes only when a rollout completes |
 | `status.observedGeneration` | The generation the status reflects                           |
 | `status.conditions`         | `Ready` plus one condition per stage                         |
 
@@ -180,17 +186,235 @@ The same API manages nodes (`GET /api/v1/node`), users, policy and the rest of h
 
 ## Delete a tenant
 
-Deleting a Tenant is **not supported**. `kubectl delete tenant alpha` marks the object for deletion, but the
-`tenancy.know-me.tools/deletion-guard` finalizer holds it. The operator sets `Deleting=False` with reason
-`DeletionNotSupported` and leaves everything in place: the namespace, instance, PVC, Secrets, database, role and address
-allocation. The Tenant stays in `Terminating`, and the instance keeps running and keeps serving.
+Deleting a Tenant is a two-phase operation: the tenant is stopped at once and its data is kept for a grace period, then
+everything is destroyed. The destruction is irreversible.
 
-If you must remove a tenant, you do it by hand, and the operator provides no help:
+```sh
+kubectl delete tenant alpha --wait=false
+```
 
-1. Remove the finalizer: `kubectl patch tenant alpha --type=merge -p '{"metadata":{"finalizers":null}}'`.
-2. Delete the namespace: `kubectl delete namespace tenant-alpha`. This deletes the PVC holding the noise key.
-3. In Postgres, drop database `hs_alpha` and role `hs_alpha` as the admin.
+Use `--wait=false`: without it `kubectl` waits for the object to disappear, which takes the whole grace period.
 
-The tenant's address allocation stays in the ledger ConfigMap `tenant-address-ledger`; the operator has no release path
-and editing the ledger by hand is unsupported. Recreating a Tenant with the same name afterwards produces a new UID, and
-the operator refuses leftover objects it cannot attribute (see [Troubleshooting](troubleshooting.md)).
+### What happens immediately
+
+When the deletion timestamp is set, the operator takes over the Tenant. The provisioning stages no longer run, and
+`spec.suspend` and any other spec change are ignored. Within seconds it:
+
+- records `tenancy.know-me.tools/purge-after` (an RFC 3339 time) on the Tenant and mirrors it in `status.purgeAfter`;
+- deletes the HTTPRoute `headscale`, so `https://alpha.know-me.tools` is no longer routed;
+- scales the Deployment `headscale` to 0 replicas;
+- sets the tenant's database role to `NOLOGIN`, so the credential kept in the tenant namespace cannot open a session;
+- sets `Deleting=True` with reason `GracePeriod`.
+
+The shared relay denies the tenant's nodes from the same moment: `/verify` stops asking a deleting tenant and cached
+admits that tenant gave are dropped. The deny is counted with reason `tenant_deleting` (see
+[Shared DERP](derp.md#decision-table)).
+
+These stay in place during the grace period: the namespace `tenant-alpha` with its PVC (the noise key) and Secrets, the
+database and role `hs_alpha`, and the address prefixes. The operator repeats the stop steps on every reconcile, so a
+route or replica that someone restores is removed again.
+
+```sh
+kubectl get tenant alpha -o jsonpath='{.status.purgeAfter}{"\n"}'
+kubectl get tenant alpha -o jsonpath='{range .status.conditions[?(@.type=="Deleting")]}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+!!! warning "What deletion does not stop"
+
+    A node that already holds a DERP session on the shared relay keeps it until it disconnects, and direct
+    peer-to-peer paths between the tenant's nodes keep working without the control plane. Only new relay admissions are
+    denied. See [Limitations](limitations.md#accepted-risks) (A4).
+
+### The grace period
+
+`--deletion-grace-period` (default `168h`, see [Install](install.md#operator-flags)) sets how long data is kept. The
+purge time follows these rules:
+
+- It is never earlier than `deletionTimestamp + grace period`. An operator restart does not move it.
+- The first time the operator quiesces a deletion it also never starts earlier than `now + grace period`. A Tenant that
+  was deleted under an operator without this lifecycle (it sat in `Terminating` with `DeletionNotSupported`) therefore
+  gets a full grace period from its first reconcile after the upgrade.
+- You can extend it, never shorten it. Patch the annotation to a later time; the operator then records the new time in
+  `status.purgeAfter` and the extension cannot be undone:
+
+  ```sh
+  kubectl annotate tenant alpha tenancy.know-me.tools/purge-after=2026-12-31T00:00:00Z --overwrite
+  ```
+
+- An earlier time, a time set before the deletion, or a value that is not RFC 3339 is overwritten with the real purge
+  time. Changing `--deletion-grace-period` later moves `deletionTimestamp + grace period`: a longer value extends
+  a grace period in progress; a shorter one never takes back time already recorded.
+
+The grace period is a retention window, not an undo. There is no supported way to cancel a deletion or restore a Tenant
+from its retained data.
+
+### The purge
+
+Once `purgeAfter` has passed, the operator purges in this order. Each step first checks what exists, so a restart or a
+change of leader resumes at the first unfinished step. A later step never runs before the earlier one is confirmed.
+
+| Step | Action                                                                                                                                                         |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | Terminate the sessions of database `hs_alpha` and role `hs_alpha`, drop the database, revoke what the role owns or was granted in other databases, drop the role. |
+| 2    | Delete namespace `tenant-alpha` and wait until it no longer exists. This removes the PVC, the Secrets and every other object in the namespace, including objects an administrator added. |
+| 3    | Release the IPv4 `/22` and the IPv6 `/64` together into quarantine (see [Limitations](limitations.md#address-pool-and-quarantine)). |
+| 4    | Remove the finalizer `tenancy.know-me.tools/deletion-guard`. The Tenant disappears and a `Purged` event is recorded.                                           |
+
+While it runs, `Deleting` is `True` with reason `Purging`; the message says what the operator is waiting for.
+Step 2 refuses to run unless the admission policy `tenant-namespace-identity` and its binding are installed and
+enforcing for namespace deletes (see [Install](install.md#rbac-and-admission)).
+
+**Objects the Tenant does not own are skipped.** The operator drops a database or role only when it carries this Tenant's
+UID stamp, and deletes the namespace only when it carries the Tenant's label and UID annotation. Anything else is left
+in place, and the purge goes on. Each skip is written to the `Deleting` message as `skipped: not owned: ...` and
+recorded as a `SkippedNotOwned` event. A leftover is yours to inspect and remove.
+
+Events about a Tenant are written to the operator's namespace:
+
+```sh
+kubectl -n controlplane-system get events --field-selector involvedObject.name=alpha
+```
+
+Reasons you can see are `SkippedNotOwned`, `DatabaseStampMissing` (the database had lost its stamp and was dropped
+through its owner role; a tamper indicator), `Purged` and `ImageChanged`. Events expire after the cluster's event
+retention, so read them while you need them.
+
+### When the purge fails
+
+If a step fails, `Deleting` becomes `False` with reason `PurgeFailed`, the message names the step, the finalizer stays,
+and the operator retries with backoff. Nothing later in the order has run. Causes and fixes are on
+[Troubleshooting](troubleshooting.md#deleting).
+
+### Emergency finalizer removal
+
+Removing the finalizer by hand ends the Tenant object at once and **skips the purge**. Use it only when a purge cannot
+be completed and you accept the consequences:
+
+```sh
+kubectl patch tenant alpha --type=merge -p '{"metadata":{"finalizers":null}}'
+```
+
+- Nothing is released. The namespace, instance, PVC, Secrets, database and role stay, and you remove them yourself:
+  delete the namespace `tenant-alpha`, and drop database `hs_alpha` and role `hs_alpha` as the Postgres admin.
+- The address prefixes are **not quarantined**. The allocation stays in the ledger ConfigMap `tenant-address-ledger`,
+  keyed by tenant name, as a live allocation. Editing the ledger by hand is unsupported, so the slot stays held.
+- A new Tenant with **the same name** inherits those prefixes with no quarantine. It gets no data from the old one:
+  the namespace and database carry the old Tenant's UID, so the new Tenant stops at `NamespaceConflict` or
+  `DatabaseRefused` until the leftovers are removed (see [Troubleshooting](troubleshooting.md)).
+- A Tenant that is still within its grace period loses that window.
+
+!!! note "Verification status"
+
+    The lifecycle scenarios for delete (quiesce, grace period, purge, purge while Postgres is unreachable, leader change
+    during a purge, namespace-delete confinement): PENDING-BOUNDARY.
+
+## Suspend and resume
+
+Suspending stops a tenant's headscale without deleting anything.
+
+```sh
+kubectl patch tenant alpha --type=merge -p '{"spec":{"suspend":true}}'
+kubectl wait --for=condition=Suspended tenant/alpha --timeout=2m
+kubectl get tenant alpha -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
+```
+
+`Suspended` becomes `True` (reason `Suspended`), `Ready` becomes `False` with reason `Suspended`, and `InstanceReady`
+is `False` with reason `Suspended`. This is not a stage failure.
+
+**What stops**
+
+- The Deployment `headscale` is scaled to 0. The tenant's control plane is down: no registrations, no map updates, no API.
+- The shared relay denies the tenant's nodes. New admissions are refused with reason `tenant_suspended`, and cached
+  admits from the tenant are dropped.
+- The stages that need a running instance (`AdminKeyReady`, `PreAuthKeyReady`) are not run. No key is checked, minted,
+  rotated or expired. A condition that was `True` keeps its value; otherwise it shows `Unknown` with reason `Suspended`.
+
+**What persists**
+
+- The namespace, PVC, Secrets, database, role and address prefixes. The database role keeps `LOGIN` and the admin API
+  key stays valid; nothing answers them.
+- The HTTPRoute `headscale`. The hostname still routes to the Gateway, which has no backend to send to.
+- Established DERP sessions and direct peer-to-peer WireGuard paths between the tenant's nodes. Suspend is **not a
+  data-plane cutoff**: nodes that can already reach each other keep doing so until their keys, or their last netmap,
+  stop being usable. See [Limitations](limitations.md#accepted-risks) (A13).
+
+Suspension ends when the Tenant is deleted: once the deletion timestamp is set, `spec.suspend` is ignored and the
+deletion flow runs.
+
+### Resume
+
+```sh
+kubectl patch tenant alpha --type=merge -p '{"spec":{"suspend":false}}'
+kubectl wait --for=condition=Ready tenant/alpha --timeout=10m
+```
+
+The Deployment returns to one replica on the same PVC and database. `Suspended` becomes `False` with reason `Resumed`
+(it stays on the object for a Tenant that was ever suspended). Once the instance is available the key stages check the
+stored keys under the usual rules: a key the instance still accepts is kept and nothing is minted. A pre-auth key that
+expired during the suspension is replaced as usual. Nodes keep their IDs and addresses and reconnect without
+registering again.
+
+!!! note "Verification status"
+
+    The lifecycle scenarios for suspend and resume (relay deny during suspend, other tenants unaffected, same node IDs
+    and keys after resume): PENDING-BOUNDARY.
+
+## Upgrade a tenant's headscale
+
+By default every tenant runs the operator's `--headscale-image`. To move one tenant to a different headscale build, set
+`spec.headscaleImage`:
+
+```sh
+kubectl patch tenant alpha --type=merge \
+  -p '{"spec":{"headscaleImage":"registry.example.com/headscale@sha256:<64 lowercase hex>"}}'
+kubectl get tenant alpha -o jsonpath='{.status.headscaleImage}{"\n"}'
+```
+
+Rules:
+
+- The value must be pinned by digest, `<repo>[:tag]@sha256:<64 lowercase hex>`; admission rejects anything else. The
+  existence of the image is not checked.
+- Its repository must be in `--allowed-image-repositories`. With that flag empty, only the repository of
+  `--headscale-image` is allowed. The default image itself is always allowed. An image that is refused leaves the
+  Deployment untouched and reports `InstanceReady=False` with reason `ConfigInvalid`.
+- Clearing the field returns the tenant to the operator's image, which is itself an image change.
+
+Only that tenant restarts: its Deployment (strategy `Recreate`) replaces the single pod, so its control plane is
+interrupted for the duration. `InstanceReady` is `False` with reason `Upgrading` while the new image rolls out over a
+different one that was running before. `status.headscaleImage` keeps the previous image until the rollout is complete
+and then shows the new one. A suspended tenant does not roll out, so the field keeps its value until it resumes. An
+`ImageChanged` event records each change in `controlplane-system`.
+
+Tenants without an override follow `--headscale-image`: changing that setting restarts all of them, with no ordering or
+canary. To stage a rollout, set `spec.headscaleImage` on one tenant first.
+
+!!! warning "Roll forward only"
+
+    headscale database migrations only move forward. Pointing a tenant back to an older image after the newer one has
+    migrated its database is not blocked, and is not supported. If a new image does not start, fix forward with another
+    image. The operator takes no backup before an upgrade (see [Limitations](limitations.md#tenant-lifecycle)).
+
+!!! note "Verification status"
+
+    The lifecycle scenarios for per-tenant upgrade (only the named tenant restarts, `status.headscaleImage` follows the
+    rollout, an image outside the allowlist is refused): PENDING-BOUNDARY.
+
+## Conditions and reasons
+
+The conditions added by the lifecycle, beyond the seven stages and `Ready`:
+
+| Condition       | Status and reason          | Meaning                                                                                 |
+| --------------- | -------------------------- | --------------------------------------------------------------------------------------- |
+| `Deleting`      | `True` / `GracePeriod`     | Quiesced; data is kept until `status.purgeAfter`.                                       |
+| `Deleting`      | `True` / `Purging`         | The grace period is over and the purge is running or waiting for the namespace.         |
+| `Deleting`      | `False` / `PurgeFailed`    | A purge step failed. The finalizer is kept and the step is retried.                     |
+| `Deleting`      | `False` / `APIError`       | The quiesce step failed (a Kubernetes API call). Retried.                               |
+| `Suspended`     | `True` / `Suspended`       | `spec.suspend` is true.                                                                 |
+| `Suspended`     | `False` / `Resumed`        | `spec.suspend` was cleared on a Tenant that had been suspended.                         |
+| `Ready`         | `False` / `Suspended`      | The tenant is suspended.                                                                |
+| `InstanceReady` | `False` / `Suspended`      | The Deployment is scaled to 0 because the tenant is suspended.                          |
+| `InstanceReady` | `False` / `Upgrading`      | A new headscale image is rolling out.                                                   |
+| `InstanceReady` | `False` / `ConfigInvalid`  | Includes a `spec.headscaleImage` that is outside `--allowed-image-repositories`.        |
+| `AdminKeyReady`, `PreAuthKeyReady` | `Unknown` / `Suspended` | Not checked while the tenant is suspended (a `True` value is kept). |
+
+`DeletionNotSupported` is no longer reported. `Deleting` does not exist on a Tenant that has not been deleted.

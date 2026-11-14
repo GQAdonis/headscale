@@ -10,29 +10,63 @@ smaller known gaps. It describes the code and manifests in this repository.
 | Operation          | Status        | What to expect                                                                                          |
 | ------------------ | ------------- | ------------------------------------------------------------------------------------------------------- |
 | Create             | Supported     | See [Tenants](tenants.md).                                                                              |
-| Upgrade            | Not supported | There is no upgrade procedure. The headscale image is one operator-wide setting, not per tenant. Changing it is neither staged nor tested, and the operator offers no canary, ordering or rollback. |
-| Backup and restore | Not supported | The operator takes and tests no backups. A tenant's state is its database `hs_<name>` plus the PVC `headscale-data` (the noise key); a consistent backup needs both, made with your own tooling. |
-| Suspend            | Not supported | There is no way to stop a tenant through the operator. Scaling its Deployment by hand is unsupported and the operator may revert it. |
-| Delete             | Not supported | A finalizer holds the Tenant and reports `Deleting=False`, reason `DeletionNotSupported`. See below.   |
+| Delete             | Supported     | Quiesced at once, data kept for `--deletion-grace-period`, then purged irreversibly. See below.        |
+| Suspend and resume | Supported     | Scales the instance to 0 and denies new relay admissions. It is not a data-plane cutoff. See below.    |
+| Upgrade            | Supported, roll forward only | Per-tenant, digest-pinned image through `spec.headscaleImage`, from an allowed repository. No canary or ordering, and no rollback after migrations. |
+| Backup and restore | Not supported | The operator takes and tests no backups. A tenant's state is its database `hs_<name>` plus the PVC `headscale-data` (the noise key); a consistent backup needs both, made with your own tooling. There is no restore from the data a deleted tenant retains during its grace period. |
 
-**Deleting a Tenant.** `kubectl delete tenant <name>` marks the object for deletion, but the
-`tenancy.know-me.tools/deletion-guard` finalizer is never removed by the operator. The Tenant stays in `Terminating` with
-`Deleting=False` / `DeletionNotSupported`, and the tenant's namespace, instance, PVC, Secrets, database, role and address
-allocation stay in place and keep working. Removal is manual and destructive; the steps are in
-[Tenants](tenants.md#delete-a-tenant). The address allocation is not released.
+**Deleting a Tenant.** `kubectl delete tenant <name>` stops the tenant at once: the route is removed, the instance is
+scaled to 0, the database role is set to `NOLOGIN` and the relay denies its nodes. `Deleting` is `True` with reason
+`GracePeriod`, and the namespace, PVC, Secrets, database, role and address prefixes are kept until `status.purgeAfter`,
+which is never earlier than the deletion time plus `--deletion-grace-period` (default `168h`). After that the operator
+drops the database and role, deletes the namespace and releases the prefixes into quarantine, in that order, and removes
+the finalizer. The purge is irreversible and a deletion cannot be cancelled. `DeletionNotSupported` is no longer
+reported. Objects the Tenant does not own are skipped, not deleted. The procedure, the purge order and the emergency
+path (removing the finalizer by hand, which skips the purge and does not quarantine the prefixes) are in
+[Tenants](tenants.md#delete-a-tenant).
+
+**Suspending a Tenant.** `spec.suspend: true` scales the instance to 0 and denies the tenant's nodes new admissions on
+the shared relay. Everything else is kept, and credentials stay valid. Nodes that already hold a relay session, or that
+reach each other directly, keep their connectivity (accepted risk A13). See [Tenants](tenants.md#suspend-and-resume).
+
+**Upgrading a Tenant.** Headscale database migrations only move forward. Rolling a tenant back to an older image after
+the newer one has migrated its database is not blocked and is unsupported, and the operator takes no backup first. A
+change to the operator-wide `--headscale-image` restarts every tenant that has no `spec.headscaleImage`. See
+[Tenants](tenants.md#upgrade-a-tenants-headscale).
+
+### Address pool and quarantine
+
+A purged tenant's IPv4 `/22` and IPv6 `/64` are held out of the pool for `--prefix-quarantine` (default `720h`), counted
+from the moment they are released at the end of the purge, so that old addresses are not handed to a new tenant at once.
+The IPv4 pool `100.64.0.0/10` holds 4096 `/22` slots, a few less after the ranges headscale never assigns, so about
+4000. The usable pool is:
+
+```text
+about 4000 - tenants that exist (including those in their grace period)
+           - tenants purged within the last --prefix-quarantine window
+```
+
+With the defaults, a deleted tenant's slot is unavailable for the grace period plus the quarantine, 37 days. An
+installation that deletes 100 tenants a month has about 100 slots tied up in quarantine at any time. The IPv6 pool has
+65536 slots and is not the limit. When no slot is free, new tenants report `PoolExhausted`.
+
+`--prefix-quarantine=0` makes released prefixes reusable at once. It is unsafe outside tests: logs, allowlists and
+firewall rules that still name the old addresses would then attribute or admit the new tenant (accepted risk below,
+L9 of the threat model).
 
 ### Product surface
 
-- **No self-service API.** Only cluster administrators create Tenants. `Tenant.spec` has no fields, so there is no
-  per-tenant configuration through Kubernetes. Within a tenant, headscale's own API (with the tenant's admin key) manages
+- **No self-service API.** Only cluster administrators create Tenants. `Tenant.spec` has two optional fields,
+  `suspend` and `headscaleImage`, so there is no other per-tenant configuration through Kubernetes. Within a tenant, headscale's own API (with the tenant's admin key) manages
   users, nodes and policy.
 - **No automatic image or key lifecycle beyond what [Tenants](tenants.md#keys-and-secrets) describes.** Admin keys are
-  replaced when the instance rejects them; they are not rotated on a schedule.
+  replaced when the instance rejects them; they are not rotated on a schedule. Images change only when an administrator
+  changes them.
 - **One replica per tenant.** Each tenant's headscale runs as a single pod with the `Recreate` strategy, so a restart
   interrupts that tenant's control plane while the pod is replaced. The shared derper also runs one
   replica. The operator runs two.
-- **Capacity.** The default pools give roughly four thousand tenants (IPv4 `/22` slots in `100.64.0.0/10`), each with
-  about a thousand nodes. The Postgres connection budget is usually the first limit; see
+- **Capacity.** The default pools give roughly four thousand tenants at a time (IPv4 `/22` slots in `100.64.0.0/10`,
+  reduced by quarantine, see [above](#address-pool-and-quarantine)), each with about a thousand nodes. The Postgres connection budget is usually the first limit; see
   [sizing](install.md#sizing).
 - **headscale from this tree.** Released headscale images up to 0.29.x do not work with the operator. You build the image
   yourself.
@@ -46,6 +80,8 @@ allocation stay in place and keep working. Removal is manual and destructive; th
   and the `/ts2021` spike on 2026-11-13, on k3s 1.35 with cert-manager v1.21.3 and Envoy Gateway v1.9.3. That run
   exercised the client join, `/ts2021` through Envoy, the admin and pre-auth key flows, NetworkPolicy enforcement,
   the admission policies, the `/verify` flood bounds and the Postgres connection limits described here.
+- The lifecycle (delete with grace period and purge, suspend and resume, per-tenant upgrade, purge while Postgres is
+  unreachable, leader change during a purge, and confinement of the operator's namespace delete): PENDING-BOUNDARY.
 - The derper runs without `-accept-connection-limit`/`-accept-connection-burst`: at the pinned tailscale version
   they make the derper exit when the limit trips (observed in the boundary run).
 
@@ -61,8 +97,13 @@ admission policy. It is not a hard multi-cluster boundary. These properties boun
   namespaces** (a ClusterRole bound by a per-tenant RoleBinding), not cluster-wide. Admission policies confine its
   namespace writes to `tenant-*`, require Pod Security `restricted` there, limit its RoleBindings to its own tenant
   namespaces and ServiceAccount, and block tenant namespaces from creating non-ClusterIP Services. Its cluster-wide
-  permissions are still read access to Deployments, NetworkPolicies, HTTPRoutes and namespaces, plus namespace create and
-  patch. A compromised operator can read every tenant's keys and database credentials.
+  permissions are still read access to Deployments, NetworkPolicies, HTTPRoutes and namespaces, plus namespace create,
+  patch and **delete**. RBAC cannot scope a delete by name prefix, so the delete is confined by the admission policy
+  `tenant-namespace-identity`: the operator may delete only a namespace named `tenant-<name>` that carries the tenant
+  label and a tenant-uid annotation. The operator checks that policy and its binding before every namespace delete and
+  refuses to purge without them (`PurgeFailed`). It can also drop Postgres databases and roles as the admin, guarded by
+  the ownership stamps. A compromised operator can read every tenant's keys and database credentials and can destroy
+  tenant data.
 - **The shared Gateway is one trust domain.** All tenants share one Envoy fleet and one wildcard certificate. A
   compromise of the Gateway affects every tenant.
 
@@ -73,15 +114,18 @@ These were reviewed and accepted for this release.
 | ID  | Risk                                                                                                                               |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | A1  | The operator can `pods/exec` into pods in tenant namespaces (it bootstraps the admin key that way). Accepted because the grant is confined to tenant namespaces. |
-| A2  | A compromised tenant instance can answer "admit" for any key and so open the shared relay. Mitigated by per-tenant admit metrics and logs. |
+| A2  | A compromised tenant instance can answer "admit" for any key and so open the shared relay. Mitigated by per-tenant admit metrics and logs. A tenant's `spec.headscaleImage` runs code in that tenant's trust domain, so it is limited to the repositories in `--allowed-image-repositories`. |
 | A3  | One tenant's node can learn whether another tenant's node key is connected to the shared relay. No payload is exposed.            |
-| A4  | A removed node keeps an established DERP session, and can reconnect for up to the cache TTL. See [Shared DERP](derp.md#revocation-bound). |
+| A4  | A removed node keeps an established DERP session, and can reconnect for up to the cache TTL. See [Shared DERP](derp.md#revocation-bound). Extended: the same holds for the nodes of a suspended tenant and of a deleted tenant, during its grace period and after the purge, until each session disconnects. New admissions are denied from the moment of the request. |
 | A5  | In-cluster traffic to tenants (admin Bearer key, `/verify`) is plain HTTP; NetworkPolicy is the authentication. This depends on enforcement. |
 | A6  | The admin key lasts 90 days with no schedule. It is replaced when the instance rejects it, and the old key is expired then.       |
 | A7  | A live single-use pre-auth key always exists until first use (re-minted every 24 hours if unused).                                 |
 | A8  | The operator holds a Postgres superuser.                                                                                           |
 | A9  | Every tenant hostname publicly serves `/verify`, `/api/v1` and the API documentation, as headscale does. API calls need a key.    |
 | A10 | All tenants share one wildcard certificate and one Envoy fleet.                                                                    |
+| A11 | Data remanence after a purge. `DROP DATABASE` does not erase it from the Postgres write-ahead log, from backups or point-in-time recovery archives you keep, or from the storage that held it. Deleting the namespace deletes the PVC, but a PersistentVolume with reclaim policy `Retain` stays, and with it the tenant's noise key. The grace period keeps all data live and recoverable by an administrator. |
+| A12 | The address ledger is an unauthenticated ConfigMap (`tenant-address-ledger`). Anyone who can write ConfigMaps in `controlplane-system` can delete a quarantine record and free its slot early, or add one to withhold a slot. A malformed entry makes every allocation and release fail closed, so purges stall rather than release wrongly. The operator treats a `releasedAt` more than one minute in the future as corruption, and holds a purge when the ledger is missing while the Tenant's status lists prefixes. Accepted on the condition that write access to that namespace stays with cluster administrators (finding M7). |
+| A13 | Suspend is not a data-plane cutoff. A suspended tenant's established DERP sessions and direct peer-to-peer WireGuard paths keep working, its credentials stay valid, and its database role keeps `LOGIN`. Suspend stops the control plane and new relay admissions only. |
 
 ## Known gaps
 
@@ -106,5 +150,9 @@ Smaller findings that remain documented rather than fixed:
 - **Gateway timeouts.** The route request timeout is disabled gateway-wide (needed for the `/ts2021` upgrade). A stream
   idle timeout of 15 minutes bounds idle streams.
 - **Reserved names.** Only seven names are reserved; this is acceptable while only administrators create Tenants.
+- **No early purge and no shortening of the grace period.** The purge waits for `status.purgeAfter`. The only way to end a
+  deletion sooner is to remove the finalizer by hand, which skips the purge ([Tenants](tenants.md#emergency-finalizer-removal)).
+- **The namespace delete cascades.** Objects an administrator added to `tenant-<name>` are deleted with it, and a
+  PersistentVolume with reclaim policy `Retain` outlives its claim.
 - **Upgrade of older installs.** Tenants provisioned by an operator that did not stamp ownership need a one-time manual
   annotation or database comment ([Install](install.md#upgrading-an-existing-install)).

@@ -46,7 +46,7 @@ The Tenant has no status.
 
 | Reason             | Cause and fix                                                                                                  |
 | ------------------ | -------------------------------------------------------------------------------------------------------------- |
-| `PoolExhausted`    | No free `/22` (or `/64`) slot is left in the pool. Tenants are never released automatically (see [Tenants](tenants.md#delete-a-tenant)). The pool holds roughly four thousand tenants; reaching the limit needs a larger pool, which is not configurable today. |
+| `PoolExhausted`    | No free `/22` (or `/64`) slot is left in the pool. Slots are held by existing tenants, including those in their deletion grace period, and by purged tenants during `--prefix-quarantine`; the arithmetic is on [Limitations](limitations.md#address-pool-and-quarantine). The pool holds roughly four thousand slots; a larger pool is not configurable today. Slots free up as quarantine records expire. |
 | `AllocationFailed` | The address ledger ConfigMap `controlplane-system/tenant-address-ledger` is corrupt, or its recorded pool does not match the operator's pool. Manual edits to the ledger are unsupported; do not edit it. Investigate the message and the ConfigMap's `tenancy.know-me.tools/address-pool` annotation. |
 
 ### DatabaseReady
@@ -78,7 +78,9 @@ The Tenant has no status.
 
 | Reason                | Cause and fix                                                                                              |
 | --------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `ConfigInvalid`       | The headscale configuration could not be rendered (for example an unsafe `server_url`) or the operator's instance settings are invalid. Retrying cannot help; correct the operator flags (`--base-domain`, `--derp-*`). |
+| `ConfigInvalid`       | The headscale configuration could not be rendered (for example an unsafe `server_url`) or the operator's instance settings are invalid. Retrying cannot help; correct the operator flags (`--base-domain`, `--derp-*`). It is also reported for an image that is refused: `spec.headscaleImage` is not digest-pinned, or its repository is not in `--allowed-image-repositories`. The message names the field and the allowed repositories, and the running Deployment is left untouched. Fix the Tenant or the flag. |
+| `Suspended`           | Not a failure: `spec.suspend` is true and the Deployment is scaled to 0 ([Tenants](tenants.md#suspend-and-resume)). Clear `spec.suspend` to resume. |
+| `Upgrading`           | A new `spec.headscaleImage` (or a changed operator image) is rolling out. `status.headscaleImage` shows the image still running. If it does not finish, look at the pod: `kubectl -n tenant-<name> describe pod`. |
 | `InstanceProgressing` | The Deployment is not available yet. Check `kubectl -n tenant-<name> describe pod`. Usual causes: the headscale image cannot be pulled, the PVC is unbound (no default StorageClass, or set `--headscale-storage-class`), or the pod cannot reach Postgres because of the Postgres NetworkPolicy peer (`--postgres-namespace`, `--postgres-pod-selector`). |
 | `APIError`            | A Kubernetes API call failed while applying a workload object. See `APIError` above.                        |
 
@@ -86,7 +88,7 @@ The Tenant has no status.
 
 | Reason                  | Cause and fix                                                                                            |
 | ----------------------- | -------------------------------------------------------------------------------------------------------- |
-| `GatewayAPIUnavailable` | The Gateway API CRDs (`HTTPRoute`, `gateway.networking.k8s.io/v1`) are not installed. Install Envoy Gateway (it ships them) and **restart the operator**; routes are not watched until it restarts. |
+| `GatewayAPIUnavailable` | The Gateway API CRDs (`HTTPRoute`, `gateway.networking.k8s.io/v1`) are not installed. Install Envoy Gateway (it ships them). The operator looks for the CRDs again every 30 seconds, so the route converges without a restart. |
 | `RouteProgressing`      | The route exists but the Gateway has not reported on it yet. Check that Envoy Gateway runs and that `kubectl -n envoy-gateway-system get gateway tenants` shows `Programmed`. Resolves on its own. |
 | `RouteNotAccepted`      | The Gateway reported `Accepted=False` or `ResolvedRefs=False`. The message carries the Gateway's own reason. Typical: the listener `https` does not exist or does not allow routes from tenant namespaces, `--gateway`/`--gateway-listener` differ from the Gateway you applied, or the namespace lacks the labels the Gateway's `allowedRoutes` selects. Fix the Gateway or the flags. Retried every five minutes. |
 
@@ -95,6 +97,9 @@ use filters, or live outside `tenant-<name>`. If the operator log shows that pol
 does not match `--base-domain`.
 
 ### AdminKeyReady
+
+While a tenant is suspended this condition (and `PreAuthKeyReady`) is `Unknown` with reason `Suspended`, or keeps `True`.
+It is not checked until the tenant resumes.
 
 | Reason                    | Cause and fix                                                                                          |
 | ------------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -113,8 +118,53 @@ does not match `--base-domain`.
 
 ### Deleting
 
-`Deleting=False` with reason `DeletionNotSupported` means a deletion was requested and is held. See
-[Limitations](limitations.md#not-supported).
+`Deleting` appears only on a Tenant that has been deleted. `DeletionNotSupported` is no longer reported; if you still see
+it, the operator is an earlier build.
+
+| Status and reason       | Meaning                                                                                                    |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `True` / `GracePeriod`  | Expected. The tenant is quiesced and its data is kept until `status.purgeAfter`. Nothing to fix.           |
+| `True` / `Purging`      | The grace period is over. The message says what the operator waits for, usually the namespace to disappear (its PVC and finalizers can take a while). |
+| `False` / `APIError`    | The quiesce step failed, a Kubernetes API call named in the message. Retried.                              |
+| `False` / `PurgeFailed` | A purge step failed. See below.                                                                            |
+
+**PurgeFailed.** The message reads `purge step <N> (<what>) failed: <cause>; retrying, the finalizer is kept and nothing
+later in the order has run`. The Tenant stays, the earlier steps stay done, and the step is retried with backoff. Read
+the step and the cause:
+
+```sh
+kubectl get tenant alpha -o jsonpath='{range .status.conditions[?(@.type=="Deleting")]}{.reason}{"\t"}{.message}{"\n"}{end}'
+kubectl -n controlplane-system logs deployment/controlplane-operator | grep alpha
+```
+
+| Step | Cause and fix                                                                                              |
+| ---- | ---------------------------------------------------------------------------------------------------------- |
+| 1 (drop database and role) | **Postgres unreachable**, or the admin login refused or timed out. The message says `drop hs_alpha on <host:port>` and which of the database and the role were already dropped. Check the server, the admin Secret ([Install](install.md#postgres)) and the operator's egress NetworkPolicy. Nothing is lost by waiting; the step resumes where it stopped. The same step reports the admin Secret reasons (`AdminSecretMissing`, `AdminSecretInvalid`) and a bounded lock wait that expired because another provisioning held the lock; both clear on retry. |
+| 1 | **A foreign-stamped database** (`operator action needed: role hs_alpha is stamped for this Tenant but owns database hs_alpha, which is stamped for another Tenant`, the error `ErrRoleOwnsRetainedDatabase`). Role `hs_alpha` carries this Tenant's stamp but owns a database stamped for another Tenant UID, which the operator never drops. The role cannot be dropped while it owns a database, so nothing was dropped and a retry cannot fix it. Reassign the database (for example `ALTER DATABASE hs_alpha OWNER TO <admin>`) or drop it yourself; the purge then resumes. |
+| 2 (delete namespace) | **Guard policy missing or not enforcing.** The message starts `namespace delete guard is not enforced` and names what is wrong: policy or binding `tenant-namespace-identity` not found, `failurePolicy` not `Fail`, no namespace `DELETE` match, binding not `Deny` or narrowed, or the cluster does not serve `ValidatingAdmissionPolicy` (below 1.30). Reinstall `deploy/base/admission/tenant-namespace-identity.yaml` ([Install](install.md#rbac-and-admission)). The operator will not delete a namespace without it. |
+| 3 (release address prefixes) | **Malformed or missing ledger.** `release: ... address ledger is corrupt` means an entry of `controlplane-system/tenant-address-ledger` cannot be decoded, which includes a quarantine record whose release time lies more than a minute in the future. One bad entry stops every allocation and release, so all purges stall and new tenants may fail with `AllocationFailed`. `the address ledger is missing although status lists prefixes ...` means the ConfigMap was deleted: the purge is held, because without it the quarantine could not be recorded. Restore the ConfigMap from a copy; do not edit it by hand, which is unsupported. |
+| 4 (remove finalizer) | The API server refused the patch. Check the operator's RBAC on Tenants and any admission policy on them. |
+
+If a purge cannot be completed and you accept the consequences, [emergency finalizer removal](tenants.md#emergency-finalizer-removal)
+ends the Tenant without releasing anything.
+
+**Skipped objects.** A message with `skipped: not owned: ...` is not a failure. The operator left a database, role or
+namespace that does not carry this Tenant's stamp, and the purge went on without it. Remove it yourself if it is yours.
+
+**DatabaseStampMissing.** A Warning event on the Tenant, in the operator's namespace:
+
+```sh
+kubectl -n controlplane-system get events --field-selector involvedObject.name=alpha,reason=DatabaseStampMissing
+```
+
+It means database `hs_alpha` no longer carried the ownership stamp, and was dropped because its owner, role `hs_alpha`,
+is stamped for this Tenant. The stamp is a comment on the database, which the tenant's own role can remove, so treat the event as a tamper
+indicator. No action is needed for the purge itself.
+
+!!! note "Verification status"
+
+    The purge failure cases above (Postgres unreachable, guard policy absent, malformed ledger, foreign-stamped
+    database): PENDING-BOUNDARY.
 
 ## Client problems
 

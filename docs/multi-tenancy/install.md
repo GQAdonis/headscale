@@ -7,7 +7,7 @@ source is in `controlplane/`. Commands are run from the repository root.
 
 | Requirement                                | Notes                                                                                         |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| Kubernetes 1.30 or later                   | The admission policies use `ValidatingAdmissionPolicy` v1.                                     |
+| Kubernetes 1.30 or later                   | The admission policies use `ValidatingAdmissionPolicy` v1. Deleting a tenant needs `tenant-namespace-identity` enforcing, see [RBAC and admission](#rbac-and-admission). |
 | A CNI that enforces NetworkPolicy          | Tenant isolation on the network depends on it. A cluster without enforcement has no isolation. |
 | cert-manager v1.21.3                       | Issues the wildcard and derper certificates.                                                   |
 | Envoy Gateway v1.9.3                       | Brings the Gateway API CRDs. Provides the shared Gateway.                                      |
@@ -30,7 +30,8 @@ helm install eg oci://docker.io/envoyproxy/gateway-helm \
 
 The operator is built against Gateway API v1.6.3, the same minor as the CRDs Envoy Gateway v1.9.3 installs. If the
 Gateway API CRDs are missing when the operator starts, it still runs: tenants report `RouteReady=False` with reason
-`GatewayAPIUnavailable`, and HTTPRoutes are not watched until you install the CRDs and restart the operator.
+`GatewayAPIUnavailable`. The operator looks for the CRDs again every 30 seconds while they are missing, so once you
+install them the routes converge and HTTPRoutes are watched without restarting it.
 
 ## DNS
 
@@ -95,6 +96,10 @@ with `../`:
 docker build -f controlplane/Dockerfile -t <registry>/headscale-controlplane:<tag> .
 ```
 
+The operator is built **only by its Dockerfile**. The root `flake.nix` has no package for it and `flakehashes.json`
+holds no vendor hash for `controlplane/go.mod`, so `nix build` builds headscale only. This is a recorded decision (D-04),
+not an omission. For local work, `make build` in `controlplane/` writes `bin/operator`.
+
 The base Deployment references `headscale-controlplane:dev`. Retarget and pin it with a Kustomize `images` entry:
 
 ```yaml
@@ -155,7 +160,9 @@ For each tenant the provisioner creates role and database `hs_<name>` (the role 
 other privileges), stamps both with the owning Tenant's UID and revokes `CONNECT` from `PUBLIC` on the tenant database.
 When the admin Secret's `dbname` is the default `postgres`, it also revokes `CONNECT` on `postgres` and `template1`, so a
 tenant role reaches only its own database; with another maintenance database those two grants are left unchanged and the
-operator notes it in its debug log. Tenant passwords are not sent to the server in clear: the operator sends a SCRAM-SHA-256 verifier.
+operator notes it in its debug log. Tenant passwords are not sent to the server in clear: the operator sends a SCRAM-SHA-256 verifier. On every reconcile it
+also revokes `CONNECT` on the tenant database from any other role it was explicitly granted to, so a grant made out of
+band to another tenant's role does not survive.
 
 !!! warning "TLS to Postgres"
 
@@ -325,6 +332,7 @@ maps name the relay you run.
 
 ```sh
 kubectl -n controlplane-system rollout status deployment/controlplane-operator
+kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding tenant-namespace-identity
 kubectl -n controlplane-derp rollout status deployment/derper
 kubectl -n envoy-gateway-system get gateway tenants
 kubectl get tenants
@@ -339,6 +347,9 @@ The shipped Deployment sets the flags it needs. These are all the flags, with th
 | Flag                                | Default                                                              | Meaning                                                                                      |
 | ----------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `--headscale-image`                 | none, required                                                       | Digest-pinned tenant image. Set from `controlplane-operator-config`.                         |
+| `--allowed-image-repositories`      | empty: the repository of `--headscale-image`                         | Comma-separated repositories, or prefixes ending in `/`, a Tenant's `spec.headscaleImage` may come from. Entries carry no tag, digest or uppercase. `--headscale-image` itself is always allowed. |
+| `--deletion-grace-period`           | `168h`                                                               | How long a deleted Tenant stays quiesced before its purge. Must be greater than 0. Headscale duration syntax (`7d` equals `168h`). |
+| `--prefix-quarantine`               | `720h`                                                               | How long a purged tenant's prefixes stay unavailable. `0` makes them reusable at once; unsafe outside tests. |
 | `--base-domain`                     | `know-me.tools`                                                      | Tenants are served at `https://<tenant>.<base-domain>`.                                      |
 | `--namespace`                       | `$POD_NAMESPACE`                                                     | Holds the address ledger and the leader-election lease.                                      |
 | `--leader-elect`                    | `false` (the Deployment sets it)                                     | Only one replica reconciles. `/verify` is answered by every replica.                         |
@@ -349,7 +360,7 @@ The shipped Deployment sets the flags it needs. These are all the flags, with th
 | `--ledger-configmap`                | `tenant-address-ledger`                                              | Address ledger ConfigMap. The Role grants access to this name only.                          |
 | `--postgres-admin-secret`           | `postgres-admin`                                                     | Admin Secret, `<name>` or `<namespace>/<name>`.                                              |
 | `--tenant-db-connection-limit`      | `8` (the Deployment sets `8`)                                        | Per-role `CONNECTION LIMIT`, at least `2`.                                                   |
-| `--api-key-expiration`              | `90d`                                                                | Lifetime of minted admin API keys (`ms`, `s`, `m`, `h`, `d`, `w`, `y`).                      |
+| `--api-key-expiration`              | `90d`                                                                | Lifetime of minted admin API keys (`ms`, `s`, `m`, `h`, `d`, `w`, `y`). Must be greater than 0: `0d` or `0s` refuse to start. |
 | `--preauth-key-expiration`          | `24h`                                                                | Lifetime of the tenant's single-use pre-auth key.                                            |
 | `--headscale-log-level`             | `info`                                                               | `log.level` of tenant instances.                                                             |
 | `--headscale-storage-size`          | `64Mi`                                                               | Size of each tenant PVC (holds the noise key).                                               |
@@ -357,12 +368,13 @@ The shipped Deployment sets the flags it needs. These are all the flags, with th
 | `--gateway`                         | `envoy-gateway-system/tenants`                                       | Shared Gateway tenant HTTPRoutes attach to.                                                  |
 | `--gateway-listener`                | `https`                                                              | Listener serving `*.<base-domain>`.                                                          |
 | `--gateway-namespace`               | `envoy-gateway-system`                                               | Namespace of the Gateway's Envoy pods, admitted to tenants on 8080.                          |
-| `--gateway-pod-selector`            | owning-gateway labels of `envoy-gateway-system/tenants`              | Selects the Envoy pods.                                                                      |
+| `--gateway-controller-name`         | `gateway.envoyproxy.io/gatewayclass-controller`                      | `controllerName` of the GatewayClass serving `--gateway`; only route status written by it counts as acceptance. |
+| `--gateway-pod-selector`            | owning-gateway labels of `envoy-gateway-system/tenants`              | Selects the Envoy pods. Must not be empty.                                                   |
 | `--postgres-namespace`              | `controlplane-postgres`                                              | Namespace of Postgres, reachable from tenants on 5432.                                       |
 | `--postgres-pod-selector`           | `app.kubernetes.io/name=postgres`                                    | Selects the Postgres pods.                                                                   |
 | `--dns-namespace`                   | `kube-system`                                                        | Cluster DNS namespace.                                                                       |
 | `--dns-pod-selector`                | `k8s-app=kube-dns`                                                   | Selects cluster DNS pods.                                                                    |
-| `--operator-pod-selector`           | `app.kubernetes.io/name=controlplane-operator`                       | Operator pods admitted to tenants on 8080.                                                   |
+| `--operator-pod-selector`           | `app.kubernetes.io/name=controlplane-operator`                       | Operator pods admitted to tenants on 8080. Must not be empty.                                |
 | `--monitoring-namespace-selector`   | `tenancy.know-me.tools/metrics-scraper=true`                         | Namespaces admitted to tenant metrics on 9090. Must not be empty.                            |
 | `--derp-hostname`                   | `derp.<base-domain>`                                                 | Hostname of the shared relay in each tenant's DERP map.                                      |
 | `--derp-region-id`                  | `900`                                                                | DERP region ID (900-999).                                                                    |
@@ -380,7 +392,71 @@ The shipped Deployment sets the flags it needs. These are all the flags, with th
 | `--verify-per-source-rate`          | `2` (per second)                                                     | Verifications per client address; beyond it requests are denied (`rate_limited`).            |
 | `--verify-per-source-burst`         | `10`                                                                 | Burst of the per-source rate.                                                                |
 
-The operator also accepts the standard controller-runtime `--zap-*` logging flags.
+The namespace flags (`--gateway-namespace`, `--postgres-namespace`, `--dns-namespace`) must be valid namespace names and
+must not start with `tenant-`. The operator also accepts the standard controller-runtime `--zap-*` logging flags.
+
+### Lifecycle flags
+
+`--deletion-grace-period` and `--prefix-quarantine` take headscale's duration syntax, the one `--api-key-expiration`
+uses. The shipped Deployment does not set them, so the defaults apply. A zero or negative grace period, or a negative
+quarantine, refuses to start with an error that names the flag. To change one, add an argument in your overlay; the last
+occurrence of a flag wins:
+
+```yaml
+patches:
+  - target: {kind: Deployment, name: controlplane-operator}
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --deletion-grace-period=72h
+```
+
+The grace period applies to deletions in progress: a longer value extends them, a shorter one never shortens a purge
+time already recorded. The quarantine applies when a purge releases its prefixes, and the ledger keeps the release time
+of each record, so a changed value also applies to records that already exist. See
+[Limitations](limitations.md#address-pool-and-quarantine) for what it does to pool capacity.
+
+`--allowed-image-repositories` is what lets an administrator point a tenant at a different headscale build. Leave it
+empty to allow only the repository of `--headscale-image`; list the repositories you build into otherwise.
+
+## RBAC and admission
+
+Tenant deletion adds three permissions, all in `deploy/base`:
+
+| Grant                                                                                                   | Where                                      |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `namespaces` verb `delete`, cluster-wide                                                                | ClusterRole `controlplane-operator`        |
+| `get` on the ValidatingAdmissionPolicy and binding named `tenant-namespace-identity`, and nothing else in `admissionregistration.k8s.io` | ClusterRole `controlplane-operator` |
+| `httproutes` verb `delete`, only for the name `headscale`                                               | ClusterRole `controlplane-tenant-workload`, bound in each tenant namespace |
+
+RBAC cannot restrict a delete to namespaces named `tenant-*`. That confinement is the admission policy
+`tenant-namespace-identity` (rule 5): the operator's ServiceAccount may delete a namespace only if it is named
+`tenant-<name>`, carries the label `tenancy.know-me.tools/tenant=<name>` and has a `tenant-uid` annotation. The policy
+has `failurePolicy: Fail` and its binding denies and does not narrow what the policy matches.
+
+The operator does not trust that this is in place. Before it deletes a tenant namespace it reads the policy and the
+binding, and it **refuses to purge** while either is absent, or the policy does not fail closed or does not match
+namespace `DELETE`, or the binding does not use `Deny`, or the cluster is below Kubernetes 1.30. The tenant then reports
+`Deleting=False` with reason `PurgeFailed` and keeps its data (see [Troubleshooting](troubleshooting.md#deleting)).
+`kubectl apply -k` of `deploy/base` installs the policy and the binding. If you replace the base, keep both. Installing
+the operator under another namespace or ServiceAccount needs the same overlay patch the other admission policies need
+(`variables.isOperator`).
+
+## Continuous integration
+
+`.github/workflows/controlplane.yml` builds, vets, tests and lints the operator and renders `deploy/`. It is separate from
+the repository's own workflows because those run from the repository root, and the root `go build ./...` and
+`go test ./...` never descend into `controlplane/`, which has its own `go.mod`. It runs when `controlplane/**`, `deploy/**`,
+`gen/client/v1/**` or the workflow file change, with three jobs:
+
+| Job                 | What it runs                                                                                                                                  |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `go`                | In `controlplane/`: `go mod tidy` is clean, `make verify-generated`, build, vet, the import guard, `make test` (unit and envtest), `make test-postgres` (needs Docker) and `make test-race`. |
+| `lint`              | `golangci-lint` v2.6 in `controlplane/`.                                                                                                      |
+| `deploy`            | `kustomize build` of `deploy/base` and every `deploy/overlays/*`, the rendered-policy checks, and the ServiceMonitor relabel check with its negative control. |
+
+The same targets run locally from `controlplane/`; see `controlplane/README.md`. The workflow file is kept out of
+upstream headscale pull requests. It does not publish images.
 
 ## Upgrading an existing install
 
@@ -404,9 +480,13 @@ belong to that Tenant (for example, the Tenant was never deleted and recreated).
 2. **Database** (`DatabaseRefused`). Stamp the role; the operator then accepts the unstamped database that role owns and
    stamps it:
 
+   The role is named `hs_` plus the Tenant name with every hyphen mapped to an underscore (`team-a` becomes
+   `hs_team_a`):
+
    ```sh
+   db=hs_$(printf '%s' "$t" | tr '-' '_')
    psql -h <postgres> -U <admin> -d postgres \
-     -c "COMMENT ON ROLE hs_${t} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
+     -c "COMMENT ON ROLE ${db} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
    ```
 
    A database already stamped with this UID needs nothing; its unstamped role is stamped automatically.
@@ -414,4 +494,14 @@ belong to that Tenant (for example, the Tenant was never deleted and recreated).
 The same refusal protects against deleting and recreating a Tenant under the same name: the new object has a new UID and
 does not inherit the old namespace, role or database.
 
-Upgrading the headscale version of existing tenants is not supported. See [Limitations](limitations.md).
+### Upgrading the operator to the lifecycle release
+
+Apply the manifests again (`kubectl apply -k` of your overlay). That updates the Tenant CRD with the new fields
+(`spec.suspend`, `spec.headscaleImage`, `status.purgeAfter`, `status.headscaleImage`), the operator's RBAC and the
+`tenant-namespace-identity` policy. Existing tenants converge unchanged. A Tenant that was deleted under an earlier
+operator, and sits in `Terminating` with `DeletionNotSupported`, is now processed: it is quiesced at the first reconcile
+and purged after a full `--deletion-grace-period` from that moment. If you do not want it purged, do not leave it deleted:
+there is no way to cancel a deletion (see [Tenants](tenants.md#the-grace-period)).
+
+Upgrading the headscale version of a tenant is done with `spec.headscaleImage`, and is roll forward only. See
+[Tenants](tenants.md#upgrade-a-tenants-headscale) and [Limitations](limitations.md#tenant-lifecycle).

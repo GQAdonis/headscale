@@ -77,6 +77,7 @@ The decision `reason` values are listed on [Shared DERP](derp.md#decision-table)
 
 ```promql
 sum by (reason) (rate(controlplane_verify_decisions_total{decision="deny"}[5m]))
+sum(rate(controlplane_verify_decisions_total{decision="deny",reason=~"tenant_deleting|tenant_suspended"}[5m]))
 sum by (tenant) (increase(controlplane_verify_tenant_admits_total[1h]))
 ```
 

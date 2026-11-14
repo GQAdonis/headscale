@@ -34,7 +34,10 @@ client --TLS--> derper --POST /verify {"NodePublic","Source"}--> controlplane-ve
 The operator asks every Ready tenant's headscale whether it knows the node key and answers the derper. Any one admit
 wins. Calls run concurrently (at most 16 per decision, in shuffled order), each with a 2 second timeout and a 4 second
 overall deadline, below the derper's own 5 second timeout. Every operator replica answers `/verify`, not only the leader.
-A tenant that is not Ready is not asked, so its nodes cannot use the relay until it is.
+A tenant that is not Ready is not asked, so its nodes cannot use the relay until it is. A tenant that is being deleted or
+is suspended is never asked either, whatever its Ready condition: the operator reads the Tenant's deletion timestamp and
+`spec.suspend` directly, so it stops the moment the request is made, and an admit that tenant gave earlier is dropped from
+the cache. Its nodes are denied, with the reason below.
 
 ### Decision table
 
@@ -45,9 +48,15 @@ A tenant that is not Ready is not asked, so its nodes cannot use the relay until
 | Every Ready tenant explicitly denies                             | deny                 | `all_deny`                   |
 | No tenant admits and at least one call timed out, failed or returned a status other than 200, or the tenant list failed | deny | `fail_closed`   |
 | No tenant is Ready                                               | deny                 | `no_tenants`                 |
+| No tenant admits, and the node key was last admitted by a tenant that is being deleted | deny | `tenant_deleting`            |
+| No tenant admits, and the node key was last admitted by a tenant that is suspended | deny     | `tenant_suspended`           |
 | The request is malformed                                         | deny                 | `malformed`                  |
 | The client address exceeded its rate limit                       | deny                 | `rate_limited`               |
 | The global limit of concurrent verifications was reached         | deny                 | `overloaded`                 |
+
+The last two rows only change the label of a deny. The operator keeps a bounded record (10,000 keys) of which tenant last
+admitted each node key, so it can say why a deny happened even though a deleting or suspended tenant, scaled to 0, cannot
+be asked. That record is never used to admit anyone. A deny that has no such record keeps its ordinary reason.
 
 An admit from one tenant wins even when other tenants failed to answer. When the derper cannot reach the operator at all,
 or gets a non-200 answer or `Allow:false`, it refuses the client; it never falls open. Denies are never cached. The client retries on its next connection attempt, which is how a
@@ -82,6 +91,8 @@ Admission is checked only when a client connects to the derper:
   setting changes this.
 - After it disconnects it can reconnect from the operator's admit cache for up to the cache TTL (`--verify-cache-ttl`,
   default 10 seconds, at most 60 seconds).
+- Deleting or suspending a tenant denies its nodes **new** admissions at once, but an established session is not cut
+  (accepted risk A4 and A13 on [Limitations](limitations.md#accepted-risks)).
 - headscale's `/verify` admits every registered node, **expired ones included**. Expiring a node does not revoke relay
   access. Deleting it does, at its next connect.
 
