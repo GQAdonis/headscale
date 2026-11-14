@@ -36,8 +36,7 @@ const (
 	ConditionRouteReady = "RouteReady"
 	// ConditionDeleting is set when deletion has been requested. Its reasons
 	// are GracePeriod (quiesced, data kept until status.purgeAfter), Purging
-	// and PurgeFailed. Until the deletion lifecycle is implemented it is
-	// False with reason DeletionNotSupported.
+	// and PurgeFailed.
 	ConditionDeleting = "Deleting"
 	// ConditionSuspended reports whether the tenant is suspended
 	// (spec.suspend). While it is True, Ready is False with reason

@@ -235,7 +235,7 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 		"Namespace of the Gateway data-plane (Envoy proxy) pods admitted to tenant instances on port 8080. "+
 			"Envoy Gateway runs them in its own namespace, whatever the Gateway's namespace.")
 	fs.StringVar(&o.gatewayPodSelector, "gateway-pod-selector", defaultGatewayPodSelector,
-		"Label selector (k=v,…) of the Gateway's Envoy proxy pods; empty admits every pod in --gateway-namespace.")
+		"Label selector (k=v,…) of the Gateway's Envoy proxy pods in --gateway-namespace; must not be empty.")
 	fs.StringVar(&o.gatewayRef, "gateway", workload.DefaultGatewayNamespace+"/"+workload.DefaultGatewayName,
 		"Shared Gateway (<namespace>/<name>) tenant HTTPRoutes attach to.")
 	fs.StringVar(&o.gatewayListener, "gateway-listener", workload.DefaultGatewayListener,
