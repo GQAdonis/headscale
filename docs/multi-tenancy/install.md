@@ -457,10 +457,10 @@ the repository's own workflows because those run from the repository root, and t
 | Job                 | What it runs                                                                                                                                  |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `go`                | In `controlplane/`: `go mod tidy` is clean, `make verify-generated`, build, vet, the import guard, `make test` (unit and envtest), `make test-postgres` (needs Docker) and `make test-race`. |
-| `lint`              | `golangci-lint` v2.6 in `controlplane/`.                                                                                                      |
+| `lint`              | `golangci-lint` v2.15.0 in `controlplane/`.                                                                                                      |
 | `deploy`            | `kustomize build` of `deploy/base` and every `deploy/overlays/*`, the rendered-policy checks, and the ServiceMonitor relabel check with its negative control. |
 
-The same targets run locally from `controlplane/`; see `controlplane/README.md`. The workflow file is kept out of
+The same targets run locally from `controlplane/`; see `controlplane/README.md`. For the root module's own tests: on macOS the root `go test` needs a short `TMPDIR`, and `hscontrol/servertest` needs a timeout over 10 minutes. The workflow file is kept out of
 upstream headscale pull requests. It does not publish images.
 
 ## Upgrading an existing install

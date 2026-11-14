@@ -19,8 +19,7 @@ node key.
 | Service `controlplane-verify` (ClusterIP)| `controlplane-system` | Port 8081, the operator's `/verify` endpoint.                              |
 | NetworkPolicy `controlplane-operator-ingress` | `controlplane-system` | Admits only the derper pods to 8081.                                  |
 
-The derper's DNS record is separate from the tenants' wildcard. See [Install](install.md#dns). The derper refuses new
-connections beyond 100 per second (burst 200).
+The derper's DNS record is separate from the tenants' wildcard. See [Install](install.md#dns).
 
 ## How a client is admitted
 
@@ -57,6 +56,12 @@ the cache. Its nodes are denied, with the reason below.
 The last two rows only change the label of a deny. The operator keeps a bounded record (10,000 keys) of which tenant last
 admitted each node key, so it can say why a deny happened even though a deleting or suspended tenant, scaled to 0, cannot
 be asked. That record is never used to admit anyone. A deny that has no such record keeps its ordinary reason.
+
+The record is kept in memory by each operator replica. The derper's `/verify` client keeps a single connection, so one
+replica may answer most or all checks, and only a replica that saw the admit can label the later deny `tenant_deleting`
+or `tenant_suspended`. A replica that did not keeps the ordinary reason, so `reason` counts differ between replicas:
+sum them across pods. In the boundary run (`20261114T204003Z`, scenarios LC-1 and LC-4) the denies were answered by the
+one replica that had admitted the key.
 
 An admit from one tenant wins even when other tenants failed to answer. When the derper cannot reach the operator at all,
 or gets a non-200 answer or `Allow:false`, it refuses the client; it never falls open. Denies are never cached. The client retries on its next connection attempt, which is how a

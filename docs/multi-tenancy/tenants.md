@@ -182,7 +182,8 @@ The same API manages nodes (`GET /api/v1/node`), users, policy and the rest of h
 !!! note "Confirmed in the boundary run"
 
     The paths and request bodies above are the ones the end-to-end harness sends (`controlplane/hack/e2e/lib/bringup.sh`);
-    the boundary run of 2026-11-13 minted each tenant's second client key this way and joined the client with it.
+    the boundary run `20261113T080854Z` (2026-11-13) minted each tenant's second client key this way and joined the client
+    with it. The run `20261114T204003Z` (2026-11-14) ran the same harness again and SC-1 to SC-11 passed (REG-1).
 
 ## Delete a tenant
 
@@ -310,8 +311,36 @@ kubectl patch tenant alpha --type=merge -p '{"metadata":{"finalizers":null}}'
 
 !!! note "Verification status"
 
-    The lifecycle scenarios for delete (quiesce, grace period, purge, purge while Postgres is unreachable, leader change
-    during a purge, namespace-delete confinement): PENDING-BOUNDARY.
+    Verified in the end-to-end run `20261114T204003Z` (2026-11-14; Kubernetes 1.35 on k3d 5.9.0, cert-manager v1.21.3,
+    Envoy Gateway v1.9.3, two operator replicas, `--deletion-grace-period=90s`, `--prefix-quarantine=720h`), 36 of 36
+    scenarios passing:
+
+    - **Quiesce (LC-1).** After `kubectl delete tenant`, within 60 seconds `Deleting` is `True`/`GracePeriod`, the
+      Deployment has 0 replicas, the HTTPRoute is gone and the hostname no longer answers `/health` with 200. The
+      database and role are kept, with the role `NOLOGIN`, and so are the namespace and the PVC. A live tenant's key
+      is still admitted at the relay in the same window.
+    - **Purge (LC-2).** After `purgeAfter`, the Tenant and its namespace are gone, no database or role `hs_<name>`
+      remains, the ledger holds no allocation and exactly one quarantine record carries the tenant's former `/22` and
+      `/64`.
+    - **Grace clock (LC-9).** A Tenant created with `purge-after` set to the year 2000 still gets a `purgeAfter` at least
+      `deletionTimestamp + grace period`, and patching the annotation back to 2000 during the grace period does not
+      bring the purge forward.
+    - **Failures (LC-6, LC-7, LC-8).** With operator egress to Postgres blocked, the purge stops at step 1 with
+      `PurgeFailed`, keeps the finalizer, the namespace and the allocation, and releases nothing. Killing the leader
+      after the database is dropped and while the namespace is terminating, the new leader finishes the purge and
+      records exactly one quarantine record. A malformed ledger key holds the purge at step 3 with the allocation kept.
+    - **Guard and tamper resistance (SEC-9, SEC-13, SEC-10 to SEC-15).** A server-side dry-run delete as the
+      operator of `default`, of a namespace not named `tenant-<name>` and of an unlabelled `tenant-*` namespace is
+      refused. With the binding
+      removed, the purge stops with `PurgeFailed` before dropping anything. A nulled database stamp, a forged stamp, a
+      grant in another tenant's database and a peer database set read-only, closed to connections or given a `role`
+      setting do not wedge the purge.
+
+    The relay checks in LC-1 and LC-4 were answered by one of the two operator replicas, because the derper's `/verify`
+    client keeps a single connection. The deny reason `tenant_deleting` is recorded per replica (see
+    [Shared DERP](derp.md#decision-table)). Not exercised: the grace period at its default of `168h` (the run used
+    `90s`), a `SkippedNotOwned` skip, the `ImageChanged` event, and a `DependentDatabaseLeftOpen` outcome (SEC-15 checks
+    only that it is not recorded).
 
 ## Suspend and resume
 
@@ -361,8 +390,15 @@ registering again.
 
 !!! note "Verification status"
 
-    The lifecycle scenarios for suspend and resume (relay deny during suspend, other tenants unaffected, same node IDs
-    and keys after resume): PENDING-BOUNDARY.
+    Verified in the end-to-end run `20261114T204003Z` (2026-11-14; see [Delete a tenant](#delete-a-tenant) for the
+    environment), scenario LC-4. Within 60 seconds of `spec.suspend: true`, `Suspended` is `True`, `Ready` is `False`
+    with reason `Suspended` and the Deployment has 0 replicas. The registered node key of a suspended tenant's client is
+    refused at the relay with the deny reason `tenant_suspended`, and the counter rises by the number of probes. In the
+    same window another tenant's key is still admitted, its clients still reach each other and its pod is unchanged.
+    After `spec.suspend: false` the tenant's two clients are online with the same node IDs, keys and addresses, the
+    pre-auth key identifier annotation is unchanged and the key is admitted again. As the derper's `/verify` client keeps
+    a single connection, both denies were answered by one of the two operator replicas, the one that had admitted the key
+    before; the attributed reason is per replica.
 
 ## Upgrade a tenant's headscale
 
@@ -401,8 +437,15 @@ canary. To stage a rollout, set `spec.headscaleImage` on one tenant first.
 
 !!! note "Verification status"
 
-    The lifecycle scenarios for per-tenant upgrade (only the named tenant restarts, `status.headscaleImage` follows the
-    rollout, an image outside the allowlist is refused): PENDING-BOUNDARY.
+    Verified in the end-to-end run `20261114T204003Z` (2026-11-14), scenarios LC-5 and SEC-12. Setting
+    `spec.headscaleImage` on one tenant to a second build changed only that tenant's Deployment image;
+    `status.headscaleImage` reported the new image after the rollout, `Ready` returned to `True`, the tenant's two clients
+    came back with the same node IDs, keys and addresses, and another tenant's pod UID and image were unchanged. A value
+    without a digest was rejected at admission and left the Tenant unchanged. An override from a repository outside
+    `--allowed-image-repositories` was admitted by the CRD (it was digest-pinned) and then refused by the operator:
+    `InstanceReady=False` with reason `ConfigInvalid`, naming the repository, with the Deployment image and generation
+    unchanged. Not exercised: a rollback to an older image, and the effect of changing `--headscale-image` on every
+    tenant.
 
 ## Conditions and reasons
 

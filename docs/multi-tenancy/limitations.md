@@ -76,14 +76,24 @@ L9 of the threat model).
 
 - Production DNS-01 issuance was not exercised. `gateway-issuer-prod` is an unvalidated template; the DNS provider and its
   credentials are not named in this repository.
-- The end-to-end boundary run (`controlplane/hack/e2e/run.sh`) passed all 19 checks (SC-1 to SC-11, SEC-1 to SEC-8)
-  and the `/ts2021` spike on 2026-11-13, on k3s 1.35 with cert-manager v1.21.3 and Envoy Gateway v1.9.3. That run
-  exercised the client join, `/ts2021` through Envoy, the admin and pre-auth key flows, NetworkPolicy enforcement,
+- The previous phase's end-to-end run `20261113T080854Z` (2026-11-13, `controlplane/hack/e2e/run.sh`) passed 19 checks
+  (SC-1 to SC-11, SEC-1 to SEC-8) and the `/ts2021` spike, on k3s 1.35 with cert-manager v1.21.3 and Envoy Gateway v1.9.3.
+  It exercised the client join, `/ts2021` through Envoy, the admin and pre-auth key flows, NetworkPolicy enforcement,
   the admission policies, the `/verify` flood bounds and the Postgres connection limits described here.
-- The lifecycle (delete with grace period and purge, suspend and resume, per-tenant upgrade, purge while Postgres is
-  unreachable, leader change during a purge, and confinement of the operator's namespace delete): PENDING-BOUNDARY.
+- The run `20261114T204003Z` (2026-11-14) supersedes it: 36 of 36 scenarios passed (SC-1 to SC-11, SEC-1 to SEC-15,
+  LC-1 to LC-9 and REG-1), on Kubernetes 1.35 on k3d 5.9.0 with cert-manager v1.21.3 and Envoy Gateway v1.9.3, two
+  operator replicas, `--deletion-grace-period=90s` and `--prefix-quarantine=720h`. It covers the lifecycle:
+  delete, grace period and purge (LC-1, LC-2, LC-9), prefix quarantine (LC-3), suspend and resume (LC-4), per-tenant
+  upgrade (LC-5), purge with Postgres unreachable, leader loss mid-purge and a malformed ledger (LC-6, LC-7, LC-8),
+  confinement of the operator's namespace delete (SEC-9, SEC-13) and purge tamper resistance (SEC-10 to SEC-15). It did
+  not test the default `168h` grace period, a rollback to an older image, backup or restore, or production DNS-01
+  issuance.
+- Relay denies are decided per operator replica. The derper's `/verify` client keeps a single connection, so a given
+  relay check may be answered by one replica, and the deny reasons `tenant_deleting` and `tenant_suspended` are known only
+  to a replica that had admitted the node key earlier. The run recorded the answering replica and counted the reason per
+  replica; it did not show that every replica attributes a deny.
 - The derper runs without `-accept-connection-limit`/`-accept-connection-burst`: at the pinned tailscale version
-  they make the derper exit when the limit trips (observed in the boundary run).
+  they make the derper exit when the limit trips (observed in SEC-6 of an earlier boundary run, on 2026-11-12).
 
 ## Isolation limits
 
@@ -124,7 +134,7 @@ These were reviewed and accepted for this release.
 | A9  | Every tenant hostname publicly serves `/verify`, `/api/v1` and the API documentation, as headscale does. API calls need a key.    |
 | A10 | All tenants share one wildcard certificate and one Envoy fleet.                                                                    |
 | A11 | Data remanence after a purge. `DROP DATABASE` does not erase it from the Postgres write-ahead log, from backups or point-in-time recovery archives you keep, or from the storage that held it. Deleting the namespace deletes the PVC, but a PersistentVolume with reclaim policy `Retain` stays, and with it the tenant's noise key. The grace period keeps all data live and recoverable by an administrator. |
-| A12 | The address ledger is an unauthenticated ConfigMap (`tenant-address-ledger`). Anyone who can write ConfigMaps in `controlplane-system` can delete a quarantine record and free its slot early, or add one to withhold a slot. A malformed entry makes every allocation and release fail closed, so purges stall rather than release wrongly. The operator treats a `releasedAt` more than one minute in the future as corruption, and holds a purge when the ledger is missing while the Tenant's status lists prefixes. Accepted on the condition that write access to that namespace stays with cluster administrators (finding M7). |
+| A12 | The address ledger is an unauthenticated ConfigMap (`tenant-address-ledger`). Anyone who can write ConfigMaps in `controlplane-system` can delete a quarantine record and free its slot early, or add one to withhold a slot. A malformed entry makes every allocation and release fail closed, so purges stall rather than release wrongly. The operator treats a `releasedAt` more than five minutes in the future as corruption, and holds a purge when the ledger is missing while the Tenant's status lists prefixes. Accepted on the condition that write access to that namespace stays with cluster administrators (finding M7). |
 | A13 | Suspend is not a data-plane cutoff. A suspended tenant's established DERP sessions and direct peer-to-peer WireGuard paths keep working, its credentials stay valid, and its database role keeps `LOGIN`. Suspend stops the control plane and new relay admissions only. |
 
 ## Known gaps

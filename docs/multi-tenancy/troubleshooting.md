@@ -188,8 +188,22 @@ indicator. No action is needed for the purge itself.
 
 !!! note "Verification status"
 
-    The purge failure cases above (Postgres unreachable, guard policy absent, malformed ledger, foreign-stamped
-    database): PENDING-BOUNDARY.
+    Verified in the end-to-end run `20261114T204003Z` (2026-11-14). The failure cases above were exercised as follows:
+
+    - Postgres unreachable (LC-6): the purge reports `PurgeFailed` naming step 1 (drop database and role), keeps the
+      finalizer, the namespace and the allocation, and releases nothing.
+    - Guard binding absent (SEC-13): `PurgeFailed` names the namespace delete guard at step 1, the namespace is not
+      deleted and the database and role are still present.
+    - Malformed ledger key (LC-8): `PurgeFailed` at step 3 (release address prefixes) with the allocation kept.
+    - Missing or foreign stamp (SEC-10, SEC-14): the database is dropped and a Warning event `DatabaseStampMissing` or
+      `DatabaseStampForged` is recorded.
+    - A grant in another tenant's database (SEC-11) and a peer database set read-only, closed to connections or given a
+      `role` setting (SEC-15): the purge completes. For the closed database the event `DependentDatabaseReopened` is
+      recorded, the database is closed again and `DependentDatabaseLeftOpen` is not recorded.
+    - Leader change mid-purge (LC-7): the new leader completes the purge.
+
+    Not exercised: a `PurgeFailed` at step 2 or step 4, the missing-ledger and `allocation missing without quarantine`
+    messages, and a `SkippedNotOwned` skip.
 
 ## Client problems
 
