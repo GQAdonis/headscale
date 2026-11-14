@@ -420,8 +420,26 @@ func (r *TenantReconciler) checkGuardBeforeDatabaseDrop(ctx context.Context, ten
 // finalize is step 4: the finalizer goes last, so until then the Tenant is
 // the durable record that a purge is still owed.
 func (r *TenantReconciler) finalize(ctx context.Context, tenant *tenancyv1alpha1.Tenant, notes []string) (deletionOutcome, error) {
+	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
+		return deletionOutcome{finalized: true}, nil
+	}
+
+	// The Deleting condition, with any "skipped: not owned" notes, is
+	// written before the finalizer goes: a purge that finishes in one pass
+	// (namespace already absent or not owned) never reaches the status
+	// write in reconcileDelete.
+	statusBase := tenant.DeepCopy()
+
 	r.setCondition(tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionTrue, tenancyv1alpha1.ReasonPurging,
 		withNotes("database, namespace and address prefixes released; removing the finalizer", notes))
+
+	if err := r.patchStatus(ctx, statusBase, tenant); err != nil {
+		if apierrors.IsNotFound(err) {
+			return deletionOutcome{finalized: true}, nil
+		}
+
+		return deletionOutcome{}, fmt.Errorf("record Deleting condition before removing the finalizer: %w", err)
+	}
 
 	updated := tenant.DeepCopy()
 	if !controllerutil.RemoveFinalizer(updated, tenancyv1alpha1.DeletionGuardFinalizer) {

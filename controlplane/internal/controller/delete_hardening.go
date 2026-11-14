@@ -150,11 +150,8 @@ func policyEnforcesNamespaceDelete(policy *admissionregistrationv1.ValidatingAdm
 	}
 
 	if spec.MatchConstraints == nil || !slices.ContainsFunc(spec.MatchConstraints.ResourceRules,
-		func(rule admissionregistrationv1.NamedRuleWithOperations) bool {
-			return slices.Contains(rule.Resources, "namespaces") &&
-				slices.Contains(rule.Operations, admissionregistrationv1.Delete)
-		}) {
-		return guardPolicyError("must match namespace DELETE")
+		ruleCoversNamespaceDelete) {
+		return guardPolicyError("must match DELETE of core v1 namespaces at cluster scope, with no resourceNames")
 	}
 
 	if err := matchConstraintsUnnarrowed(spec); err != nil {
@@ -357,4 +354,26 @@ func ceilSecond(t time.Time) time.Time {
 // confirmed by a ledger that holds it.
 func statusListsPrefixes(tenant *tenancyv1alpha1.Tenant) bool {
 	return tenant.Status.IPv4Prefix != "" || tenant.Status.IPv6Prefix != ""
+}
+
+// ruleCoversNamespaceDelete reports whether rule matches DELETE of every
+// core-group v1 Namespace: the API group, version, resource, operation and
+// scope each name it (or "*"), and no resourceNames list narrows it (threat
+// model L2, security re-review RR residual on R-03).
+func ruleCoversNamespaceDelete(rule admissionregistrationv1.NamedRuleWithOperations) bool {
+	matches := func(values []string, want string) bool {
+		return slices.Contains(values, want) || slices.Contains(values, "*")
+	}
+
+	ops := make([]string, 0, len(rule.Operations))
+	for _, op := range rule.Operations {
+		ops = append(ops, string(op))
+	}
+
+	scopeOK := rule.Scope == nil || *rule.Scope == admissionregistrationv1.AllScopes ||
+		*rule.Scope == admissionregistrationv1.ClusterScope
+
+	return len(rule.ResourceNames) == 0 && scopeOK &&
+		matches(rule.APIGroups, "") && matches(rule.APIVersions, "v1") &&
+		matches(rule.Resources, "namespaces") && matches(ops, string(admissionregistrationv1.Delete))
 }

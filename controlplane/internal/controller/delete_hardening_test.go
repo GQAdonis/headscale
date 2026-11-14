@@ -268,7 +268,35 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 					rules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
 				})
 			},
-			want: "must match namespace DELETE",
+			want: "must match DELETE of core v1 namespaces",
+		},
+		{
+			name: "rule narrowed to another API group",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.ResourceRules[0].APIGroups = []string{"apps"}
+			}),
+			want: "must match DELETE of core v1 namespaces",
+		},
+		{
+			name: "rule narrowed to another API version",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.ResourceRules[0].APIVersions = []string{"v1beta1"}
+			}),
+			want: "must match DELETE of core v1 namespaces",
+		},
+		{
+			name: "rule narrowed to namespaced scope",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.ResourceRules[0].Scope = ptr.To(admissionregistrationv1.NamespacedScope)
+			}),
+			want: "must match DELETE of core v1 namespaces",
+		},
+		{
+			name: "rule narrowed by resourceNames",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.ResourceRules[0].ResourceNames = []string{"tenant-fake"}
+			}),
+			want: "must match DELETE of core v1 namespaces",
 		},
 		{
 			name: "policy has matchConditions",
@@ -403,6 +431,13 @@ func TestCheckNamespaceDeleteGuard(t *testing.T) {
 	policy.Spec.Validations[1].Expression = "  " + guardRule5Expression + "  "
 	policy.Spec.MatchConstraints.NamespaceSelector, policy.Spec.MatchConstraints.ObjectSelector = nil, nil
 	require.NoError(t, policyEnforcesNamespaceDelete(policy), "whitespace and nil selectors are accepted")
+
+	wild := namespaceGuardPolicy()
+	wild.Spec.MatchConstraints.ResourceRules[0].APIGroups = []string{"*"}
+	wild.Spec.MatchConstraints.ResourceRules[0].APIVersions = []string{"*"}
+	wild.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll}
+	wild.Spec.MatchConstraints.ResourceRules[0].Scope = ptr.To(admissionregistrationv1.ClusterScope)
+	require.NoError(t, policyEnforcesNamespaceDelete(wild), "wildcards and cluster scope cover core v1 namespaces")
 
 	err := CheckNamespaceDeleteGuard(ctx, newFakeClient(t, namespaceGuardBinding()))
 	require.ErrorIs(t, err, errNamespaceGuardNotEnforced)

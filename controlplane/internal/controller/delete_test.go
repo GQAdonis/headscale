@@ -161,7 +161,9 @@ type deleteHarness struct {
 	nsDeleteErr error
 	// deleteHook, when set, runs before every delete and can fail it.
 	deleteHook func(ctx context.Context, c client.WithWatch, obj client.Object) error
-	mu         sync.Mutex
+	// statusPatches records every Tenant status patch, in order.
+	statusPatches []tenancyv1alpha1.TenantStatus
+	mu            sync.Mutex
 }
 
 func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...client.Object) *deleteHarness {
@@ -194,6 +196,19 @@ func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...clie
 			}
 
 			return c.Delete(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := c.SubResource(subResource).Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+
+			if tenant, ok := obj.(*tenancyv1alpha1.Tenant); ok && subResource == "status" {
+				h.mu.Lock()
+				h.statusPatches = append(h.statusPatches, *tenant.Status.DeepCopy())
+				h.mu.Unlock()
+			}
+
+			return nil
 		},
 	})
 
@@ -803,4 +818,35 @@ func TestDeleteWithoutFinalizerIsNoop(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, res)
 	require.Empty(t, getTenant(t, c, "alpha").Annotations[tenancyv1alpha1.AnnotationPurgeAfter])
+}
+
+// Final-review finding: a purge that finishes in one pass (the namespace is
+// not owned, so there is nothing to wait for) still writes the Deleting
+// condition with its "skipped: not owned" notes before the finalizer goes.
+func TestDeleteOnePassPurgeRecordsSkipsInCondition(t *testing.T) {
+	squatter := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-alpha", Labels: map[string]string{"owner": "someone-else"}}}
+	h := newDeleteHarness(t, newTenant("alpha"), squatter)
+	h.fp.setDrop(pgprovision.DropResult{DatabaseSkippedNotOwned: true, RoleSkippedNotOwned: true}, nil)
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	h.clock.Advance(testGrace)
+
+	_, err = h.reconcile()
+	require.NoError(t, err)
+	require.True(t, h.tenantGone(), "the purge completes in one pass")
+
+	h.mu.Lock()
+	patches := h.statusPatches
+	h.mu.Unlock()
+
+	require.NotEmpty(t, patches)
+	last := meta.FindStatusCondition(patches[len(patches)-1].Conditions, tenancyv1alpha1.ConditionDeleting)
+	require.NotNil(t, last)
+	require.Equal(t, tenancyv1alpha1.ReasonPurging, last.Reason)
+	require.Contains(t, last.Message, "skipped: not owned: database hs_alpha left in place")
+	require.Contains(t, last.Message, "skipped: not owned: role hs_alpha left in place")
+	require.Contains(t, last.Message, "removing the finalizer")
 }
