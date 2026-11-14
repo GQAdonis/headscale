@@ -364,6 +364,7 @@ deny_deltas() {
 # it.
 PRIME_RESULT=""
 PRIME_OBS=""
+PRIMED_PODS=""
 prime_admits() {
 	local label=$1 key=$2 pub=$3 since waves=0 batch=0 admitted=0 attempted=0
 	since=$(now)
@@ -390,19 +391,40 @@ prime_admits() {
 			break
 		fi
 	done
+	PRIMED_PODS=${LOGGED_PODS}
 	PRIME_OBS="priming: ${waves} probe waves (cap ${PRIME_MAX_WAVES}), ${admitted}/${attempted} admitted; replicas that logged verify decision=admit for ${pub:0:16}…: [${LOGGED_PODS}], not: [${UNLOGGED_PODS}]; "
-	[[ ${PRIME_RESULT} == PASS ]] || PRIME_OBS="${PRIME_OBS}INCONCLUSIVE: not every replica admitted the key, so a deny on another replica could not carry the attributed reason; "
+	[[ ${PRIME_RESULT} == PASS ]] || PRIME_OBS="${PRIME_OBS}not every replica admitted the key (the derper's /verify client may keep one connection); the verdict then requires every replica that denies after the transition to be a primed one (contract amendment 3); "
 }
 
-# lc_verdict OK PRIME: FAIL when a check failed, else INCONCLUSIVE when the
-# priming did not reach every replica, else PASS.
+# answered_by_primed LABEL SINCE NODEKEY REASON: after a transition, true
+# when at least one replica denied NODEKEY, every replica that logged any
+# deny for it was primed (PRIMED_PODS), and every such deny carried REASON.
+# Sets ANSWER_OBS. Leaves LOGGED_PODS/UNLOGGED_PODS for REASON.
+ANSWER_OBS=""
+answered_by_primed() {
+	local label=$1 since=$2 key=$3 reason=$4 any pod okp=true
+	replicas_logged "${label}-anydeny" "${since}" "${key}" deny
+	any=${LOGGED_PODS}
+	replicas_logged "${label}" "${since}" "${key}" deny "${reason}"
+	[[ -n ${any} ]] || okp=false
+	for pod in ${any}; do
+		[[ " ${PRIMED_PODS} " == *" ${pod} "* && " ${LOGGED_PODS} " == *" ${pod} "* ]] || okp=false
+	done
+	ANSWER_OBS="replicas that denied the key after the transition (any reason): [${any}]; with reason ${reason}: [${LOGGED_PODS}]; primed before: [${PRIMED_PODS}] -> answered only by primed replicas with the attributed reason: ${okp}; "
+	[[ ${okp} == true ]]
+}
+
+# lc_verdict OK PRIME [ANSWERED]: FAIL when a check failed or priming
+# failed; PASS when priming reached every replica, or when it did not but
+# ANSWERED is true (every replica that denied after the transition had been
+# primed and denied with the attributed reason); else INCONCLUSIVE.
 lc_verdict() {
 	if [[ $1 != true || $2 == FAIL ]]; then
 		echo FAIL
-	elif [[ $2 != PASS ]]; then
-		echo INCONCLUSIVE
-	else
+	elif [[ $2 == PASS || ${3:-false} == true ]]; then
 		echo PASS
+	else
+		echo INCONCLUSIVE
 	fi
 }
 
@@ -679,12 +701,13 @@ lc1() {
 	deltas=$(deny_deltas "${WORK}/lc1-deny-before.txt" "${WORK}/lc1-deny-after.txt")
 	# The oracle: a deny with reason tenant_deleting on whichever replica
 	# answered (named), every connection refused, the counter up.
-	replicas_logged lc1-after "${since}" "${gpub}" deny tenant_deleting
+	local answered=false
+	answered_by_primed lc1-after "${since}" "${gpub}" tenant_deleting && answered=true
 	{ probe_all_refused 3 && [[ ${PROBE_KEY} == "${gpub}" && -n ${LOGGED_PODS} ]] && ((after >= before + 1)); } || ok=false
-	obs="${obs}$(probe_text "after the delete (gamma-c1)"); replicas that answered with verify decision=deny reason=tenant_deleting: [${LOGGED_PODS}] (others: [${UNLOGGED_PODS}]); controlplane_verify_decisions_total{decision=\"deny\",reason=\"tenant_deleting\"} summed ${before} -> ${after}, per replica ${deltas}"
+	obs="${obs}$(probe_text "after the delete (gamma-c1)"); replicas that answered with verify decision=deny reason=tenant_deleting: [${LOGGED_PODS}] (others: [${UNLOGGED_PODS}]); controlplane_verify_decisions_total{decision=\"deny\",reason=\"tenant_deleting\"} summed ${before} -> ${after}, per replica ${deltas}; ${ANSWER_OBS}"
 	unset gkey
-	part LC-1 oracle "$(lc_verdict "${ok}" "${prime}")" \
-		"gamma-c1's registered key probed until every operator replica logged verify decision=admit for it (cap ${PRIME_MAX_WAVES} waves, else INCONCLUSIVE); kubectl delete tenant gamma; within 60s Deleting=True/GracePeriod, purgeAfter about deletionTimestamp+${GRACE_SECONDS}s, replicas 0, HTTPRoute gone, /health not 200; hs_gamma database and role kept with rolcanlogin=f, namespace and PVC kept; the same key refused with verify deny reason tenant_deleting on the replica that answered (named) and the counter +1 (per-replica deltas recorded)" \
+	part LC-1 oracle "$(lc_verdict "${ok}" "${prime}" "${answered}")" \
+		"gamma-c1's registered key probed until every operator replica logged verify decision=admit for it (cap ${PRIME_MAX_WAVES} waves), or else every replica that denies it after the delete must be a primed one denying with reason tenant_deleting (otherwise INCONCLUSIVE); kubectl delete tenant gamma; within 60s Deleting=True/GracePeriod, purgeAfter about deletionTimestamp+${GRACE_SECONDS}s, replicas 0, HTTPRoute gone, /health not 200; hs_gamma database and role kept with rolcanlogin=f, namespace and PVC kept; the same key refused with verify deny reason tenant_deleting on the replica that answered (named) and the counter +1 (per-replica deltas recorded)" \
 		"${obs}"
 
 	SECTION=LC-1.negativeControl
@@ -978,9 +1001,10 @@ lc4() {
 	after=$(deny_metric tenant_suspended)
 	deny_by_pod "${WORK}/lc4-deny-after.txt" tenant_suspended
 	deltas=$(deny_deltas "${WORK}/lc4-deny-before.txt" "${WORK}/lc4-deny-after.txt")
-	replicas_logged lc4-suspended "${since}" "${apub}" deny tenant_suspended
+	local answered=false
+	answered_by_primed lc4-suspended "${since}" "${apub}" tenant_suspended && answered=true
 	{ probe_all_refused 3 && [[ ${PROBE_KEY} == "${apub}" && -n ${LOGGED_PODS} ]] && ((after >= before + 1)); } || ok=false
-	obs="${obs}while suspended: $(probe_text alpha-c1); replicas that answered with verify decision=deny reason=tenant_suspended: [${LOGGED_PODS}] (others: [${UNLOGGED_PODS}]); tenant_suspended denies summed ${before} -> ${after}, per replica ${deltas}; "
+	obs="${obs}while suspended: $(probe_text alpha-c1); replicas that answered with verify decision=deny reason=tenant_suspended: [${LOGGED_PODS}] (others: [${UNLOGGED_PODS}]); tenant_suspended denies summed ${before} -> ${after}, per replica ${deltas}; ${ANSWER_OBS}"
 
 	# Negative control while alpha is suspended.
 	SECTION=LC-4.negativeControl
@@ -1021,8 +1045,8 @@ lc4() {
 	unset akey
 	{ probe_all_admitted 3 && [[ ${PROBE_KEY} == "${apub}" ]]; } || ok=false
 	obs="${obs}preauth-key-id after ${post_id:-?} (before ${pre_id:-?}); after resume: $(probe_text alpha-c1)"
-	part LC-4 oracle "$(lc_verdict "${ok}" "${prime}")" \
-		"alpha-c1's registered key probed until every operator replica logged verify decision=admit for it (cap ${PRIME_MAX_WAVES} waves, else INCONCLUSIVE); suspend:true -> within 60s Suspended=True, Ready=False/Suspended, replicas 0, the same key refused with verify deny reason tenant_suspended on the replica that answered (named) and the counter +1 (per-replica deltas recorded); suspend:false -> alpha-c1/alpha-c2 online with the same node IDs, keys and IPs, preauth-key-id annotation unchanged, the key admitted again" \
+	part LC-4 oracle "$(lc_verdict "${ok}" "${prime}" "${answered}")" \
+		"alpha-c1's registered key probed until every operator replica logged verify decision=admit for it (cap ${PRIME_MAX_WAVES} waves), or else every replica that denies it while suspended must be a primed one denying with reason tenant_suspended (otherwise INCONCLUSIVE); suspend:true -> within 60s Suspended=True, Ready=False/Suspended, replicas 0, the same key refused with verify deny reason tenant_suspended on the replica that answered (named) and the counter +1 (per-replica deltas recorded); suspend:false -> alpha-c1/alpha-c2 online with the same node IDs, keys and IPs, preauth-key-id annotation unchanged, the key admitted again" \
 		"${obs}"
 }
 
