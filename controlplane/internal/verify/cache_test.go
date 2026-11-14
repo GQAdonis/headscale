@@ -129,19 +129,29 @@ func TestCacheBound(t *testing.T) {
 	clock := newFakeClock()
 	c := newAdmitCache(time.Second, 2, clock.Now)
 
-	c.storeAdmit(testKey(1))
-	c.storeAdmit(testKey(2))
-	c.storeAdmit(testKey(3)) // full: not cached
+	admitted := func(key string) bool {
+		_, ok := c.admitted(key)
 
-	require.True(t, c.admitted(testKey(1)))
-	require.True(t, c.admitted(testKey(2)))
-	require.False(t, c.admitted(testKey(3)))
+		return ok
+	}
 
-	c.storeAdmit(testKey(1)) // refreshing an existing key is allowed when full
+	c.storeAdmit(testKey(1), "alpha")
+	c.storeAdmit(testKey(2), "alpha")
+	c.storeAdmit(testKey(3), "alpha") // full: not cached
+
+	require.True(t, admitted(testKey(1)))
+	require.True(t, admitted(testKey(2)))
+	require.False(t, admitted(testKey(3)))
+
+	c.storeAdmit(testKey(1), "bravo") // refreshing an existing key is allowed when full
 	require.Equal(t, 2, c.len())
 
+	tenant, ok := c.admitted(testKey(1))
+	require.True(t, ok)
+	require.Equal(t, "bravo", tenant, "the entry records the admitting tenant")
+
 	clock.Advance(2 * time.Second)
-	c.storeAdmit(testKey(3)) // expired entries are swept to make room
-	require.True(t, c.admitted(testKey(3)))
+	c.storeAdmit(testKey(3), "alpha") // expired entries are swept to make room
+	require.True(t, admitted(testKey(3)))
 	require.Equal(t, 1, c.len())
 }

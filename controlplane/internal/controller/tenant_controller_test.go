@@ -250,28 +250,6 @@ func TestLedgerLossKeepsStatusPrefixes(t *testing.T) {
 	require.Equal(t, alpha.Status.IPv6Prefix, getTenant(t, c, "alpha").Status.IPv6Prefix)
 }
 
-func TestDeletionIsBlocked(t *testing.T) {
-	now := metav1.NewTime(time.Now())
-	tenant := newTenant("alpha")
-	tenant.Finalizers = []string{tenancyv1alpha1.DeletionGuardFinalizer}
-	tenant.DeletionTimestamp = &now
-
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-alpha", Labels: namespaceLabels("alpha")}}
-	c := newFakeClient(t, tenant, ns)
-	r := newReconciler(t, c)
-
-	res, err := reconcileTenant(t, r, "alpha")
-	require.NoError(t, err)
-	require.Zero(t, res.RequeueAfter)
-
-	got := getTenant(t, c, "alpha")
-	require.True(t, controllerutil.ContainsFinalizer(got, tenancyv1alpha1.DeletionGuardFinalizer), "finalizer must stay")
-	requireCondition(t, got, tenancyv1alpha1.ConditionDeleting, metav1.ConditionFalse, tenancyv1alpha1.ReasonDeletionNotSupported)
-
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "tenant-alpha"}, &corev1.Namespace{}),
-		"tenant namespace must be left in place")
-}
-
 func TestNamespaceConflictIsNotAdopted(t *testing.T) {
 	squatter := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-alpha", Labels: map[string]string{"owner": "someone-else"}}}
 	c := newFakeClient(t, newTenant("alpha"), squatter)

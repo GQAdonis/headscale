@@ -52,6 +52,11 @@ type fakeProvisioner struct {
 	calls  []provisionCall
 	admins []pgprovision.AdminConfig
 	limits []int
+
+	// Drop: dropErr fails every Drop; dropResult is returned on success.
+	dropErr    error
+	dropResult pgprovision.DropResult
+	drops      []provisionCall
 }
 
 type provisionCall struct {
@@ -89,6 +94,44 @@ func (f *fakeProvisioner) Ensure(_ context.Context, name, password, ownerUID str
 	f.calls = append(f.calls, provisionCall{name: name, password: password, ownerUID: ownerUID})
 
 	return f.err
+}
+
+// Drop records the call and returns dropResult or dropErr. It enforces the
+// real provisioner's input contract like Ensure.
+func (f *fakeProvisioner) Drop(_ context.Context, name, ownerUID string) (pgprovision.DropResult, error) {
+	if err := pgprovision.ValidateIdentifier(name); err != nil {
+		return pgprovision.DropResult{}, err
+	}
+
+	if err := pgprovision.ValidateOwnerUID(ownerUID); err != nil {
+		return pgprovision.DropResult{}, err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.drops = append(f.drops, provisionCall{name: name, ownerUID: ownerUID})
+
+	if f.dropErr != nil {
+		return pgprovision.DropResult{}, f.dropErr
+	}
+
+	return f.dropResult, nil
+}
+
+func (f *fakeProvisioner) setDrop(result pgprovision.DropResult, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.dropResult = result
+	f.dropErr = err
+}
+
+func (f *fakeProvisioner) Drops() []provisionCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]provisionCall(nil), f.drops...)
 }
 
 func (f *fakeProvisioner) setErr(err error) {

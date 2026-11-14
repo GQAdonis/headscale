@@ -29,6 +29,13 @@ const (
 	// ReasonOverloaded: GlobalInflight fan-outs were already running;
 	// denied at once without queueing.
 	ReasonOverloaded = "overloaded"
+	// ReasonTenantDeleting: no eligible tenant admitted, and the node key
+	// was last admitted by a tenant that is now being deleted (design
+	// decision 10).
+	ReasonTenantDeleting = "tenant_deleting"
+	// ReasonTenantSuspended: no eligible tenant admitted, and the node key
+	// was last admitted by a tenant that is now suspended.
+	ReasonTenantSuspended = "tenant_suspended"
 )
 
 // Tenant call outcomes; the failure kinds double as fail-closed reasons.
@@ -51,7 +58,12 @@ const (
 // enums, except the tenant label of TenantAdmits, which is bounded by the
 // number of Tenants. Node keys are never labels.
 type Metrics struct {
-	// Decisions counts answers sent to the derper.
+	// Decisions counts answers sent to the derper. A deny for a key whose
+	// last admitting tenant is deleting or suspended carries reason
+	// tenant_deleting or tenant_suspended instead of all_deny, no_tenants
+	// or fail_closed (a fail-closed cause still counts in FailClosed).
+	//
+	// sum(rate(controlplane_verify_decisions_total{decision="deny",reason=~"tenant_deleting|tenant_suspended"}[5m]))
 	//
 	// sum by (decision, reason) (rate(controlplane_verify_decisions_total[5m]))
 	Decisions *prometheus.CounterVec

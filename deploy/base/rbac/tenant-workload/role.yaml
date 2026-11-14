@@ -80,6 +80,14 @@ rules:
   - patch
   - update
 - apiGroups:
+  - gateway.networking.k8s.io
+  resourceNames:
+  - headscale
+  resources:
+  - httproutes
+  verbs:
+  - delete
+- apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies

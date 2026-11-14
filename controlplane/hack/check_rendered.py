@@ -29,6 +29,10 @@
   tenant-namespace-identity (incl. the PSA pin, NB1),
   controlplane-operator-rolebinding-scope and tenant-service-type (NM2) are
   rendered, each with a Deny binding (and, as above, unnamespaced).
+- SEC-9 (release-tenant-resources): tenant-namespace-identity keeps
+  failurePolicy Fail and matches namespace DELETE, and its binding does not
+  narrow the operations it covers (no matchResources), so the operator's
+  namespace deletes are confined by the policy.
 
 Usage: kustomize build deploy/base | check_rendered.py deploy/base
 """
@@ -212,6 +216,28 @@ def operator_namespace_violations(docs):
         if d.get("kind") == "ValidatingAdmissionPolicyBinding" and d["metadata"].get("name") in REQUIRED_OPERATOR_POLICIES:
             if "Deny" not in ((d.get("spec") or {}).get("validationActions") or []):
                 problems.append(f"ValidatingAdmissionPolicyBinding/{d['metadata']['name']}: must use validationActions Deny")
+    problems.extend(namespace_delete_violations(docs))
+    return problems
+
+
+NAMESPACE_POLICY = "tenant-namespace-identity"
+
+
+def namespace_delete_violations(docs):
+    """SEC-9: the namespace identity policy fails closed and covers DELETE."""
+    problems = []
+    for d in docs:
+        name = d["metadata"].get("name")
+        spec = d.get("spec") or {}
+        if d.get("kind") == "ValidatingAdmissionPolicy" and name == NAMESPACE_POLICY:
+            if spec.get("failurePolicy") != "Fail":
+                problems.append(f"ValidatingAdmissionPolicy/{name}: must keep failurePolicy Fail (SEC-9)")
+            rules = (spec.get("matchConstraints") or {}).get("resourceRules") or []
+            if not any("namespaces" in (r.get("resources") or []) and "DELETE" in (r.get("operations") or []) for r in rules):
+                problems.append(f"ValidatingAdmissionPolicy/{name}: must match namespace DELETE (SEC-9)")
+        if d.get("kind") == "ValidatingAdmissionPolicyBinding" and name == NAMESPACE_POLICY:
+            if spec.get("matchResources"):
+                problems.append(f"ValidatingAdmissionPolicyBinding/{name}: must not narrow matchResources (SEC-9: it must cover namespace DELETE)")
     return problems
 
 

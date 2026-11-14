@@ -10,17 +10,21 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/ipam"
+	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
 const (
@@ -28,8 +32,9 @@ const (
 	envTick    = 100 * time.Millisecond
 )
 
-// Each envtest test uses its own tenant names: tenants cannot be deleted, so
-// they accumulate in the shared API server for the life of the suite.
+// Each envtest test uses its own tenant names: the shared manager holds a
+// deleted Tenant for the default grace period, so tenants accumulate in the
+// shared API server for the life of the suite.
 
 func createTenant(t *testing.T, c client.Client, name string) {
 	t.Helper()
@@ -156,7 +161,11 @@ func TestEnvRestartKeepsPrefixes(t *testing.T) {
 	require.Equal(t, before.Status.IPv6Prefix, after.Status.IPv6Prefix)
 }
 
-func TestEnvDeletionIsBlocked(t *testing.T) {
+// Spec "Delete requested" / LC-1 on the shared manager (default grace
+// period): the deleted Tenant is quiesced at once (Deployment at 0 replicas,
+// HTTPRoute gone, Deleting=True/GracePeriod, purge-after recorded) and its
+// namespace and data are kept.
+func TestEnvDeleteQuiesces(t *testing.T) {
 	s := requireEnvSuite(t)
 	ctx := context.Background()
 
@@ -164,6 +173,7 @@ func TestEnvDeletionIsBlocked(t *testing.T) {
 	waitReady(t, s.client, "env-delete")
 
 	require.NoError(t, s.client.Delete(ctx, newTenant("env-delete")))
+	deletedAt := time.Now()
 
 	require.EventuallyWithT(t, func(ct *assert.CollectT) {
 		tenant := &tenancyv1alpha1.Tenant{}
@@ -175,16 +185,31 @@ func TestEnvDeletionIsBlocked(t *testing.T) {
 
 		cond := meta.FindStatusCondition(tenant.Status.Conditions, tenancyv1alpha1.ConditionDeleting)
 		if assert.NotNil(ct, cond) {
-			assert.Equal(ct, metav1.ConditionFalse, cond.Status)
-			assert.Equal(ct, tenancyv1alpha1.ReasonDeletionNotSupported, cond.Reason)
+			assert.Equal(ct, metav1.ConditionTrue, cond.Status)
+			assert.Equal(ct, tenancyv1alpha1.ReasonGracePeriod, cond.Reason)
 		}
+
+		if assert.NotNil(ct, tenant.Status.PurgeAfter) {
+			assert.WithinDuration(ct, deletedAt.Add(DefaultDeletionGracePeriod), tenant.Status.PurgeAfter.Time, time.Minute)
+			assert.Equal(ct, tenant.Status.PurgeAfter.UTC().Format(time.RFC3339), tenant.Annotations[tenancyv1alpha1.AnnotationPurgeAfter])
+		}
+
+		d := &appsv1.Deployment{}
+		if assert.NoError(ct, s.client.Get(ctx, types.NamespacedName{Namespace: "tenant-env-delete", Name: workload.DeploymentName}, d)) {
+			assert.Equal(ct, int32(0), *d.Spec.Replicas)
+		}
+
+		err := s.client.Get(ctx, types.NamespacedName{Namespace: "tenant-env-delete", Name: workload.RouteName}, &gatewayv1.HTTPRoute{})
+		assert.True(ct, apierrors.IsNotFound(err), "HTTPRoute must be gone, got %v", err)
 	}, envTimeout, envTick)
 
 	ns := &corev1.Namespace{}
 	require.NoError(t, s.client.Get(ctx, types.NamespacedName{Name: "tenant-env-delete"}, ns))
-	require.True(t, ns.DeletionTimestamp.IsZero(), "tenant namespace must not be deleted")
+	require.True(t, ns.DeletionTimestamp.IsZero(), "tenant namespace must not be deleted during the grace period")
 	require.NoError(t, s.client.Get(ctx, types.NamespacedName{Namespace: "tenant-env-delete", Name: DefaultDenyPolicyName},
 		&networkingv1.NetworkPolicy{}))
+	require.NoError(t, s.client.Get(ctx, types.NamespacedName{Namespace: "tenant-env-delete", Name: DatabaseSecretName},
+		&corev1.Secret{}))
 }
 
 func TestEnvNamespaceConflictKeepsTenantNotReady(t *testing.T) {

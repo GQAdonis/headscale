@@ -15,9 +15,8 @@ import (
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
-// KubeTenantLister lists Ready tenants from a controller-runtime reader
-// (the manager's informer cache in the operator, so no API call per
-// request).
+// KubeTenantLister lists tenants from a controller-runtime reader (the
+// manager's informer cache in the operator, so no API call per request).
 type KubeTenantLister struct {
 	Reader client.Reader
 }
@@ -30,9 +29,29 @@ func TargetURL(tenant string) string {
 		workload.ServiceName, naming.Derive(tenant).Namespace, hsconfig.HTTPPort, Path)
 }
 
-// ReadyTenants returns one target per tenant whose Ready condition is True,
-// sorted by name. Names that fail validation are skipped (they cannot exist
-// past admission, but the name becomes part of a URL).
+// Ineligibility returns the deny reason for a tenant the fan-out must not
+// ask, or "" for an eligible one (design decision 10). It reads the fields
+// directly, never the Deleting or Suspended conditions, so a tenant stops
+// being asked the moment its deletion timestamp or spec.suspend is
+// visible, without waiting for a status write. Deletion takes precedence
+// over suspension (decision 11).
+func Ineligibility(t *tenancyv1alpha1.Tenant) string {
+	switch {
+	case !t.DeletionTimestamp.IsZero():
+		return ReasonTenantDeleting
+	case t.Spec.Suspend:
+		return ReasonTenantSuspended
+	}
+
+	return ""
+}
+
+// ReadyTenants returns, sorted by name, one target per eligible tenant
+// whose Ready condition is True, plus one target with Skip set per
+// deleting or suspended tenant (whatever its Ready condition): those are
+// never asked and only attribute denies. Names that fail validation are
+// left out (they cannot exist past admission, but the name becomes part of
+// a URL).
 func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
 	var list tenancyv1alpha1.TenantList
 	if err := l.Reader.List(ctx, &list); err != nil {
@@ -43,11 +62,17 @@ func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
 
 	for i := range list.Items {
 		t := &list.Items[i]
-		if !meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady) {
+		if naming.Validate(t.Name) != nil {
 			continue
 		}
 
-		if naming.Validate(t.Name) != nil {
+		if skip := Ineligibility(t); skip != "" {
+			targets = append(targets, Target{Tenant: t.Name, Skip: skip})
+
+			continue
+		}
+
+		if !meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady) {
 			continue
 		}
 

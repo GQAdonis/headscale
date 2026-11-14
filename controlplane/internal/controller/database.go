@@ -53,17 +53,25 @@ const databaseTypePostgres = "postgres"
 // cluster-wide list/watch), so this poll is what picks it up.
 const adminSecretRequeue = 30 * time.Second
 
-// DatabaseProvisioner ensures one tenant's role and database. It must never
-// include the password in its errors. ownerUID is the Tenant UID the
-// database is bound to (security review 6.4, M4).
+// DatabaseProvisioner ensures and drops one tenant's role and database. It
+// must never include the password in its errors. ownerUID is the Tenant UID
+// the database is bound to (security review 6.4, M4).
+//
+// Drop removes the database and role only when their ownership stamp
+// carries ownerUID; a foreign-stamped or unstamped object is reported as
+// skipped (not owned) without an error, and absent objects are a no-op
+// (release-tenant-resources decision 3).
 type DatabaseProvisioner interface {
 	Ensure(ctx context.Context, name, password, ownerUID string) error
+	Drop(ctx context.Context, name, ownerUID string) (pgprovision.DropResult, error)
 }
 
 // ProvisionerFactory builds a DatabaseProvisioner for an admin server and a
 // per-tenant role connection limit. It is called on every reconcile, so
 // admin Secret changes apply without a restart.
 type ProvisionerFactory func(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner
+
+var _ DatabaseProvisioner = (*pgprovision.Provisioner)(nil)
 
 // NewPostgresProvisioner is the production ProvisionerFactory.
 func NewPostgresProvisioner(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner {

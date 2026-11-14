@@ -13,7 +13,9 @@
 //
 // create cannot be limited by object name in RBAC, so create is granted per
 // resource; reads and updates are limited to the fixed object names the
-// operator writes.
+// operator writes. HTTPRoute headscale may also be deleted: a deleted
+// Tenant's route is removed when it is quiesced (release-tenant-resources
+// decision 9). The Deployment is scaled to 0 with the existing patch.
 //
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-admin;headscale-db;tenant-preauth
@@ -26,6 +28,7 @@
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=create;update;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=create;update;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=create;update;patch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=delete,resourceNames=headscale
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 package tenantrbac

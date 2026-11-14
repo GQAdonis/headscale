@@ -224,13 +224,15 @@ func TestCacheTTLIsTheOnlyCachedBound(t *testing.T) {
 
 	clock := newFakeClock()
 	c := newAdmitCache(MaxCacheTTL, 10, clock.Now)
-	c.storeAdmit(testKey(110))
+	c.storeAdmit(testKey(110), "alpha")
 
 	clock.Advance(MaxCacheTTL - time.Nanosecond)
-	require.True(t, c.admitted(testKey(110)))
+	_, ok := c.admitted(testKey(110))
+	require.True(t, ok)
 
 	clock.Advance(time.Nanosecond)
-	require.False(t, c.admitted(testKey(110)), "no admit outlives MaxCacheTTL")
+	_, ok = c.admitted(testKey(110))
+	require.False(t, ok, "no admit outlives MaxCacheTTL")
 }
 
 func TestConfigValidate_NewBounds(t *testing.T) {

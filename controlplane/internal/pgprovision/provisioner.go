@@ -36,6 +36,16 @@ const capacityLockName = "tenancy.know-me.tools/capacity"
 // bounds the wait with SET LOCAL lock_timeout (W-13).
 const capacityLockSQL = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('" + capacityLockName + "'))"
 
+// sessionLockSQL and sessionUnlockSQL take and release the same lock at
+// session level (Drop: DROP DATABASE cannot run in a transaction). A
+// session-level and a transaction-level lock on one key conflict, so Drop
+// and Ensure still exclude each other. Callers go through
+// acquireSessionProvisioningLock.
+const (
+	sessionLockSQL   = "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext('" + capacityLockName + "'))"
+	sessionUnlockSQL = "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtext('" + capacityLockName + "'))"
+)
+
 // closeTimeout bounds the graceful close of the admin connection.
 const closeTimeout = 5 * time.Second
 

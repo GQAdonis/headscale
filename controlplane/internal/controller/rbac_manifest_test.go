@@ -113,7 +113,9 @@ func TestOperatorClusterRoleHasNoNamespacedWrites(t *testing.T) {
 					require.Equal(t, []string{"bind"}, rule.Verbs)
 					require.Equal(t, []string{TenantWorkloadClusterRole}, rule.ResourceNames)
 				case gr.Resource == "namespaces":
-					require.NotContains(t, rule.Verbs, "delete")
+					// delete is needed for the tenant purge and is fenced by
+					// admission policy tenant-namespace-identity (SEC-9,
+					// TestNamespaceDeletePolicy); update stays out.
 					require.NotContains(t, rule.Verbs, "update")
 				}
 			}

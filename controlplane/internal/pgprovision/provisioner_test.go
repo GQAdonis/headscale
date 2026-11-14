@@ -110,6 +110,12 @@ type fakeConn struct {
 	rollbacks []rollbackCall
 	// onRoleLookup runs before each role lookup is answered.
 	onRoleLookup func()
+	// dbSessions and roleSessions are the sessions connected to the tenant
+	// database and as the tenant role; termination zeroes them.
+	dbSessions   int
+	roleSessions int
+	// execErrs fails any Exec whose statement starts with the key.
+	execErrs map[string]error
 
 	execs []string
 	args  [][]any
@@ -140,11 +146,17 @@ func (f *fakeConn) Exec(ctx context.Context, sql string, args ...any) (pgconn.Co
 
 	tenantPublicRevoke := strings.HasPrefix(sql, `REVOKE CONNECT, TEMPORARY ON DATABASE "`) && strings.HasSuffix(sql, " FROM PUBLIC")
 
+	for prefix, err := range f.execErrs {
+		if strings.HasPrefix(sql, prefix) {
+			return pgconn.CommandTag{}, err
+		}
+	}
+
 	switch {
 	case sql == "ROLLBACK":
 		deadline, ok := ctx.Deadline()
 		f.rollbacks = append(f.rollbacks, rollbackCall{err: ctx.Err(), deadline: deadline, hasDeadline: ok})
-	case sql == capacityLockSQL:
+	case sql == capacityLockSQL, sql == sessionLockSQL:
 		if f.onLock != nil {
 			f.onLock()
 		}
@@ -163,6 +175,11 @@ func (f *fakeConn) Exec(ctx context.Context, sql string, args ...any) (pgconn.Co
 		quoted := sql[strings.LastIndex(sql, " FROM ")+len(" FROM "):]
 		grantee := strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(quoted, `"`), `"`), `""`, `"`)
 		f.grantees = slices.DeleteFunc(f.grantees, func(g string) bool { return g == grantee })
+	case strings.HasPrefix(sql, "DROP DATABASE"):
+		f.dbExists, f.dbSessions = false, 0
+	case strings.HasPrefix(sql, "DROP ROLE"):
+		f.roleExists = false
+		f.tenantRoles--
 	case strings.HasPrefix(sql, "CREATE ROLE"):
 		f.roleExists = true
 		f.tenantRoles++
@@ -182,6 +199,16 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	f.stmts = append(f.stmts, sql)
 
 	switch {
+	case sql == terminateDatabaseSessionsSQL:
+		n := f.dbSessions
+		f.dbSessions = 0
+
+		return fakeRow{vals: []any{n}}
+	case sql == terminateRoleSessionsSQL:
+		n := f.roleSessions
+		f.roleSessions = 0
+
+		return fakeRow{vals: []any{n}}
 	case strings.Contains(sql, "aclexplode"):
 		return fakeRow{vals: []any{slices.Clone(f.grantees)}}
 	case strings.Contains(sql, "current_setting"):
@@ -456,8 +483,12 @@ func TestEnsure_AcceptsSameUID(t *testing.T) {
 // stmtKind classifies a recorded statement for order assertions.
 func stmtKind(sql string) string {
 	switch {
-	case sql == capacityLockSQL:
+	case sql == capacityLockSQL, sql == sessionLockSQL:
 		return "LOCK"
+	case sql == sessionUnlockSQL:
+		return "UNLOCK"
+	case sql == terminateDatabaseSessionsSQL, sql == terminateRoleSessionsSQL:
+		return "TERMINATE"
 	case strings.Contains(sql, "aclexplode"):
 		return "ACL?"
 	case strings.Contains(sql, "current_setting('max_connections')"):

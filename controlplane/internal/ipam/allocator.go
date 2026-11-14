@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +44,10 @@ const DefaultQuarantine = 720 * time.Hour
 // ErrNegativeQuarantine means WithQuarantine was given a negative duration.
 var ErrNegativeQuarantine = errors.New("prefix quarantine must not be negative")
 
+// ErrTestHookOutsideTest means a test-only Option reached NewAllocator in a
+// binary that is not a test binary.
+var ErrTestHookOutsideTest = errors.New("ipam: test hook used outside a test binary")
+
 const (
 	labelManagedBy = "app.kubernetes.io/managed-by"
 	managedByValue = "headscale-controlplane"
@@ -78,9 +83,13 @@ type Allocator struct {
 	pool    Pool
 	backoff wait.Backoff
 	// quarantine is how long a released prefix stays unavailable; 0 makes
-	// it reusable at once. Release and its enforcement in allocation land
-	// with the deletion lifecycle (release-tenant-resources).
+	// it reusable at once.
 	quarantine time.Duration
+	// now is the clock quarantine is measured with.
+	now func() time.Time
+	// isReleaseGuardDisabled turns off Release's re-check of the fresh
+	// ledger after a conflict (LC-7 negative control, tests only).
+	isReleaseGuardDisabled bool
 }
 
 // Option configures an Allocator.
@@ -104,6 +113,22 @@ func WithQuarantine(d time.Duration) Option {
 	return func(a *Allocator) { a.quarantine = d }
 }
 
+// WithClock sets the clock that release times and quarantine expiry are
+// measured with; nil means time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(a *Allocator) { a.now = now }
+}
+
+// WithReleaseGuardDisabled is a test hook, the LC-7 negative control. It
+// makes Release trust the allocation it read before a write conflict
+// instead of re-checking the fresh ledger, so two racing releasers record
+// the same allocation twice; tests use it to prove they detect such a
+// duplicate. NewAllocator refuses it outside a test binary
+// (ErrTestHookOutsideTest).
+func WithReleaseGuardDisabled() Option {
+	return func(a *Allocator) { a.isReleaseGuardDisabled = true }
+}
+
 // NewAllocator returns an Allocator over the ledger ConfigMap key. reader
 // should be uncached (for example manager.GetAPIReader()) so reads are
 // fresh; stale reads are still safe because writes are conditional.
@@ -118,6 +143,14 @@ func NewAllocator(reader client.Reader, writer client.Writer, key types.Namespac
 	}
 	for _, opt := range opts {
 		opt(a)
+	}
+
+	if a.now == nil {
+		a.now = time.Now
+	}
+
+	if a.isReleaseGuardDisabled && !testing.Testing() {
+		return nil, fmt.Errorf("%w: WithReleaseGuardDisabled", ErrTestHookOutsideTest)
 	}
 
 	if key.Name == "" || key.Namespace == "" {
@@ -195,16 +228,18 @@ func (a *Allocator) tryAllocate(ctx context.Context, req Request) (Allocation, e
 		return Allocation{}, fmt.Errorf("%w: ledger has %q, operator has %q", ErrPoolMismatch, fp, a.pool.Fingerprint())
 	}
 
-	entries, err := decodeLedger(cm)
+	l, err := decodeLedgerAll(cm)
 	if err != nil {
 		return Allocation{}, err
 	}
 
-	if alloc, ok := entries[req.Tenant]; ok {
+	if alloc, ok := l.allocs[req.Tenant]; ok {
 		return alloc, nil
 	}
 
-	alloc, err := a.choose(req, entries)
+	now := a.now()
+
+	alloc, err := a.choose(req, l, now)
 	if err != nil {
 		return Allocation{}, err
 	}
@@ -228,6 +263,7 @@ func (a *Allocator) tryAllocate(ctx context.Context, req Request) (Allocation, e
 		cm.Data = map[string]string{}
 	}
 
+	pruneExpired(cm.Data, l.records, now, a.quarantine)
 	cm.Data[req.Tenant] = value
 
 	if exists {
@@ -259,12 +295,20 @@ func (a *Allocator) newLedger() *corev1.ConfigMap {
 }
 
 // choose picks a free IPv4 and IPv6 slot for req.Tenant, preferring the
-// tenant's current status values when they are still free.
-func (a *Allocator) choose(req Request, entries map[string]Allocation) (Allocation, error) {
+// tenant's current status values when they are still free. A prefix in a
+// quarantine record is used until the record expires at now, whichever
+// tenant released it.
+func (a *Allocator) choose(req Request, l ledger, now time.Time) (Allocation, error) {
 	used := append([]netip.Prefix(nil), a.pool.Reserved...)
-	for tenant, alloc := range entries {
+	for tenant, alloc := range l.allocs {
 		if tenant != req.Tenant {
 			used = append(used, alloc.prefixes()...)
+		}
+	}
+
+	for _, r := range l.records {
+		if r.active(now, a.quarantine) {
+			used = append(used, r.allocation().prefixes()...)
 		}
 	}
 

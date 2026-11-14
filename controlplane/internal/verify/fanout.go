@@ -50,15 +50,22 @@ const (
 	DefaultPerSourceBurst = 10
 )
 
-// Target is one Ready tenant's headscale /verify endpoint.
+// Target is one tenant known to the fan-out: a Ready tenant's headscale
+// /verify endpoint, or (Skip set) a tenant that must not be asked.
 type Target struct {
-	// Tenant is the tenant name (logs only).
+	// Tenant is the tenant name (logs, metrics and deny attribution).
 	Tenant string
 	// URL is the full verify URL, http://headscale.tenant-<name>.svc:8080/verify.
 	URL string
+	// Skip, when set, marks a deleting or suspended tenant (release design
+	// decision 10). It is never asked, its cached admits are not honored,
+	// and its value (ReasonTenantDeleting or ReasonTenantSuspended) is the
+	// deny reason for a key it last admitted.
+	Skip string
 }
 
-// TenantLister lists the Ready tenants to ask.
+// TenantLister lists the tenants to ask: every eligible Ready tenant, plus
+// deleting or suspended tenants marked with Skip.
 type TenantLister interface {
 	ReadyTenants(ctx context.Context) ([]Target, error)
 }
@@ -149,6 +156,7 @@ type Fanout struct {
 	client   *http.Client
 	cfg      Config
 	cache    *admitCache
+	attrib   *attribution
 	limiter  *sourceLimiter
 	inflight chan struct{}
 	metrics  *Metrics
@@ -202,6 +210,7 @@ func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics
 		client:   httpClient,
 		cfg:      cfg,
 		cache:    newAdmitCache(cfg.CacheTTL, cfg.CacheSize, time.Now),
+		attrib:   newAttribution(DefaultAttributionSize),
 		limiter:  newSourceLimiter(cfg.PerSourceRate, cfg.PerSourceBurst, DefaultMaxSources),
 		inflight: make(chan struct{}, cfg.GlobalInflight),
 		metrics:  metrics,
@@ -222,7 +231,14 @@ func shuffleTargets(targets []Target) {
 //	every tenant explicitly denies      -> deny
 //	no Ready tenant                     -> deny
 //
-// An unexpired cached admit short-circuits the fan-out. Denies are never
+// Only eligible tenants are asked: a tenant with a deletion timestamp or
+// spec.suspend is skipped (release design decision 10). When no eligible
+// tenant admits and the key's last admitting tenant is a skipped one, the
+// deny reason is tenant_deleting or tenant_suspended.
+//
+// An unexpired cached admit short-circuits the fan-out while the tenant
+// that admitted it is still eligible and Ready; otherwise the entry is
+// dropped and the request is decided afresh. Denies are never
 // cached (spec "Admit-only caching": a newly registered node is admitted on
 // its next attempt). Before any fan-out, a client over its per-Source rate
 // is denied (rate_limited) and, when GlobalInflight fan-outs are already
@@ -235,13 +251,23 @@ func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
 
 	f.metrics.Decisions.WithLabelValues(decisionLabel(d.Allow), d.Reason).Inc()
 
-	if d.Reason == ReasonFailClosed {
+	// A failure still counts as fail-closed when the deny was attributed
+	// to a deleting or suspended tenant.
+	if d.FailReason != "" {
 		f.metrics.FailClosed.WithLabelValues(d.FailReason).Inc()
 	}
 
 	f.metrics.Duration.Observe(f.now().Sub(start).Seconds())
 
-	f.log.V(1).Info("verify decision",
+	// Denies for deleting or suspended tenants are logged at info level so
+	// the lifecycle is observable (scenarios LC-1 and the suspend
+	// scenarios); they are bounded by the per-Source rate limit.
+	logger := f.log.V(1)
+	if d.Reason == ReasonTenantDeleting || d.Reason == ReasonTenantSuspended {
+		logger = f.log
+	}
+
+	logger.Info("verify decision",
 		"nodeKey", KeyPrefix(req.NodeKey),
 		"decision", decisionLabel(d.Allow),
 		"reason", d.Reason,
@@ -250,8 +276,68 @@ func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
 	return d
 }
 
+// splitTargets separates the tenants to ask from the skipped ones (tenant
+// name -> skip reason).
+func splitTargets(all []Target) ([]Target, map[string]string) {
+	eligible := make([]Target, 0, len(all))
+	skipped := map[string]string{}
+
+	for _, t := range all {
+		if t.Skip != "" {
+			skipped[t.Tenant] = t.Skip
+
+			continue
+		}
+
+		eligible = append(eligible, t)
+	}
+
+	return eligible, skipped
+}
+
+// cachedAdmit reports whether nodeKey has a cached admit whose tenant is
+// still asked. An entry from a tenant that is no longer eligible (or no
+// longer listed, or when tenants cannot be listed) is dropped.
+func (f *Fanout) cachedAdmit(ctx context.Context, nodeKey string) bool {
+	tenant, ok := f.cache.admitted(nodeKey)
+	if !ok {
+		return false
+	}
+
+	all, err := f.lister.ReadyTenants(ctx)
+	if err == nil {
+		eligible, _ := splitTargets(all)
+		if slices.ContainsFunc(eligible, func(t Target) bool { return t.Tenant == tenant }) {
+			return true
+		}
+	}
+
+	f.cache.forget(nodeKey)
+
+	return false
+}
+
+// attribute turns a deny into tenant_deleting or tenant_suspended when the
+// key's last admitting tenant is skipped. The attribution never admits.
+func (f *Fanout) attribute(d Decision, nodeKey string, skipped map[string]string) Decision {
+	if d.Allow || len(skipped) == 0 {
+		return d
+	}
+
+	tenant, ok := f.attrib.lastAdmitter(nodeKey)
+	if !ok {
+		return d
+	}
+
+	if reason, isSkipped := skipped[tenant]; isSkipped {
+		d.Reason = reason
+	}
+
+	return d
+}
+
 func (f *Fanout) decide(ctx context.Context, req Request) Decision {
-	if f.cache.admitted(req.NodeKey) {
+	if f.cachedAdmit(ctx, req.NodeKey) {
 		return Decision{Allow: true, Reason: ReasonCache}
 	}
 
@@ -269,32 +355,36 @@ func (f *Fanout) decide(ctx context.Context, req Request) Decision {
 	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
 	defer cancel()
 
-	targets, err := f.lister.ReadyTenants(ctx)
+	all, err := f.lister.ReadyTenants(ctx)
 	if err != nil {
 		f.log.Error(err, "list Ready tenants for /verify; denying (fail closed)")
 
 		return Decision{Reason: ReasonFailClosed, FailReason: OutcomeTenantList}
 	}
 
+	// splitTargets copies, so shuffling never reorders the lister's slice.
+	targets, skipped := splitTargets(all)
 	if len(targets) == 0 {
-		return Decision{Reason: ReasonNoTenants}
+		return f.attribute(Decision{Reason: ReasonNoTenants}, req.NodeKey, skipped)
 	}
 
-	targets = slices.Clone(targets)
 	f.shuffle(targets)
 
-	d := f.fanOut(ctx, req, targets)
+	d, admitter := f.fanOut(ctx, req, targets)
 	if d.Allow {
-		f.cache.storeAdmit(req.NodeKey)
+		f.cache.storeAdmit(req.NodeKey, admitter)
+		f.attrib.record(req.NodeKey, admitter)
+
+		return d
 	}
 
-	return d
+	return f.attribute(d, req.NodeKey, skipped)
 }
 
 // fanOut calls targets with at most cfg.Concurrency calls in flight and
-// returns as soon as the outcome is decided. Every goroutine it starts has
-// exited when it returns.
-func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Decision {
+// returns as soon as the outcome is decided, with the admitting tenant on
+// an admit. Every goroutine it starts has exited when it returns.
+func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) (Decision, string) {
 	ctx, cancel := context.WithCancel(ctx)
 
 	var wg sync.WaitGroup
@@ -352,21 +442,21 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
 // before the remaining tenants are charged as timeouts: an admit that
 // arrived before the deadline wins even when select would otherwise pick
 // ctx.Done (Go chooses pseudo-randomly between ready cases).
-func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenantResult, total int) Decision {
+func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenantResult, total int) (Decision, string) {
 	tally := resultTally{failures: map[string]int{}}
 
 	for tally.received < total {
 		select {
 		case res := <-results:
 			if f.tallyResult(&tally, res, req) {
-				return Decision{Allow: true, Reason: ReasonTenantAdmit}
+				return Decision{Allow: true, Reason: ReasonTenantAdmit}, res.tenant
 			}
 		case <-ctx.Done():
 			// The overall deadline (or the derper hanging up) ends the
 			// decision. Take what has already arrived, then count tenants
 			// that have not answered as timeouts.
-			if f.drainBuffered(&tally, results, req, total) {
-				return Decision{Allow: true, Reason: ReasonTenantAdmit}
+			if admitter, ok := f.drainBuffered(&tally, results, req, total); ok {
+				return Decision{Allow: true, Reason: ReasonTenantAdmit}, admitter
 			}
 
 			tally.failures[OutcomeTimeout] += total - tally.received
@@ -375,10 +465,10 @@ func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenant
 	}
 
 	if len(tally.failures) > 0 {
-		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(tally.failures)}
+		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(tally.failures)}, ""
 	}
 
-	return Decision{Reason: ReasonAllDeny}
+	return Decision{Reason: ReasonAllDeny}, ""
 }
 
 // resultTally accumulates the answers received so far.
@@ -388,20 +478,20 @@ type resultTally struct {
 }
 
 // drainBuffered takes every result already buffered in results without
-// blocking; it reports whether one of them admits.
-func (f *Fanout) drainBuffered(tally *resultTally, results <-chan tenantResult, req Request, total int) bool {
+// blocking; it returns the admitting tenant if one of them admits.
+func (f *Fanout) drainBuffered(tally *resultTally, results <-chan tenantResult, req Request, total int) (string, bool) {
 	for tally.received < total {
 		select {
 		case res := <-results:
 			if f.tallyResult(tally, res, req) {
-				return true
+				return res.tenant, true
 			}
 		default:
-			return false
+			return "", false
 		}
 	}
 
-	return false
+	return "", false
 }
 
 // tallyResult records one answer; it reports whether the answer admits.

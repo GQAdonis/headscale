@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -41,25 +44,135 @@ func (a Allocation) prefixes() []netip.Prefix {
 	return out
 }
 
-// decodeLedger reads every tenant entry from the ledger ConfigMap. Keys are
-// tenant names; values are JSON-encoded Allocations.
-func decodeLedger(cm *corev1.ConfigMap) (map[string]Allocation, error) {
-	entries := make(map[string]Allocation, len(cm.Data))
+// quarantineKeyPrefix starts the ledger key of every quarantine record:
+// quarantine.<tenant>.<seq>. Tenant names are RFC 1123 DNS labels (CEL on
+// the Tenant CRD), which never contain '.', so a record key can never equal
+// a tenant key. Ledgers written before quarantine existed hold no such key
+// and decode unchanged.
+const quarantineKeyPrefix = "quarantine."
 
-	for tenant, raw := range cm.Data {
+// QuarantineRecord is one released allocation. Both prefixes stay
+// unavailable for reallocation until ReleasedAt plus the quarantine.
+type QuarantineRecord struct {
+	Tenant     string       `json:"tenant"`
+	IPv4       netip.Prefix `json:"ipv4"`
+	IPv6       netip.Prefix `json:"ipv6"`
+	ReleasedAt time.Time    `json:"releasedAt"`
+}
+
+func (r QuarantineRecord) allocation() Allocation {
+	return Allocation{IPv4: r.IPv4, IPv6: r.IPv6}
+}
+
+// active reports whether the record still withholds its prefixes at now. A
+// quarantine of 0 disables quarantine, so no record is ever active.
+func (r QuarantineRecord) active(now time.Time, quarantine time.Duration) bool {
+	return quarantine > 0 && now.Before(r.ReleasedAt.Add(quarantine))
+}
+
+// ledger is the decoded ledger ConfigMap.
+type ledger struct {
+	// allocs maps tenant name to its live allocation.
+	allocs map[string]Allocation
+	// records maps a quarantine record's ConfigMap key to the record.
+	records map[string]QuarantineRecord
+}
+
+// decodeLedger reads every tenant entry from the ledger ConfigMap. Keys are
+// tenant names; values are JSON-encoded Allocations. Quarantine records are
+// not tenant entries and are left out.
+func decodeLedger(cm *corev1.ConfigMap) (map[string]Allocation, error) {
+	l, err := decodeLedgerAll(cm)
+	if err != nil {
+		return nil, err
+	}
+
+	return l.allocs, nil
+}
+
+// decodeLedgerAll reads tenant entries and quarantine records.
+func decodeLedgerAll(cm *corev1.ConfigMap) (ledger, error) {
+	l := ledger{
+		allocs:  make(map[string]Allocation, len(cm.Data)),
+		records: map[string]QuarantineRecord{},
+	}
+
+	for key, raw := range cm.Data {
+		if strings.HasPrefix(key, quarantineKeyPrefix) {
+			r, err := decodeRecord(key, raw)
+			if err != nil {
+				return ledger{}, err
+			}
+
+			l.records[key] = r
+
+			continue
+		}
+
 		var a Allocation
 		if err := json.Unmarshal([]byte(raw), &a); err != nil {
-			return nil, fmt.Errorf("%w: entry %q: %w", ErrLedgerCorrupt, tenant, err)
+			return ledger{}, fmt.Errorf("%w: entry %q: %w", ErrLedgerCorrupt, key, err)
 		}
 
 		if !a.IPv4.IsValid() || !a.IPv6.IsValid() {
-			return nil, fmt.Errorf("%w: entry %q lacks a prefix", ErrLedgerCorrupt, tenant)
+			return ledger{}, fmt.Errorf("%w: entry %q lacks a prefix", ErrLedgerCorrupt, key)
 		}
 
-		entries[tenant] = a
+		l.allocs[key] = a
 	}
 
-	return entries, nil
+	return l, nil
+}
+
+// decodeRecord decodes the quarantine record stored under key and checks
+// that it names the tenant its key names and holds both prefixes.
+func decodeRecord(key, raw string) (QuarantineRecord, error) {
+	var r QuarantineRecord
+	if err := json.Unmarshal([]byte(raw), &r); err != nil {
+		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q: %w", ErrLedgerCorrupt, key, err)
+	}
+
+	tenant, _, ok := strings.Cut(strings.TrimPrefix(key, quarantineKeyPrefix), ".")
+	switch {
+	case !ok || tenant == "" || tenant != r.Tenant:
+		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q names tenant %q", ErrLedgerCorrupt, key, r.Tenant)
+	case !r.IPv4.IsValid() || !r.IPv6.IsValid():
+		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q lacks a prefix", ErrLedgerCorrupt, key)
+	case r.ReleasedAt.IsZero():
+		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q lacks releasedAt", ErrLedgerCorrupt, key)
+	}
+
+	return r, nil
+}
+
+func encodeRecord(r QuarantineRecord) (string, error) {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return "", fmt.Errorf("encode quarantine record: %w", err)
+	}
+
+	return string(b), nil
+}
+
+// nextQuarantineKey returns the first quarantine.<tenant>.<n> key not in
+// data. A tenant name may be reused, so one name can hold several records.
+func nextQuarantineKey(tenant string, data map[string]string) string {
+	for n := 0; ; n++ {
+		key := quarantineKeyPrefix + tenant + "." + strconv.Itoa(n)
+		if _, taken := data[key]; !taken {
+			return key
+		}
+	}
+}
+
+// pruneExpired deletes from data every record that no longer withholds its
+// prefixes at now.
+func pruneExpired(data map[string]string, records map[string]QuarantineRecord, now time.Time, quarantine time.Duration) {
+	for key, r := range records {
+		if !r.active(now, quarantine) {
+			delete(data, key)
+		}
+	}
 }
 
 func encodeAllocation(a Allocation) (string, error) {

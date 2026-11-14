@@ -64,6 +64,12 @@ func setLockTimeoutSQL(wait time.Duration) string {
 	return fmt.Sprintf("SET LOCAL lock_timeout = %d", max(wait.Milliseconds(), 1))
 }
 
+// setSessionLockTimeoutSQL sets lock_timeout for the rest of the session,
+// formatted like setLockTimeoutSQL.
+func setSessionLockTimeoutSQL(wait time.Duration) string {
+	return fmt.Sprintf("SET lock_timeout = %d", max(wait.Milliseconds(), 1))
+}
+
 // acquireProvisioningLock bounds the wait with SET LOCAL lock_timeout and
 // then takes the server-wide provisioning advisory lock for the current
 // transaction. A wait that hits the bound, server side (55P03) or client
@@ -72,11 +78,41 @@ func setLockTimeoutSQL(wait time.Duration) string {
 func acquireProvisioningLock(ctx context.Context, c conn, def time.Duration) error {
 	wait := lockWaitBound(ctx, def)
 
-	if _, err := c.Exec(ctx, setLockTimeoutSQL(wait)); err != nil {
+	return takeLock(ctx, c, wait, setLockTimeoutSQL(wait), capacityLockSQL)
+}
+
+// acquireSessionProvisioningLock takes the same provisioning advisory lock
+// at session level, for work that cannot run in a transaction (DROP
+// DATABASE). It bounds the wait like acquireProvisioningLock, but with a
+// session-level lock_timeout, which then also bounds every lock the
+// session's later statements wait for. The returned release unlocks on a
+// context detached from ctx with its own bound; closing the connection
+// releases the lock as well, so a failed unlock is not reported.
+func acquireSessionProvisioningLock(ctx context.Context, c conn, def time.Duration) (release func(), err error) {
+	wait := lockWaitBound(ctx, def)
+
+	if err := takeLock(ctx, c, wait, setSessionLockTimeoutSQL(wait), sessionLockSQL); err != nil {
+		return nil, err
+	}
+
+	release = func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
+
+		_, _ = c.Exec(unlockCtx, sessionUnlockSQL)
+	}
+
+	return release, nil
+}
+
+// takeLock runs setTimeout and then lockSQL, classifying a bounded wait
+// that expired as ErrCapacityLockBusy.
+func takeLock(ctx context.Context, c conn, wait time.Duration, setTimeout, lockSQL string) error {
+	if _, err := c.Exec(ctx, setTimeout); err != nil {
 		return fmt.Errorf("bound provisioning lock wait: %w", err)
 	}
 
-	_, err := c.Exec(ctx, capacityLockSQL)
+	_, err := c.Exec(ctx, lockSQL)
 
 	switch {
 	case err == nil:

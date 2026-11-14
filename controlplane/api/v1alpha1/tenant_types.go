@@ -148,8 +148,9 @@ const (
 	ReasonRouteNotAccepted = "RouteNotAccepted"
 )
 
-// DeletionGuardFinalizer holds every Tenant: deletion is unsupported in this
-// release, so the operator never removes it.
+// DeletionGuardFinalizer holds every Tenant until its resources are released:
+// on deletion the operator quiesces the tenant, waits out the grace period,
+// purges its database, role, namespace and prefixes, and only then removes it.
 const DeletionGuardFinalizer = "tenancy.know-me.tools/deletion-guard"
 
 // Labels the operator puts on objects it creates for a tenant.

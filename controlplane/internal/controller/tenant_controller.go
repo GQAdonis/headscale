@@ -19,7 +19,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -43,9 +42,6 @@ const ReconcileTimeout = 2 * time.Minute
 // statusWriteTimeout bounds the status patch after the stages.
 const statusWriteTimeout = 10 * time.Second
 
-const deletionNotSupportedMessage = "Tenant deletion is not supported in this release; " +
-	"the tenant namespace, database, instance and Secrets are left in place"
-
 // TenantReconciler provisions the per-tenant resources this release
 // defines: the tenant namespace with its default-deny NetworkPolicy, the
 // tenant's address prefixes, its Postgres role, database and headscale-db
@@ -54,8 +50,9 @@ const deletionNotSupportedMessage = "Tenant deletion is not supported in this re
 // Secret names (never values) in status.
 //
 // The reconciler never sets owner references on tenant resources: the
-// Tenant is held by a finalizer and deletion is unsupported, and an owner
-// reference would let garbage collection destroy tenant data if the
+// Tenant is held by a finalizer that the operator removes only after the
+// grace period and the ordered purge (delete.go), and an owner reference
+// would let garbage collection destroy tenant data before that, or if the
 // finalizer were removed by hand.
 type TenantReconciler struct {
 	client.Client
@@ -65,6 +62,9 @@ type TenantReconciler struct {
 	APIReader client.Reader
 	// Allocator hands out tenant prefixes.
 	Allocator *ipam.Allocator
+	// Releaser releases a purged tenant's prefixes into quarantine; nil
+	// means Allocator. Tests substitute fakes.
+	Releaser PrefixReleaser
 	// AdminSecret names the operator-supplied Secret holding the Postgres
 	// admin connection settings (decision 3a). Credentials are only ever
 	// read from it, never from flags, manifests or the Tenant.
@@ -124,8 +124,9 @@ type TenantReconciler struct {
 	ExecTimeout time.Duration
 
 	// Lifecycle holds the operator-wide deletion settings
-	// (--deletion-grace-period, --prefix-quarantine). The deletion lifecycle
-	// that consumes them lands in release-tenant-resources.
+	// (--deletion-grace-period, --prefix-quarantine). reconcileDelete
+	// (delete.go) holds a deleted Tenant for DeletionGracePeriod; a zero
+	// value means DefaultDeletionGracePeriod.
 	Lifecycle LifecycleConfig
 
 	// routeWatch is the deferred HTTPRoute watch, set by SetupWithManager
@@ -199,10 +200,12 @@ func (r *TenantReconciler) stages() []stage {
 // write access to any namespaced workload object, Secret or pods/exec. It
 // can:
 //   - manage Tenants;
-//   - read, create and patch namespaces (patching is fenced by admission
+//   - read, create, patch and delete namespaces (fenced by admission
 //     policy tenant-namespace-identity: only tenant-<name> namespaces can
-//     carry a tenant label or tenant-uid annotation, and only the operator
-//     can set or change them);
+//     carry a tenant label or tenant-uid annotation, only the operator can
+//     set them, and the operator may delete only a tenant-<name> namespace
+//     carrying label <name> and a tenant-uid annotation, release decision 8,
+//     SEC-9);
 //   - read (get/list/watch) NetworkPolicies, Deployments and HTTPRoutes,
 //     which it watches across namespaces;
 //   - create RoleBindings, and read/update only RoleBindings named
@@ -228,7 +231,7 @@ func (r *TenantReconciler) stages() []stage {
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=create
@@ -336,22 +339,6 @@ func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha
 	}
 
 	return ctrl.Result{RequeueAfter: res.requeueAfter}, nil
-}
-
-// reconcileDelete keeps the Tenant and all its resources and reports that
-// deletion is unsupported. The finalizer is never removed by the operator.
-func (r *TenantReconciler) reconcileDelete(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
-		return ctrl.Result{}, nil
-	}
-
-	before := tenant.DeepCopy()
-	r.setCondition(tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionFalse,
-		tenancyv1alpha1.ReasonDeletionNotSupported, deletionNotSupportedMessage)
-
-	logf.FromContext(ctx).Info("deletion requested but not supported; tenant resources left in place")
-
-	return ctrl.Result{}, r.patchStatus(ctx, before, tenant)
 }
 
 func (r *TenantReconciler) setCondition(tenant *tenancyv1alpha1.Tenant, condType string, status metav1.ConditionStatus, reason, message string) {

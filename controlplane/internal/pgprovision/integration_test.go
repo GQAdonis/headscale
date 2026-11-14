@@ -721,3 +721,141 @@ func TestIntegration_ExplicitCrossTenantGrantRemoved(t *testing.T) {
 		  WHERE datname = 'hs_w15_bravo' AND has_database_privilege('hs_w15_alpha', oid, 'TEMPORARY')`),
 		"TEMPORARY is revoked too")
 }
+
+// dropCount counts databases plus roles named name.
+func (s *postgresServer) dropCount(t *testing.T, name string) int {
+	t.Helper()
+
+	return s.adminQueryInt(t, `SELECT (SELECT count(*) FROM pg_catalog.pg_database WHERE datname = $1)::int
+	                                + (SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1)::int`, name)
+}
+
+// Spec "Owned objects dropped" and "Other tenants unaffected": with a
+// session connected to hs_drop_gamma, Drop terminates it and removes the
+// database and role; hs_drop_alpha survives and its role still connects. A
+// second Drop is a no-op ("Already absent").
+func TestIntegration_DropOwnedTerminatesSessionsAndDrops(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	alphaPassword := GeneratePassword()
+	gammaPassword := GeneratePassword()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres", `DROP DATABASE IF EXISTS hs_drop_alpha`, `DROP ROLE IF EXISTS hs_drop_alpha`)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drop_alpha", alphaPassword, ownerUID("hs_drop_alpha")))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drop_gamma", gammaPassword, ownerUID("hs_drop_gamma")))
+
+	cfg, err := s.admin.connConfig("hs_drop_gamma", Password(gammaPassword), "hs_drop_gamma")
+	require.NoError(t, err)
+
+	session, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = session.Close(ctx) })
+
+	_, err = session.Exec(ctx, "SELECT 1")
+	require.NoError(t, err, "positive control: the tenant session is live")
+
+	res, err := New(s.admin).Drop(ctx, "hs_drop_gamma", ownerUID("hs_drop_gamma"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+
+	_, err = session.Exec(ctx, "SELECT 1")
+	require.Error(t, err, "the tenant session was terminated")
+	require.Zero(t, s.dropCount(t, "hs_drop_gamma"), "database and role are gone")
+
+	require.Equal(t, 2, s.dropCount(t, "hs_drop_alpha"), "another tenant's database and role remain")
+	require.NoError(t, s.ping(ctx, "hs_drop_alpha", Password(alphaPassword), "hs_drop_alpha"))
+
+	res, err = New(s.admin).Drop(ctx, "hs_drop_gamma", ownerUID("hs_drop_gamma"))
+	require.NoError(t, err, "already absent")
+	require.Equal(t, DropResult{}, res)
+}
+
+// Spec "Foreign or unstamped objects skipped": objects stamped with another
+// UID, and objects with no stamp at all, survive and are reported skipped,
+// not as an error; the foreign role still connects.
+func TestIntegration_DropSkipsNotOwned(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	password := GeneratePassword()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres",
+			`DROP DATABASE IF EXISTS hs_drop_foreign`, `DROP ROLE IF EXISTS hs_drop_foreign`,
+			`DROP DATABASE IF EXISTS hs_drop_bare`, `DROP ROLE IF EXISTS hs_drop_bare`)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drop_foreign", password, ownerUID("hs_drop_foreign")))
+
+	res, err := New(s.admin).Drop(ctx, "hs_drop_foreign", ownerUID("another tenant object"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseSkippedNotOwned: true, RoleSkippedNotOwned: true}, res)
+	require.Equal(t, 2, s.dropCount(t, "hs_drop_foreign"))
+	require.NoError(t, s.ping(ctx, "hs_drop_foreign", Password(password), "hs_drop_foreign"))
+
+	s.adminExec(t, "postgres", `CREATE ROLE hs_drop_bare LOGIN`, `CREATE DATABASE hs_drop_bare OWNER hs_drop_bare`)
+
+	res, err = New(s.admin).Drop(ctx, "hs_drop_bare", ownerUID("hs_drop_bare"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseSkippedNotOwned: true, RoleSkippedNotOwned: true}, res)
+	require.Equal(t, 2, s.dropCount(t, "hs_drop_bare"))
+}
+
+// An out-of-band grant to the tenant role on another tenant's database
+// does not block the drop (DROP OWNED revokes it).
+func TestIntegration_DropRevokesCrossTenantGrant(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres",
+			`DROP DATABASE IF EXISTS hs_drop_host`, `DROP ROLE IF EXISTS hs_drop_host`,
+			`DROP DATABASE IF EXISTS hs_drop_guest`, `DROP ROLE IF EXISTS hs_drop_guest`)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drop_host", GeneratePassword(), ownerUID("hs_drop_host")))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drop_guest", GeneratePassword(), ownerUID("hs_drop_guest")))
+	s.adminExec(t, "postgres", `GRANT CONNECT ON DATABASE hs_drop_host TO hs_drop_guest`)
+
+	res, err := New(s.admin).Drop(ctx, "hs_drop_guest", ownerUID("hs_drop_guest"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+	require.Zero(t, s.dropCount(t, "hs_drop_guest"))
+	require.Equal(t, 2, s.dropCount(t, "hs_drop_host"))
+}
+
+// Spec "Lock timeout surfaced": with the provisioning lock held elsewhere,
+// Drop returns ErrCapacityLockBusy within the bound and drops nothing; once
+// the lock is free the same Drop succeeds.
+func TestIntegration_DropLockTimeoutSurfaced(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres", `DROP DATABASE IF EXISTS hs_drop_locked`, `DROP ROLE IF EXISTS hs_drop_locked`)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_drop_locked", GeneratePassword(), ownerUID("hs_drop_locked")))
+
+	release := s.holdProvisioningLock(t)
+
+	deadlineCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	res, err := New(s.admin).Drop(deadlineCtx, "hs_drop_locked", ownerUID("hs_drop_locked"))
+	require.ErrorIs(t, err, ErrCapacityLockBusy)
+	require.Less(t, time.Since(start), 3*time.Second)
+	require.Equal(t, DropResult{}, res)
+	require.Equal(t, 2, s.dropCount(t, "hs_drop_locked"), "nothing is dropped while the lock is held")
+
+	release()
+
+	res, err = New(s.admin).Drop(ctx, "hs_drop_locked", ownerUID("hs_drop_locked"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+}
