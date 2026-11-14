@@ -77,8 +77,12 @@ const (
 	// finalizer stays until every step has completed.
 	ReasonPurgeFailed = "PurgeFailed"
 	// ReasonSuspended means spec.suspend is true: the instance is scaled to
-	// zero and its route removed, with all data kept.
+	// zero, /verify denies the tenant's nodes, and all data and the route are
+	// kept.
 	ReasonSuspended = "Suspended"
+	// ReasonResumed is the Suspended=False reason after spec.suspend is
+	// cleared on a Tenant that had been suspended.
+	ReasonResumed = "Resumed"
 	// ReasonUpgrading means the instance Deployment is rolling out a new
 	// headscale image; status.headscaleImage keeps the previous image until
 	// the rollout completes.
@@ -187,8 +191,9 @@ const AnnotationPurgeAfter = "tenancy.know-me.tools/purge-after"
 // identifier (namespace, database, hostname, MagicDNS domain) is computed
 // from it. Every spec field is optional, so an empty spec is valid.
 type TenantSpec struct {
-	// Suspend scales the tenant's headscale instance to zero and removes its
-	// route while keeping all of its data. Absent and false are the same.
+	// Suspend scales the tenant's headscale instance to zero and makes the
+	// shared relay deny its nodes, keeping its data and route. Ignored once
+	// the Tenant is being deleted. Absent and false are the same.
 	// +kubebuilder:default=false
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`

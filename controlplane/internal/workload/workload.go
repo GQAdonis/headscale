@@ -99,6 +99,10 @@ type Params struct {
 	StorageClassName string
 	// DatabaseSecretName is the Secret consumed with envFrom (headscale-db).
 	DatabaseSecretName string
+	// Suspended renders the Deployment with 0 replicas (spec.suspend). Every
+	// other object, the PVC included, is unchanged, so resuming brings back
+	// the same noise key and database.
+	Suspended bool
 }
 
 // CommonLabels are on every object built here.

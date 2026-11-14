@@ -3,6 +3,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -168,6 +169,10 @@ type stageResult struct {
 	// err is a transient error; it is returned to controller-runtime so the
 	// request is retried with backoff.
 	err error
+	// suspended marks a not-ok result that is not a failure: the instance
+	// stage of a suspended tenant (suspend.go). The condition is False with
+	// the result's reason and the later stages still run.
+	suspended bool
 }
 
 func succeeded(message string) stageResult {
@@ -180,6 +185,9 @@ func succeeded(message string) stageResult {
 type stage struct {
 	condition string
 	run       func(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult
+	// needsInstance marks a stage that calls the running instance; it is
+	// skipped while the tenant is suspended (suspend.go).
+	needsInstance bool
 }
 
 func (r *TenantReconciler) stages() []stage {
@@ -189,8 +197,8 @@ func (r *TenantReconciler) stages() []stage {
 		{condition: tenancyv1alpha1.ConditionDatabaseReady, run: r.ensureDatabase},
 		{condition: tenancyv1alpha1.ConditionInstanceReady, run: r.ensureInstance},
 		{condition: tenancyv1alpha1.ConditionRouteReady, run: r.ensureRoute},
-		{condition: tenancyv1alpha1.ConditionAdminKeyReady, run: r.ensureAdminKey},
-		{condition: tenancyv1alpha1.ConditionPreAuthKeyReady, run: r.ensurePreAuthKey},
+		{condition: tenancyv1alpha1.ConditionAdminKeyReady, run: r.ensureAdminKey, needsInstance: true},
+		{condition: tenancyv1alpha1.ConditionPreAuthKeyReady, run: r.ensurePreAuthKey, needsInstance: true},
 	}
 }
 
@@ -298,12 +306,18 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 // runStages runs every stage in order. After the first failing stage the
 // remaining stages are reported as Pending, and Ready is False naming the
-// failed stage.
+// failed stage. While the tenant is suspended the stages that need a
+// running instance are skipped, and Ready is False/Suspended unless a stage
+// failed (suspend.go).
 func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
 	var (
-		failed *stage
-		res    stageResult
+		failed     *stage
+		res        stageResult
+		scaledDown bool
 	)
+
+	suspended := isSuspended(tenant)
+	r.reportSuspension(tenant, suspended)
 
 	for _, s := range r.stages() {
 		if failed != nil {
@@ -313,18 +327,42 @@ func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha
 			continue
 		}
 
-		res = s.run(ctx, tenant)
-		if res.ok {
-			r.setCondition(tenant, s.condition, metav1.ConditionTrue, res.reason, res.message)
+		if suspended && s.needsInstance {
+			r.skipWhileSuspended(tenant, s.condition)
 
 			continue
 		}
 
-		r.setCondition(tenant, s.condition, metav1.ConditionFalse, res.reason, res.message)
-		failed = &s
+		res = s.run(ctx, tenant)
+
+		switch {
+		case res.ok:
+			r.setCondition(tenant, s.condition, metav1.ConditionTrue, res.reason, res.message)
+		case res.suspended:
+			r.setCondition(tenant, s.condition, metav1.ConditionFalse, res.reason, res.message)
+			scaledDown = true
+		default:
+			r.setCondition(tenant, s.condition, metav1.ConditionFalse, res.reason, res.message)
+			failed = &s
+		}
+	}
+
+	if suspended && !scaledDown {
+		// An earlier stage failed before the instance stage rendered 0
+		// replicas; suspend must still stop the instance.
+		if err := r.scaleDownSuspended(ctx, tenant); err != nil {
+			res.err = errors.Join(res.err, err)
+		}
 	}
 
 	if failed == nil {
+		if suspended {
+			r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonSuspended,
+				"spec.suspend is true: the instance is scaled to 0; clear it to resume")
+
+			return ctrl.Result{}, res.err
+		}
+
 		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded,
 			"all provisioning stages succeeded")
 

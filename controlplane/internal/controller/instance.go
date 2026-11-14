@@ -165,7 +165,10 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
 
 // ensureInstance renders the tenant config and converges the workload:
 // ConfigMap, PVC, allow NetworkPolicies, Deployment and Service. It
-// succeeds once the Deployment is available.
+// succeeds once the Deployment is available. For a suspended tenant the
+// Deployment is converged to 0 replicas and the stage reports
+// InstanceReady=False/Suspended, which runStages does not count as a
+// failure (suspend.go).
 func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
 	if err := workload.ValidateImage(r.Instance.Image); err != nil {
 		return configInvalid(err)
@@ -190,6 +193,7 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 		StorageSize:        r.Instance.StorageSize,
 		StorageClassName:   r.Instance.StorageClassName,
 		DatabaseSecretName: DatabaseSecretName,
+		Suspended:          isSuspended(tenant),
 	}
 
 	steps := []struct {
@@ -211,6 +215,10 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 	deploy, err := r.ensureDeployment(ctx, workload.Deployment(params))
 	if err != nil {
 		return apiError("apply Deployment "+workload.DeploymentName+" in "+ids.Namespace, err)
+	}
+
+	if params.Suspended {
+		return suspendedInstance(ids.Namespace, deploy)
 	}
 
 	if !deploymentAvailable(deploy) {
@@ -367,7 +375,9 @@ func (r *TenantReconciler) ensureService(ctx context.Context, desired *corev1.Se
 }
 
 // ensureDeployment converges the Deployment and returns it as last read or
-// written, for the availability check.
+// written, for the availability check. The replica count is compared
+// besides the spec hash: a scale to 0 that bypassed the hash (the suspend
+// fallback, or kubectl scale) must still be undone on resume.
 func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) (*appsv1.Deployment, error) {
 	hash := specHash(desired.Spec)
 	withSpecHash(desired, hash)
@@ -375,7 +385,10 @@ func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1
 	existing := &appsv1.Deployment{}
 
 	err := r.upsert(ctx, desired, existing,
-		func() bool { return existing.Annotations[workload.AnnotationSpecHash] == hash },
+		func() bool {
+			return existing.Annotations[workload.AnnotationSpecHash] == hash &&
+				equality.Semantic.DeepEqual(existing.Spec.Replicas, desired.Spec.Replicas)
+		},
 		func() { existing.Spec = desired.Spec })
 	if err != nil {
 		return nil, err

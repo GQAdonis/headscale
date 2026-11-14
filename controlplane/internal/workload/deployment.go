@@ -37,13 +37,17 @@ const HeadscaleBinary = "headscale"
 // Liveness only checks that the HTTP listener accepts connections, so a
 // database outage does not turn into a restart loop. startup allows for
 // database migrations on first start or upgrade.
+//
+// A suspended tenant (Params.Suspended) gets 0 replicas and nothing else
+// changes, so the pod template, and the rollout it would trigger, is the
+// same on resume.
 func Deployment(p Params) *appsv1.Deployment {
 	labels := PodLabels(p.Tenant)
 
 	return &appsv1.Deployment{
 		ObjectMeta: objectMeta(DeploymentName, p),
 		Spec: appsv1.DeploymentSpec{
-			Replicas:             ptr.To[int32](1),
+			Replicas:             ptr.To(replicas(p)),
 			RevisionHistoryLimit: ptr.To[int32](3), //nolint:mnd // a few revisions for rollback.
 			Selector:             &metav1.LabelSelector{MatchLabels: SelectorLabels(p.Tenant)},
 			Strategy:             appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
@@ -56,6 +60,16 @@ func Deployment(p Params) *appsv1.Deployment {
 			},
 		},
 	}
+}
+
+// replicas is 0 for a suspended tenant and 1 otherwise: one replica is the
+// most the Recreate strategy and the single PVC allow.
+func replicas(p Params) int32 {
+	if p.Suspended {
+		return 0
+	}
+
+	return 1
 }
 
 func podSpec(p Params) corev1.PodSpec {

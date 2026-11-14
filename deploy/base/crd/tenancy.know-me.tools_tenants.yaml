@@ -87,8 +87,9 @@ spec:
               suspend:
                 default: false
                 description: |-
-                  Suspend scales the tenant's headscale instance to zero and removes its
-                  route while keeping all of its data. Absent and false are the same.
+                  Suspend scales the tenant's headscale instance to zero and makes the
+                  shared relay deny its nodes, keeping its data and route. Ignored once
+                  the Tenant is being deleted. Absent and false are the same.
                 type: boolean
             type: object
           status:

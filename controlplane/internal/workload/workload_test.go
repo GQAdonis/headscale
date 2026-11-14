@@ -56,6 +56,23 @@ func TestValidateImage(t *testing.T) {
 	}
 }
 
+// Spec "Suspend and resume": a suspended tenant's Deployment has 0
+// replicas and an otherwise identical spec, so resuming does not roll the
+// pod template.
+func TestDeploymentSuspendedHasZeroReplicas(t *testing.T) {
+	running := Deployment(alphaParams(t))
+
+	p := alphaParams(t)
+	p.Suspended = true
+	suspended := Deployment(p)
+
+	require.Equal(t, int32(0), *suspended.Spec.Replicas)
+	require.Equal(t, int32(1), *running.Spec.Replicas)
+	require.Equal(t, running.Spec.Template, suspended.Spec.Template, "suspend must not change the pod template")
+	require.Equal(t, running.Spec.Selector, suspended.Spec.Selector)
+	require.Equal(t, PersistentVolumeClaim(alphaParams(t)), PersistentVolumeClaim(p), "suspend keeps the PVC")
+}
+
 // Spec "Tenant workload / Workload objects": 1 replica, Recreate, non-root,
 // digest-pinned image; the restricted Pod Security profile holds.
 func TestDeploymentShape(t *testing.T) {

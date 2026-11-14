@@ -242,30 +242,45 @@ func (r *TenantReconciler) quiesce(ctx context.Context, tenant *tenancyv1alpha1.
 		return fmt.Errorf("delete HTTPRoute %s/%s: %w", ns.Name, workload.RouteName, err)
 	}
 
+	scaled, err := r.scaleDeploymentToZero(ctx, ns.Name)
+	if err != nil {
+		return err
+	}
+
+	if scaled {
+		logf.FromContext(ctx).Info("quiesced deleted tenant", "namespace", ns.Name)
+	}
+
+	return nil
+}
+
+// scaleDeploymentToZero sets the tenant Deployment in namespace to 0
+// replicas, leaving the rest of its spec as it is. scaled is false when the
+// Deployment is absent or already at 0. The caller has checked that the
+// namespace belongs to the Tenant.
+func (r *TenantReconciler) scaleDeploymentToZero(ctx context.Context, namespace string) (scaled bool, err error) {
 	d := &appsv1.Deployment{}
 
-	err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: workload.DeploymentName}, d)
+	err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: workload.DeploymentName}, d)
 	switch {
 	case apierrors.IsNotFound(err):
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("get Deployment %s/%s: %w", ns.Name, workload.DeploymentName, err)
+		return false, fmt.Errorf("get Deployment %s/%s: %w", namespace, workload.DeploymentName, err)
 	}
 
 	if d.Spec.Replicas != nil && *d.Spec.Replicas == 0 {
-		return nil
+		return false, nil
 	}
 
-	scaled := d.DeepCopy()
-	scaled.Spec.Replicas = ptr.To[int32](0)
+	patched := d.DeepCopy()
+	patched.Spec.Replicas = ptr.To[int32](0)
 
-	if err := r.Patch(ctx, scaled, client.MergeFrom(d)); err != nil {
-		return fmt.Errorf("scale Deployment %s/%s to 0: %w", ns.Name, workload.DeploymentName, err)
+	if err := r.Patch(ctx, patched, client.MergeFrom(d)); err != nil {
+		return false, fmt.Errorf("scale Deployment %s/%s to 0: %w", namespace, workload.DeploymentName, err)
 	}
 
-	logf.FromContext(ctx).Info("quiesced deleted tenant", "namespace", ns.Name)
-
-	return nil
+	return true, nil
 }
 
 // purge runs the purge steps in order (decision 2).
