@@ -347,7 +347,7 @@ The shipped Deployment sets the flags it needs. These are all the flags, with th
 | Flag                                | Default                                                              | Meaning                                                                                      |
 | ----------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `--headscale-image`                 | none, required                                                       | Digest-pinned tenant image. Set from `controlplane-operator-config`.                         |
-| `--allowed-image-repositories`      | empty: the repository of `--headscale-image`                         | Comma-separated repositories, or prefixes ending in `/`, a Tenant's `spec.headscaleImage` may come from. Entries carry no tag, digest or uppercase. `--headscale-image` itself is always allowed. |
+| `--allowed-image-repositories`      | empty: the repository of `--headscale-image`                         | Comma-separated repositories, or prefixes ending in `/`, a Tenant's `spec.headscaleImage` may come from. Entries carry no tag, digest or uppercase. Each entry needs a path component (`ghcr.io/org/headscale`); a bare registry such as `ghcr.io` or `localhost:5000` is refused at start, and allowing a whole registry takes a trailing `/` (`ghcr.io/`). `--headscale-image` itself is always allowed. |
 | `--deletion-grace-period`           | `168h`                                                               | How long a deleted Tenant stays quiesced before its purge. Must be greater than 0. Headscale duration syntax (`7d` equals `168h`). |
 | `--prefix-quarantine`               | `720h`                                                               | How long a purged tenant's prefixes stay unavailable. `0` makes them reusable at once; unsafe outside tests. |
 | `--base-domain`                     | `know-me.tools`                                                      | Tenants are served at `https://<tenant>.<base-domain>`.                                      |
@@ -417,7 +417,12 @@ of each record, so a changed value also applies to records that already exist. S
 [Limitations](limitations.md#address-pool-and-quarantine) for what it does to pool capacity.
 
 `--allowed-image-repositories` is what lets an administrator point a tenant at a different headscale build. Leave it
-empty to allow only the repository of `--headscale-image`; list the repositories you build into otherwise.
+empty to allow only the repository of `--headscale-image`; list the repositories you build into otherwise. Every entry
+must name a path below a registry (`ghcr.io/org/headscale`, or the prefix `ghcr.io/org/`). A bare host such as
+`ghcr.io` would admit every image that registry serves, so the operator refuses it and does not start; if you really
+mean the whole registry, write it with a trailing `/` (`ghcr.io/`). An entry matches its own repository and the
+repositories below it on a `/` boundary: `ghcr.io/org/headscale` allows `ghcr.io/org/headscale/dev` but not
+`ghcr.io/org/headscale-evil`.
 
 ## RBAC and admission
 

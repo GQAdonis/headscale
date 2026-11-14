@@ -1041,7 +1041,8 @@ func TestIntegration_DropRevokesGrantInDatabaseRefusingConnections(t *testing.T)
 	res, err := New(s.admin).Drop(ctx, "hs_r02a_guest", ownerUID("hs_r02a_guest"))
 	require.NoError(t, err)
 	require.Equal(t, DropResult{
-		DatabaseDropped: true, RoleDropped: true, ReconnectedDatabases: []string{"hs_r02a_host"},
+		DatabaseDropped: true, RoleDropped: true,
+		ReopenedDatabases: []ReopenedDatabase{{Name: "hs_r02a_host", Restored: true}},
 	}, res)
 	require.Zero(t, s.dropCount(t, "hs_r02a_guest"), "database and role are gone")
 
@@ -1092,4 +1093,49 @@ func TestIntegration_DropIgnoresReadOnlyDefaultOnGrantorDatabase(t *testing.T) {
 
 	require.Equal(t, 1, s.adminQueryInt(t, readOnlySetting), "the host's own setting is unchanged")
 	require.Equal(t, 2, s.dropCount(t, "hs_r02b_host"), "the host tenant is untouched")
+}
+
+// Security review RR-01, SEC-15 role: after granting to the guest role, the
+// host tenant sets role = its own role as its database's default. The
+// admin, a member of every role, would assume it at session start there,
+// and DROP OWNED BY the guest would be denied. Drop's admin session runs
+// SET ROLE NONE and checks current_user = session_user first, so the guest
+// is dropped; the host's setting is left as the host set it.
+func TestIntegration_DropResetsRoleDefaultOnGrantorDatabase(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	hostPassword := s.l4Pair(t, "hs_rr01_host", "hs_rr01_guest")
+
+	s.tenantExec(t, "hs_rr01_host", hostPassword, "hs_rr01_host",
+		`ALTER DATABASE hs_rr01_host SET role = 'hs_rr01_host'`)
+
+	roleSetting := `SELECT count(*)::int FROM pg_catalog.pg_db_role_setting rs
+	                  JOIN pg_catalog.pg_database d ON d.oid = rs.setdatabase
+	                 WHERE d.datname = 'hs_rr01_host' AND rs.setrole = 0
+	                   AND 'role=hs_rr01_host' = ANY (rs.setconfig)`
+	require.Equal(t, 1, s.adminQueryInt(t, roleSetting), "positive control: the role default is set")
+
+	unreset, err := s.admin.adminConnConfig("hs_rr01_host")
+	require.NoError(t, err)
+
+	c, err := pgx.ConnectConfig(ctx, unreset)
+	require.NoError(t, err)
+
+	var currentUser string
+
+	require.NoError(t, c.QueryRow(ctx, `SELECT current_user::text`).Scan(&currentUser))
+
+	_, dropErr := c.Exec(ctx, `DROP OWNED BY hs_rr01_guest`)
+	_ = c.Close(ctx)
+
+	require.Equal(t, "hs_rr01_host", currentUser, "positive control: the pinned admin session runs as the host role")
+	requireSQLState(t, dropErr, "42501") // insufficient_privilege: the attack works without SET ROLE NONE
+
+	res, err := New(s.admin).Drop(ctx, "hs_rr01_guest", ownerUID("hs_rr01_guest"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+	require.Zero(t, s.dropCount(t, "hs_rr01_guest"), "database and role are gone")
+
+	require.Equal(t, 1, s.adminQueryInt(t, roleSetting), "the host's own setting is unchanged")
+	require.Equal(t, 2, s.dropCount(t, "hs_rr01_host"), "the host tenant is untouched")
 }

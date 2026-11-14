@@ -2,7 +2,7 @@
 # (template; run.sh substitutes __NAME__). gamma (LC-1..LC-3), delta (LC-3,
 # SEC-12), epsilon (LC-6), zeta, zeta-b, zeta-c (LC-7 and its retries),
 # eta (SEC-10), theta (SEC-11), kappa (LC-8), sec13 (SEC-13), sec10b
-# (SEC-10b), sec11b-ro and sec11b-nc (SEC-11b). Every one
+# (SEC-14), sec11b-ro, sec11b-nc and sec11b-role (SEC-15). Every one
 # is deleted through the operator (`kubectl delete tenant`), never by
 # editing finalizers.
 apiVersion: tenancy.know-me.tools/v1alpha1

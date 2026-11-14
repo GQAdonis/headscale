@@ -34,13 +34,41 @@ type DropResult struct {
 	// role own a database stamped for another, so only the role itself,
 	// as the database owner, can have written it (security review R-01).
 	DatabaseStampForged bool
-	// ReconnectedDatabases are the databases that refused connections
+	// ReopenedDatabases are the databases that refused connections
 	// (datallowconn false) and held a dependency of the role: each was
-	// opened for connections as the admin, the role's grants there were
-	// revoked, and connections were refused again (security review R-02).
-	// A restore that failed is returned as an error naming the database.
-	ReconnectedDatabases []string
+	// opened for connections as the admin to revoke the role's grants
+	// there, then set to refuse connections again (security review R-02).
+	// Restored reports whether that restore succeeded; a failed restore
+	// leaves the database accepting connections and is also returned as an
+	// error naming the database (security review RR-03).
+	ReopenedDatabases []ReopenedDatabase
 }
+
+// ReopenedDatabase is one database Drop opened for connections.
+type ReopenedDatabase struct {
+	// Name is the database name, from pg_database.
+	Name string
+	// Restored is true when ALLOW_CONNECTIONS false was set again. When
+	// false the database accepts connections until an admin runs
+	// ALTER DATABASE ... ALLOW_CONNECTIONS false.
+	Restored bool
+}
+
+// ErrAdminIdentityChanged reports an admin session whose current_user is
+// not its session_user after SET ROLE NONE: the session would not act with
+// the admin's privileges, so nothing is run in it (security review RR-01).
+var ErrAdminIdentityChanged = errors.New("admin session does not run as the admin role")
+
+// Session identity. A database owner can ALTER DATABASE ... SET role, and
+// that default applies to every session opened there, the admin's
+// included: a superuser is a member of every role, so it is assumed at
+// session start. DROP OWNED then runs with the tenant's privileges and is
+// denied, wedging another tenant's purge (security review RR-01). SET ROLE
+// NONE restores the session user; the query confirms it took effect.
+const (
+	resetRoleSQL       = "SET ROLE NONE"
+	sessionIdentitySQL = "SELECT current_user = session_user"
+)
 
 // Session termination. pg_terminate_backend is evaluated only for the rows
 // the inner WHERE selects; the admin's own backend is never selected.
@@ -161,7 +189,10 @@ func planDrop(role roleInfo, db databaseInfo, name, ownerUID string) dropPlan {
 // search_path=pg_catalog as startup parameters (adminConnConfig), so a
 // database owner's ALTER DATABASE ... SET cannot make the admin's
 // statements fail or resolve unqualified names in a tenant schema
-// (security review R-02).
+// (security review R-02). Every admin session also runs SET ROLE NONE and
+// checks current_user = session_user before anything else, so a role
+// default set on a database cannot make the admin act as a tenant
+// (assumeSessionIdentity, security review RR-01).
 //
 // DROP DATABASE cannot run in a transaction, so Drop holds the provisioning
 // advisory lock at session level: taken once, before the ownership lookup,
@@ -199,6 +230,10 @@ func (p *Provisioner) Drop(ctx context.Context, name, ownerUID string) (DropResu
 		_ = c.Close(closeCtx) // the connection is discarded either way
 	}()
 
+	if err := assumeSessionIdentity(ctx, c, p.admin.DBName); err != nil {
+		return DropResult{}, scrub("drop "+name, err)
+	}
+
 	release, err := acquireSessionProvisioningLock(ctx, c, p.lockWait)
 	if err != nil {
 		return DropResult{}, scrub("drop "+name, err)
@@ -228,8 +263,8 @@ func (p *Provisioner) Drop(ctx context.Context, name, ownerUID string) (DropResu
 	}
 
 	if plan.dropRole {
-		reconnected, err := p.dropRole(ctx, c, name, ident)
-		result.ReconnectedDatabases = reconnected
+		reopened, err := p.dropRole(ctx, c, name, ident)
+		result.ReopenedDatabases = reopened
 
 		if err != nil {
 			return result, scrub("drop role "+name, err)
@@ -266,9 +301,10 @@ func dropDatabase(ctx context.Context, c conn, name, ident string) error {
 // database holding such a dependency is visited first, over its own admin
 // connection, including one whose owner made it refuse connections
 // (dropOwnedInClosed). NOLOGIN comes first so the role cannot open a new
-// session between the termination and the drop. reconnected lists the
-// databases that were temporarily opened for connections.
-func (p *Provisioner) dropRole(ctx context.Context, c conn, name, ident string) (reconnected []string, err error) {
+// session between the termination and the drop. reopened lists the
+// databases that were temporarily opened for connections, with the outcome
+// of closing each again.
+func (p *Provisioner) dropRole(ctx context.Context, c conn, name, ident string) (reopened []ReopenedDatabase, err error) {
 	if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" NOLOGIN"); err != nil {
 		return nil, fmt.Errorf("disable role login: %w", err)
 	}
@@ -291,25 +327,25 @@ func (p *Provisioner) dropRole(ctx context.Context, c conn, name, ident string) 
 			continue
 		}
 
-		opened, err := p.dropOwnedInClosed(ctx, c, database.name, ident)
+		opened, restored, err := p.dropOwnedInClosed(ctx, c, database.name, ident)
 		if opened {
-			reconnected = append(reconnected, database.name)
+			reopened = append(reopened, ReopenedDatabase{Name: database.name, Restored: restored})
 		}
 
 		if err != nil {
-			return reconnected, err
+			return reopened, err
 		}
 	}
 
 	if _, err := c.Exec(ctx, "DROP OWNED BY "+ident); err != nil {
-		return reconnected, fmt.Errorf("revoke role privileges: %w", err)
+		return reopened, fmt.Errorf("revoke role privileges: %w", err)
 	}
 
 	if _, err := c.Exec(ctx, "DROP ROLE IF EXISTS "+ident); err != nil {
-		return reconnected, fmt.Errorf("drop role: %w", err)
+		return reopened, fmt.Errorf("drop role: %w", err)
 	}
 
-	return reconnected, nil
+	return reopened, nil
 }
 
 // roleDependentDatabases runs roleDependentDatabasesSQL.
@@ -342,18 +378,19 @@ func roleDependentDatabases(ctx context.Context, c conn, name string) ([]depende
 // and always closes it again: the restore is deferred and runs on a
 // context detached from ctx, with its own bound, so a failed DROP OWNED or
 // a cancelled reconcile still restores it. opened reports whether the
-// database was opened; a failed restore is returned as an error naming the
-// database, joined with any earlier error. template0 is never opened.
-func (p *Provisioner) dropOwnedInClosed(ctx context.Context, c conn, database, ident string) (opened bool, err error) {
+// database was opened and restored whether it was closed again; a failed
+// restore is returned as an error naming the database, joined with any
+// earlier error. template0 is never opened.
+func (p *Provisioner) dropOwnedInClosed(ctx context.Context, c conn, database, ident string) (opened, restored bool, err error) {
 	if database == templateDatabase {
-		return false, fmt.Errorf("role has a dependency in database %q, which refuses connections and is never opened; "+
+		return false, false, fmt.Errorf("role has a dependency in database %q, which refuses connections and is never opened; "+
 			"revoke it by hand", database)
 	}
 
 	dbIdent := pgx.Identifier{database}.Sanitize()
 
 	if _, err := c.Exec(ctx, "ALTER DATABASE "+dbIdent+" ALLOW_CONNECTIONS true"); err != nil {
-		return false, fmt.Errorf("database %q refuses connections and could not be opened to revoke the role's grants there: %w",
+		return false, false, fmt.Errorf("database %q refuses connections and could not be opened to revoke the role's grants there: %w",
 			database, err)
 	}
 
@@ -362,11 +399,16 @@ func (p *Provisioner) dropOwnedInClosed(ctx context.Context, c conn, database, i
 		defer cancel()
 
 		if _, rerr := c.Exec(restoreCtx, "ALTER DATABASE "+dbIdent+" ALLOW_CONNECTIONS false"); rerr != nil {
+			restored = false
 			err = errors.Join(err, fmt.Errorf("restore ALLOW_CONNECTIONS false on database %q: %w", database, rerr))
+
+			return
 		}
+
+		restored = true
 	}()
 
-	return true, p.dropOwnedIn(ctx, database, ident)
+	return true, false, p.dropOwnedIn(ctx, database, ident)
 }
 
 // dropOwnedIn runs DROP OWNED BY ident in database, connected as the admin
@@ -374,7 +416,9 @@ func (p *Provisioner) dropOwnedInClosed(ctx context.Context, c conn, database, i
 // adminConnConfig, so the database's own ALTER DATABASE ... SET values,
 // written by its owner, do not apply). database comes from pg_database and
 // is set on the parsed configuration, never formatted into a connection
-// string. Errors name the database.
+// string. The session's role is reset to the admin before DROP OWNED, so
+// a role default set on the database by its owner does not apply
+// (assumeSessionIdentity). Errors name the database.
 func (p *Provisioner) dropOwnedIn(ctx context.Context, database, ident string) error {
 	cfg, err := p.admin.adminConnConfig(p.admin.DBName)
 	if err != nil {
@@ -395,8 +439,38 @@ func (p *Provisioner) dropOwnedIn(ctx context.Context, database, ident string) e
 		_ = dc.Close(closeCtx) // the connection is discarded either way
 	}()
 
+	if err := assumeSessionIdentity(ctx, dc, database); err != nil {
+		return err
+	}
+
 	if _, err := dc.Exec(ctx, "DROP OWNED BY "+ident); err != nil {
 		return fmt.Errorf("revoke role privileges in database %q: %w", database, err)
+	}
+
+	return nil
+}
+
+// assumeSessionIdentity runs SET ROLE NONE on c, connected to database,
+// and confirms that current_user is then session_user (the admin). It
+// fails with ErrAdminIdentityChanged, naming the database, when it is
+// not; nothing else may run in the session then (security review RR-01).
+// role is deliberately not pinned as a startup parameter: SET ROLE NONE
+// followed by the check covers it without depending on how the server
+// treats role at startup.
+func assumeSessionIdentity(ctx context.Context, c conn, database string) error {
+	if _, err := c.Exec(ctx, resetRoleSQL); err != nil {
+		return fmt.Errorf("reset role in database %q: %w", database, err)
+	}
+
+	var isSessionUser bool
+
+	if err := c.QueryRow(ctx, sessionIdentitySQL).Scan(&isSessionUser); err != nil {
+		return fmt.Errorf("check session identity in database %q: %w", database, err)
+	}
+
+	if !isSessionUser {
+		return fmt.Errorf("%w: current_user differs from session_user in database %q after SET ROLE NONE",
+			ErrAdminIdentityChanged, database)
 	}
 
 	return nil

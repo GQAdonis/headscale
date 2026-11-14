@@ -631,7 +631,10 @@ func TestDeleteForgedDatabaseStampRecorded(t *testing.T) {
 // Drop reopened is recorded in a Warning event even when Drop then failed.
 func TestDeleteBlockingDatabaseNamedInPurgeFailed(t *testing.T) {
 	h := newDeleteHarness(t, newTenant("alpha"))
-	h.fp.setDrop(pgprovision.DropResult{DatabaseDropped: true, ReconnectedDatabases: []string{"hs_bravo"}},
+	h.fp.setDrop(pgprovision.DropResult{
+		DatabaseDropped:   true,
+		ReopenedDatabases: []pgprovision.ReopenedDatabase{{Name: "hs_bravo", Restored: true}},
+	},
 		errors.New(`drop role hs_alpha: revoke role privileges in database "hs_bravo": permission denied`))
 	h.delete()
 
@@ -654,6 +657,55 @@ func TestDeleteBlockingDatabaseNamedInPurgeFailed(t *testing.T) {
 	require.NotEmpty(t, reopened)
 	require.Equal(t, corev1.EventTypeWarning, reopened[0].Type)
 	require.Contains(t, reopened[0].Message, "hs_bravo")
+	require.Contains(t, reopened[0].Message, "set to refuse connections again")
+	require.Empty(t, h.events(eventReasonDependentDatabaseLeftOpen))
+}
+
+// Security review RR-03: a database Drop opened but could not close again
+// is recorded in a DependentDatabaseLeftOpen Warning naming the database
+// and the manual ALTER DATABASE ... ALLOW_CONNECTIONS false, never in a
+// DependentDatabaseReopened event claiming it was closed. A database that
+// was closed again in the same Drop keeps its DependentDatabaseReopened
+// event.
+func TestDeleteDependentDatabaseLeftOpenRecorded(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.fp.setDrop(pgprovision.DropResult{
+		DatabaseDropped: true,
+		ReopenedDatabases: []pgprovision.ReopenedDatabase{
+			{Name: "hs_bravo", Restored: true},
+			{Name: "hs_delta", Restored: false},
+		},
+	}, errors.New(`drop role hs_alpha: restore ALLOW_CONNECTIONS false on database "hs_delta": connection reset`))
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	h.clock.Advance(testGrace)
+
+	_, err = h.reconcile()
+	require.Error(t, err)
+
+	leftOpen := h.events(eventReasonDependentDatabaseLeftOpen)
+	require.Len(t, leftOpen, 1)
+	require.Equal(t, corev1.EventTypeWarning, leftOpen[0].Type)
+	require.Contains(t, leftOpen[0].Message, "hs_delta")
+	require.Contains(t, leftOpen[0].Message, `ALTER DATABASE "hs_delta" ALLOW_CONNECTIONS false`)
+	require.NotContains(t, leftOpen[0].Message, "set to refuse connections again")
+
+	reopened := h.events(eventReasonDependentDatabaseReopened)
+	require.Len(t, reopened, 1)
+	require.Contains(t, reopened[0].Message, "hs_bravo")
+	require.NotContains(t, reopened[0].Message, "hs_delta")
+
+	cond := deletingCondition(t, h.tenant())
+	require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
+	require.Contains(t, cond.Message, `"hs_delta"`)
+}
+
+func TestQuoteIdentifier(t *testing.T) {
+	require.Equal(t, `"hs_bravo"`, quoteIdentifier("hs_bravo"))
+	require.Equal(t, `"we""ird"`, quoteIdentifier(`we"ird`))
 }
 
 // Threat model L5: an unparseable purge-after annotation, whether it

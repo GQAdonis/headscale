@@ -277,7 +277,11 @@ kubectl -n controlplane-system get events --field-selector involvedObject.name=a
 
 Reasons you can see are `SkippedNotOwned`, `DatabaseStampMissing` and `DatabaseStampForged` (the database had lost its
 stamp, or carried another tenant's stamp, and was dropped through its owner role; both are tamper indicators),
-`DependentDatabaseReopened`, `Purged` and `ImageChanged`. Events expire after the cluster's event
+`DependentDatabaseReopened` (another tenant's database refused connections but held a grant to this tenant's role; it
+was opened to revoke the grant and set to refuse connections again), `DependentDatabaseLeftOpen` (the same, but setting
+it to refuse connections again failed, so it now accepts connections; the event names the database and the
+`ALTER DATABASE ... ALLOW_CONNECTIONS false` to run as the Postgres admin, see
+[Troubleshooting](troubleshooting.md#deleting)), `Purged` and `ImageChanged`. Events expire after the cluster's event
 retention, so read them while you need them.
 
 ### When the purge fails

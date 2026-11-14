@@ -14,8 +14,9 @@
 # through a generated digest-pinning overlay, creates tenants alpha and
 # bravo (then gamma), joins DERP-only tailscale clients and runs SC-1..SC-11,
 # the security checks SEC-1..SEC-8 (task 6.5, security review 6.4), the
-# lifecycle scenarios LC-1..LC-9, SEC-9..SEC-13, SEC-10b, SEC-11b and REG-1
-# (lifecycle-acceptance; SEC-10b/SEC-11b from review-lifecycle.md R-01/R-02),
+# lifecycle scenarios LC-1..LC-9, SEC-9..SEC-13, SEC-14, SEC-15 and REG-1
+# (lifecycle-acceptance; SEC-14/SEC-15 from review-lifecycle.md R-01/R-02 and
+# rereview-lifecycle.md RR-01/RR-06),
 # each with its oracle and negative control.
 #
 # Evidence: when the directory of --evidence is a UTC stamp
@@ -95,10 +96,11 @@ REGISTRY_NAME="${CLUSTER}-registry.localhost"
 # gamma: the tenant LC-1..LC-3 delete (gamma-c1 joins it at bring-up).
 DNS_TENANTS="alpha bravo gamma"
 SC_IDS="SC-1 SC-2 SC-3 SC-4 SC-5 SC-6 SC-7 SC-8 SC-9 SC-10 SC-11"
-SEC_IDS="SEC-1 SEC-2 SEC-3 SEC-4 SEC-5 SEC-6 SEC-7 SEC-8 SEC-9 SEC-10 SEC-10b SEC-11 SEC-11b SEC-12 SEC-13"
+SEC_IDS="SEC-1 SEC-2 SEC-3 SEC-4 SEC-5 SEC-6 SEC-7 SEC-8 SEC-9 SEC-10 SEC-11 SEC-12 SEC-13 SEC-14 SEC-15"
 # LC-1..LC-7 and SEC-9 are contract scenarios; LC-8, LC-9 and SEC-10..SEC-13
-# are the threat-model section 8.5 checks (signed amendment); SEC-10b and
-# SEC-11b come from the lifecycle security review (R-01, R-02).
+# are the threat-model section 8.5 checks (signed amendment); SEC-14 and
+# SEC-15 come from the lifecycle security review (R-01, R-02; SEC-15's role
+# sub-case from the re-review, RR-01). IDs match ^[A-Z]+-[0-9]+$.
 LC_IDS="LC-1 LC-2 LC-3 LC-4 LC-5 LC-6 LC-7 LC-8 LC-9"
 REG_IDS="REG-1"
 ALL_IDS="${SC_IDS} ${SEC_IDS} ${LC_IDS} ${REG_IDS}"
@@ -334,7 +336,7 @@ Tenant-isolation and lifecycle acceptance run (OpenSpec changes
 - \`e2e.json\` is the evidence record: freshness keys, tool and component
   versions, image digests (local push digest and registry digest, both
   headscale builds), bring-up steps, the spike verdict, every scenario
-  (SC-1..SC-11, SEC-1..SEC-13, SEC-10b, SEC-11b, LC-1..LC-9, REG-1: oracle, negative control,
+  (SC-1..SC-11, SEC-1..SEC-13, SEC-14, SEC-15, LC-1..LC-9, REG-1: oracle, negative control,
   verdict, observations, every command with argv, exit code and redacted
   stdout/stderr excerpts), the restores run at exit, the evidence scan, the
   Tenant teardown through the operator and the cleanup result.
@@ -494,7 +496,7 @@ finish() {
 		  bringup: {verdict: $bringup, reason: $bringupReason, steps: $steps[0]},
 		  spikeTs2021: {verdict: $spike, evidence: "spike-ts2021/"},
 		  scenarios: $scenarios[0],
-		  securityChecks: {source: ".agent-team/findings/security/review-6.4.md; threat-model.md section 8.5 (SEC-10..SEC-13); review-lifecycle.md R-01/R-02 (SEC-10b, SEC-11b)", ids: ($scenarios[0] | map(select(.id | startswith("SEC-"))) | map(.id))},
+		  securityChecks: {source: ".agent-team/findings/security/review-6.4.md; threat-model.md section 8.5 (SEC-10..SEC-13); review-lifecycle.md R-01/R-02 (SEC-14, SEC-15); rereview-lifecycle.md RR-01/RR-06 (SEC-15)", ids: ($scenarios[0] | map(select(.id | startswith("SEC-"))) | map(.id))},
 		  lifecycle: {source: ".kbd-orchestrator/phases/tenant-lifecycle-hardening/plan.md Contract binding; threat-model.md section 8.5 (LC-8, LC-9)",
 		              ids: ($scenarios[0] | map(select(.id | startswith("LC-") or startswith("REG-"))) | map(.id))},
 		  restores: $restores,
@@ -604,11 +606,11 @@ lc_create_b
 run_scenario LC-4 "Suspend denies, resume restores" lc4
 run_scenario LC-5 "Per-tenant upgrade rolls forward" lc5
 run_scenario SEC-12 "A non-allowlisted image override is refused (L14)" sec12
-run_scenario SEC-10b "A forged foreign-looking database stamp does not wedge the purge (R-01)" sec10b
+run_scenario SEC-14 "A forged foreign-looking database stamp does not wedge the purge (R-01)" sec10b
 run_scenario LC-6 "Purge with Postgres unreachable never half-releases" lc6
 run_scenario LC-7 "Leader loss mid-purge releases exactly once" lc7
 run_scenario LC-8 "A malformed quarantine key holds the purge at the release step (L7)" lc8
 run_scenario SEC-13 "The purge does not delete a namespace without the guard binding (L2)" sec13
-run_scenario SEC-11b "A peer tenant's tampered database does not wedge the purge (R-02)" sec11b
+run_scenario SEC-15 "A peer tenant's tampered database does not wedge the purge (R-02, RR-01)" sec11b
 run_scenario REG-1 "Previous scenarios still pass" reg1
 exit 0

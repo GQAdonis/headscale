@@ -77,6 +77,7 @@ func TestDrop_OwnedObjectsDroppedInOrder(t *testing.T) {
 	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
 
 	require.Equal(t, []string{
+		"RESET ROLE", "WHOAMI?",
 		"SET", "LOCK", "DB?", "ROLE?",
 		"TERMINATE", "DROP DATABASE",
 		"ALTER ROLE", "TERMINATE", "DEPS?", "DROP OWNED", "DROP ROLE",
@@ -311,12 +312,48 @@ type markedConn struct {
 	*fakeConn
 
 	database string
+	// roleReset records SET ROLE NONE on this connection.
+	roleReset bool
 }
 
 func (m *markedConn) Close(context.Context) error {
 	m.stmts = append(m.stmts, "CLOSE "+m.database)
 
 	return nil
+}
+
+// Exec models a role default on the database (fakeConn.defaultRoleDBs):
+// until SET ROLE NONE, DROP OWNED runs as the database owner and is
+// denied.
+func (m *markedConn) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	tag, err := m.fakeConn.Exec(ctx, sql, args...)
+
+	switch {
+	case sql == resetRoleSQL:
+		m.roleReset = true
+	case strings.HasPrefix(sql, "DROP OWNED") && m.runsAsOwner():
+		return pgconn.CommandTag{}, &pgconn.PgError{Code: "42501", Message: "permission denied to drop objects"}
+	}
+
+	return tag, err
+}
+
+// QueryRow answers the session identity check for this connection.
+func (m *markedConn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if sql != sessionIdentitySQL {
+		return m.fakeConn.QueryRow(ctx, sql, args...)
+	}
+
+	m.stmts = append(m.stmts, sql)
+	matches := !m.runsAsOwner() && !slices.Contains(m.stuckIdentityDBs, m.database)
+
+	return fakeRow{vals: []any{matches}}
+}
+
+// runsAsOwner reports whether the session still has the database's role
+// default as its current_user.
+func (m *markedConn) runsAsOwner() bool {
+	return slices.Contains(m.defaultRoleDBs, m.database) && !m.roleReset
 }
 
 // Threat model L4: before DROP ROLE, every other database in which the
@@ -338,11 +375,12 @@ func TestDrop_RevokesRoleDependenciesInEveryDatabase(t *testing.T) {
 	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
 
 	require.Equal(t, []string{
+		"RESET ROLE", "WHOAMI?",
 		"SET", "LOCK", "DB?", "ROLE?",
 		"TERMINATE", "DROP DATABASE",
 		"ALTER ROLE", "TERMINATE", "DEPS?",
-		"CONNECT", "DROP OWNED", "CLOSE",
-		"CONNECT", "DROP OWNED", "CLOSE",
+		"CONNECT", "RESET ROLE", "WHOAMI?", "DROP OWNED", "CLOSE",
+		"CONNECT", "RESET ROLE", "WHOAMI?", "DROP OWNED", "CLOSE",
 		"DROP OWNED", "DROP ROLE",
 		"UNLOCK",
 	}, dropKinds(fc.stmts))
@@ -425,7 +463,7 @@ func TestDrop_LockTimeoutIsError(t *testing.T) {
 			res, err := p.Drop(ctx, "hs_gamma", testOwnerUID)
 			require.ErrorIs(t, err, ErrCapacityLockBusy)
 			require.Equal(t, DropResult{}, res)
-			require.Equal(t, []string{"SET", "LOCK"}, dropKinds(fc.stmts), "nothing after the failed lock")
+			require.Equal(t, []string{"RESET ROLE", "WHOAMI?", "SET", "LOCK"}, dropKinds(fc.stmts), "nothing after the failed lock")
 			require.True(t, fc.dbExists)
 			require.True(t, fc.roleExists)
 
@@ -495,14 +533,19 @@ func TestDrop_ClosedDependentDatabaseOpenedAndRestored(t *testing.T) {
 
 	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
 	require.NoError(t, err)
-	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true, ReconnectedDatabases: []string{"hs_bravo"}}, res)
+	require.Equal(t, DropResult{
+		DatabaseDropped:   true,
+		RoleDropped:       true,
+		ReopenedDatabases: []ReopenedDatabase{{Name: "hs_bravo", Restored: true}},
+	}, res)
 
 	require.Equal(t, []string{
+		"RESET ROLE", "WHOAMI?",
 		"SET", "LOCK", "DB?", "ROLE?",
 		"TERMINATE", "DROP DATABASE",
 		"ALTER ROLE", "TERMINATE", "DEPS?",
-		"ALTER DATABASE", "CONNECT", "DROP OWNED", "CLOSE", "ALTER DATABASE",
-		"CONNECT", "DROP OWNED", "CLOSE",
+		"ALTER DATABASE", "CONNECT", "RESET ROLE", "WHOAMI?", "DROP OWNED", "CLOSE", "ALTER DATABASE",
+		"CONNECT", "RESET ROLE", "WHOAMI?", "DROP OWNED", "CLOSE",
 		"DROP OWNED", "DROP ROLE",
 		"UNLOCK",
 	}, dropKinds(fc.stmts))
@@ -553,7 +596,7 @@ func TestDrop_ClosedDependentDatabaseRestoredOnFailure(t *testing.T) {
 	res, err := p.Drop(ctx, "hs_gamma", testOwnerUID)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `"hs_bravo"`)
-	require.Equal(t, []string{"hs_bravo"}, res.ReconnectedDatabases)
+	require.Equal(t, []ReopenedDatabase{{Name: "hs_bravo", Restored: true}}, res.ReopenedDatabases)
 	require.False(t, res.RoleDropped)
 	require.True(t, fc.roleExists)
 	require.True(t, fc.executed(`ALTER DATABASE "hs_bravo" ALLOW_CONNECTIONS false`), "restored despite the failure")
@@ -576,6 +619,98 @@ func TestDrop_ClosedDependentDatabaseRestoreFailureReported(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `restore ALLOW_CONNECTIONS false on database "hs_bravo"`)
 	require.False(t, res.RoleDropped, "the role is not dropped while a database may be left open")
+	require.Equal(t, []ReopenedDatabase{{Name: "hs_bravo", Restored: false}}, res.ReopenedDatabases,
+		"a failed restore is reported per database (security review RR-03)")
+}
+
+// Security review RR-03: with two closed dependent databases, each restore
+// outcome is reported for its own database: the first was closed again,
+// the second was left open.
+func TestDrop_ReopenedDatabasesReportRestorePerDatabase(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dependentDBs = []string{"hs_bravo", "hs_delta"}
+	fc.closedDBs = []string{"hs_bravo", "hs_delta"}
+	fc.execErrs = map[string]error{`ALTER DATABASE "hs_delta" ALLOW_CONNECTIONS false`: errors.New("injected")}
+
+	var dials []dbDial
+
+	p := newTestProvisioner(t, nil)
+	p.dial = recordingDialer(fc, p.admin.DBName, &dials)
+
+	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+	require.ErrorContains(t, err, `restore ALLOW_CONNECTIONS false on database "hs_delta"`)
+	require.Equal(t, []ReopenedDatabase{
+		{Name: "hs_bravo", Restored: true},
+		{Name: "hs_delta", Restored: false},
+	}, res.ReopenedDatabases)
+	require.False(t, res.RoleDropped)
+	require.True(t, fc.roleExists)
+}
+
+// Security review RR-01: a database owner can ALTER DATABASE ... SET role
+// to its own role, which the admin (a member of every role) assumes at
+// session start; DROP OWNED would then be denied. Each admin session runs
+// SET ROLE NONE and checks current_user = session_user before DROP OWNED,
+// so the purge still succeeds.
+func TestDrop_DatabaseRoleDefaultResetBeforeDropOwned(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dependentDBs = []string{"hs_bravo"}
+	fc.defaultRoleDBs = []string{"hs_bravo"}
+
+	var dials []dbDial
+
+	p := newTestProvisioner(t, nil)
+	p.dial = recordingDialer(fc, p.admin.DBName, &dials)
+
+	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+
+	kinds := dropKinds(fc.stmts)
+	connect := slices.Index(kinds, "CONNECT")
+	require.GreaterOrEqual(t, connect, 0, kinds)
+	require.Equal(t, []string{"CONNECT", "RESET ROLE", "WHOAMI?", "DROP OWNED", "CLOSE"}, kinds[connect:connect+5],
+		"the role is reset and checked before DROP OWNED in the dependent database")
+	require.Equal(t, []string{"RESET ROLE", "WHOAMI?"}, kinds[:2], "and first on the maintenance connection")
+	require.True(t, fc.executed(resetRoleSQL))
+}
+
+// Security review RR-01: when current_user still differs from
+// session_user after SET ROLE NONE, Drop fails with ErrAdminIdentityChanged
+// naming the database; nothing is dropped there and the role is kept.
+func TestDrop_SessionIdentityAssertionFails(t *testing.T) {
+	t.Run("dependent database", func(t *testing.T) {
+		fc := ownedFakeConn()
+		fc.dependentDBs = []string{"hs_bravo"}
+		fc.stuckIdentityDBs = []string{"hs_bravo"}
+
+		var dials []dbDial
+
+		p := newTestProvisioner(t, nil)
+		p.dial = recordingDialer(fc, p.admin.DBName, &dials)
+
+		res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+		require.ErrorIs(t, err, ErrAdminIdentityChanged)
+		require.Contains(t, err.Error(), `"hs_bravo"`)
+		require.Equal(t, DropResult{DatabaseDropped: true}, res)
+		require.True(t, fc.roleExists)
+		require.Zero(t, countKind(fc.execs, `DROP OWNED BY "hs_gamma"`), "no DROP OWNED runs: %v", fc.stmts)
+		require.Equal(t, "UNLOCK", stmtKind(fc.stmts[len(fc.stmts)-1]))
+	})
+
+	t.Run("maintenance database", func(t *testing.T) {
+		fc := ownedFakeConn()
+		fc.adminIdentityStuck = true
+		p := newTestProvisioner(t, fc.dialer())
+
+		res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+		require.ErrorIs(t, err, ErrAdminIdentityChanged)
+		require.Contains(t, err.Error(), `"`+p.admin.DBName+`"`)
+		require.Equal(t, DropResult{}, res)
+		require.Equal(t, []string{"RESET ROLE", "WHOAMI?"}, dropKinds(fc.stmts), "nothing runs, not even the lock")
+		require.True(t, fc.dbExists)
+		require.True(t, fc.roleExists)
+	})
 }
 
 // template0 is never opened for connections.

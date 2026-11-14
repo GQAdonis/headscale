@@ -24,6 +24,7 @@ import (
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/naming"
+	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
@@ -61,6 +62,11 @@ const (
 	// connections held a grant to the tenant role; the purge opened it to
 	// revoke the grant and closed it again (security review R-02).
 	eventReasonDependentDatabaseReopened = "DependentDatabaseReopened"
+	// eventReasonDependentDatabaseLeftOpen: as DependentDatabaseReopened,
+	// but closing it again failed, so it now accepts connections until an
+	// admin runs ALTER DATABASE ... ALLOW_CONNECTIONS false (security
+	// review RR-03).
+	eventReasonDependentDatabaseLeftOpen = "DependentDatabaseLeftOpen"
 )
 
 // skippedNotOwned prefixes every note about an object the purge left in
@@ -448,7 +454,7 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 
 	result, err := factory(admin, r.dbConnectionLimit()).Drop(ctx, ids.DatabaseName, string(tenant.UID))
 
-	r.recordReopenedDatabases(ctx, tenant, ids.DatabaseName, result.ReconnectedDatabases)
+	r.recordReopenedDatabases(ctx, tenant, ids.DatabaseName, result.ReopenedDatabases)
 
 	if err != nil {
 		// Any error (Postgres unreachable, ErrCapacityLockBusy, a grant in
@@ -489,23 +495,47 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 		"databaseDropped", result.DatabaseDropped, "roleDropped", result.RoleDropped,
 		"databaseSkippedNotOwned", result.DatabaseSkippedNotOwned, "roleSkippedNotOwned", result.RoleSkippedNotOwned,
 		"databaseAttributedByRole", result.DatabaseAttributedByRole, "databaseStampForged", result.DatabaseStampForged,
-		"reconnectedDatabases", result.ReconnectedDatabases)
+		"reopenedDatabases", result.ReopenedDatabases)
 
 	return notes, nil
 }
 
 // recordReopenedDatabases records, in a Warning event, each database that
-// refused connections and that Drop opened to revoke a grant to role, then
-// closed again (security review R-02). Another tenant owns such a
-// database; refusing connections after granting to this tenant's role is
-// how it would block the purge. It is recorded whether or not Drop then
-// succeeded.
-func (r *TenantReconciler) recordReopenedDatabases(ctx context.Context, tenant *tenancyv1alpha1.Tenant, role string, databases []string) {
+// refused connections and that Drop opened to revoke a grant to role
+// (security review R-02). Another tenant owns such a database; refusing
+// connections after granting to this tenant's role is how it would block
+// the purge. The event is worded from the restore outcome Drop reports
+// (security review RR-03): DependentDatabaseReopened when the database
+// refuses connections again, DependentDatabaseLeftOpen, naming the manual
+// fix, when it was left accepting them. It is recorded whether or not Drop
+// then succeeded.
+func (r *TenantReconciler) recordReopenedDatabases(
+	ctx context.Context,
+	tenant *tenancyv1alpha1.Tenant,
+	role string,
+	databases []pgprovision.ReopenedDatabase,
+) {
 	for _, database := range databases {
-		r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDependentDatabaseReopened,
-			fmt.Sprintf("database %s refused connections but held a grant to role %s; it was opened to connections as the "+
-				"Postgres admin, the grant was revoked, and it was set to refuse connections again", database, role))
+		if database.Restored {
+			r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDependentDatabaseReopened,
+				fmt.Sprintf("database %s refused connections but held a grant to role %s; it was opened to connections as "+
+					"the Postgres admin to revoke the grant, and it was set to refuse connections again", database.Name, role))
+
+			continue
+		}
+
+		r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDependentDatabaseLeftOpen,
+			fmt.Sprintf("database %s refused connections but held a grant to role %s; it was opened to connections as "+
+				"the Postgres admin to revoke the grant, and setting it to refuse connections again failed, so it now "+
+				"accepts connections: as the Postgres admin, run ALTER DATABASE %s ALLOW_CONNECTIONS false",
+				database.Name, role, quoteIdentifier(database.Name)))
 	}
+}
+
+// quoteIdentifier quotes name as a Postgres identifier for a command shown
+// to an operator.
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // purgeNamespace is step 2: it deletes tenant-<name> and reports gone only

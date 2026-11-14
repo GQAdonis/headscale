@@ -14,10 +14,10 @@
 # sc8-1..sc8-5 together so their grace periods overlap; LC-9, LC-2, SEC-10,
 # SEC-11 as those purges complete; LC-3 (delta, against the ledger read
 # just before); lc_create_b (epsilon, zeta, kappa, sec13, sec10b start
-# converging); LC-4, LC-5, SEC-12; SEC-10b (lib/purge_tamper.sh); then the
+# converging); LC-4, LC-5, SEC-12; SEC-14 (lib/purge_tamper.sh); then the
 # scenarios that weaken shared state one at a time with nothing else in a
 # purge: LC-6 (operator->Postgres egress), LC-7 (leader kill), LC-8
-# (malformed ledger key), SEC-13 (namespace guard binding removed), SEC-11b
+# (malformed ledger key), SEC-13 (namespace guard binding removed), SEC-15
 # (hs_bravo tampered; lib/purge_tamper.sh); REG-1 last.
 
 LEDGER_NS=controlplane-system
@@ -893,7 +893,7 @@ lc3() {
 	wait_tenant_ready delta 900 || observe LC-3 "delta Ready" "delta not Ready within 900s: $(condition_reason delta Ready)"
 }
 
-# lc_create_b: the tenants of LC-6, LC-7, LC-8, SEC-13 and SEC-10b start
+# lc_create_b: the tenants of LC-6, LC-7, LC-8, SEC-13 and SEC-14 start
 # converging while LC-4, LC-5 and SEC-12 run. Created after delta holds its
 # prefixes, so they do not race LC-3's slot, and after the first deletion
 # group purged (capacity rule: 8 tenant roles with alpha, bravo and delta).

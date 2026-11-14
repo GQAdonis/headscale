@@ -122,6 +122,17 @@ type fakeConn struct {
 	// closedDBs are the dependentDBs that refuse connections
 	// (datallowconn false).
 	closedDBs []string
+	// adminIdentityStuck makes the maintenance database's session report
+	// current_user <> session_user even after SET ROLE NONE.
+	adminIdentityStuck bool
+	// defaultRoleDBs are dependentDBs whose owner ran ALTER DATABASE ...
+	// SET role: a session there runs as that role, and DROP OWNED is
+	// denied, until SET ROLE NONE (security review RR-01). Modelled by
+	// markedConn.
+	defaultRoleDBs []string
+	// stuckIdentityDBs are dependentDBs whose sessions report current_user
+	// <> session_user even after SET ROLE NONE. Modelled by markedConn.
+	stuckIdentityDBs []string
 
 	execs []string
 	args  [][]any
@@ -205,6 +216,8 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	f.stmts = append(f.stmts, sql)
 
 	switch {
+	case sql == sessionIdentitySQL:
+		return fakeRow{vals: []any{!f.adminIdentityStuck}}
 	case sql == terminateDatabaseSessionsSQL:
 		n := f.dbSessions
 		f.dbSessions = 0
@@ -502,6 +515,10 @@ func stmtKind(sql string) string {
 		return "LOCK"
 	case sql == sessionUnlockSQL:
 		return "UNLOCK"
+	case sql == resetRoleSQL:
+		return "RESET ROLE"
+	case sql == sessionIdentitySQL:
+		return "WHOAMI?"
 	case sql == terminateDatabaseSessionsSQL, sql == terminateRoleSessionsSQL:
 		return "TERMINATE"
 	case strings.Contains(sql, "pg_shdepend"):

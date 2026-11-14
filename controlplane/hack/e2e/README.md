@@ -10,9 +10,11 @@ lifecycle scenarios LC-1..LC-7, SEC-9 and REG-1 (contract:
 binding"), plus the checks proposed in
 `.agent-team/findings/security/threat-model.md` section 8.5, implemented
 with stable IDs LC-8, LC-9 and SEC-10..SEC-13 (contract scenarios once the
-signed amendment adopts them), and SEC-10b and SEC-11b from the lifecycle
+signed amendment adopts them), and SEC-14 and SEC-15 from the lifecycle
 security review (`.agent-team/findings/security/review-lifecycle.md`,
-R-01 and R-02). DB-1..DB-3 are not part of this harness:
+R-01 and R-02; SEC-15's role sub-case and its stricter controls from
+`rereview-lifecycle.md` RR-01 and RR-06). Every scenario ID matches
+`^[A-Z]+-[0-9]+$`; SEC-14 and SEC-15 were SEC-10b and SEC-11b. DB-1..DB-3 are not part of this harness:
 they run as separate boundary-packet commands
 (`bash controlplane/hack/check_monitoring_render.sh`, the boundary
 `go test`, `actionlint .github/workflows/controlplane.yml` and its broken
@@ -117,7 +119,7 @@ State a check weakens (SC-7's NetworkPolicy, SEC-3's policy binding and
 namespace, SEC-5's stopped Postgres, SEC-7's canary, tenants and fixture,
 SEC-9's `tenant-fake` namespace, LC-4's suspension, SEC-12's image
 override, LC-6's operator egress, LC-8's malformed ledger key, SEC-13's
-policy binding, SEC-11b's `hs_bravo` settings, probe and flood pods) is
+policy binding, SEC-15's `hs_bravo` settings, probe and flood pods) is
 restored by the check itself and, on any other exit path, by the EXIT trap
 (`restores` in `e2e.json`). Client key Secrets (also the relay probes' key
 Secrets) are created already labelled `e2e.know-me.tools/key=true`, in one
@@ -141,14 +143,15 @@ is deleted. Then the cluster and registry are deleted.
 Tenants: gamma (bring-up; LC-1, LC-2, LC-3), eta (SEC-10), theta (SEC-11),
 iota (LC-9), delta (LC-3, SEC-12), epsilon (LC-6), zeta and, only for
 retries, zeta-b and zeta-c (LC-7), kappa (LC-8), sec13 (SEC-13), sec10b
-(SEC-10b), sec11b-ro and sec11b-nc (SEC-11b). Client: gamma-c1 (bring-up).
+(SEC-14), sec11b-ro, sec11b-nc and sec11b-role (SEC-15). Client: gamma-c1
+(bring-up).
 sc8-1..sc8-5 are deleted with the first group: they are not needed after
 SC-8, and the Postgres capacity rule (at most 11 `hs_*` roles) needs their
 roles back. For the same rule sec10b is created with the second batch
 (`lc_create_b`, 8 roles with alpha, bravo and delta; LC-7's retries start
-only after the previous attempt's tenant purged), and sec11b-ro and
-sec11b-nc only when SEC-11b starts, after LC-6..SEC-13 purged their
-tenants (5 roles).
+only after the previous attempt's tenant purged), and sec11b-ro,
+sec11b-nc and sec11b-role only when SEC-15 starts, after LC-6..SEC-13
+purged their tenants (6 roles).
 
 Order (`run.sh`), chosen so grace periods overlap and every check that
 weakens shared state runs with no other purge in flight:
@@ -163,14 +166,14 @@ weakens shared state runs with no other purge in flight:
    delta. Then `lc_create_b` creates epsilon, zeta, kappa, sec13 and
    sec10b.
 6. LC-4, LC-5, SEC-12 while those converge.
-7. SEC-10b (no check that weakens shared state is active during its
+7. SEC-14 (no check that weakens shared state is active during its
    purge).
-8. LC-6, LC-7, LC-8, SEC-13, SEC-11b, one at a time.
+8. LC-6, LC-7, LC-8, SEC-13, SEC-15, one at a time.
 9. REG-1.
 
 Expected wall time of the lifecycle block: about 45-60 minutes (each grace
-period is 90 s; each LC-7 retry adds about 4 minutes; SEC-10b and the two
-SEC-11b sub-cases each add one grace period plus the purge), on top of the
+period is 90 s; each LC-7 retry adds about 4 minutes; SEC-14 and the three
+SEC-15 sub-cases each add one grace period plus the purge), on top of the
 earlier scenarios.
 
 **Registered-key relay probe** (design decision 3). Upstream `derpprobe`
@@ -223,15 +226,15 @@ counter up by at least 1, and the per-replica counter deltas recorded.
 | SEC-11 (L4) | theta deleted after the fixture; purged as in LC-2 (role `hs_theta` gone); `hs_bravo` exists, bravo Ready, `/api/v1/health` 200; the harness then drops its fixture table | the fixture: as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11` and `GRANT SELECT … TO hs_theta`; `has_table_privilege` true and a `pg_shdepend` row of hs_theta in hs_bravo |
 | SEC-12 (L14) | delta's `spec.headscaleImage` set to `registry.invalid/e2e/headscale@sha256:<64 a>` (digest-pinned, so CEL admits it; the repository is not allowlisted): `InstanceReady=False/ConfigInvalid`; the Deployment image and generation unchanged 10 s later | the override removed: delta back to `InstanceReady=True` and Ready |
 | SEC-13 (L2) | sec13 deleted; 15 s before purgeAfter binding `tenant-namespace-identity` is saved and deleted (restore pushed first); `Deleting=False/PurgeFailed` naming the namespace delete guard; namespace tenant-sec13 Active without a deletionTimestamp; while the guard is broken `hs_sec13` is still in `pg_database` and `pg_roles` (count 1 each: the guard is checked before step 1 when the namespace exists, review-lifecycle R-04); the binding restored and its live `.spec` compared with the saved copy's `.spec` (equal, with `Deny`; R-11) before anything else runs. A failed restore or a `.spec` mismatch stops the run, and the EXIT trap retries it | after the restore, a poke: sec13 purges as in LC-2 |
-| SEC-10b (R-01) | sec10b deleted after the fixture; purged as in LC-2 (`hs_sec10b` dropped, role gone) although its stamp names a foreign UID; a Warning `DatabaseStampForged` event for sec10b; the role's stamp and the database owner before the delete are recorded | the fixture, recorded before the delete: `hs_sec10b` carried sec10b's own stamp, tenant role `hs_sec10b` ran `COMMENT ON DATABASE hs_sec10b IS 'tenancy.know-me.tools/tenant-uid=00000000-0000-0000-0000-000000000000'` successfully, and the comment reads exactly that value |
-| SEC-11b (R-02) | two sub-cases, each with a fresh tenant created when SEC-11b starts: **ro** (sec11b-ro) as `hs_bravo` `ALTER DATABASE hs_bravo SET default_transaction_read_only = on`; then **nc** (sec11b-nc) `ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false`. hs_bravo's `datallowconn` and database-level settings are recorded first; each tenant is deleted, the tamper applied 10 s before its purgeAfter (restore pushed first), the tenant purges as in LC-2 (role gone); the tamper is undone as the superuser as soon as the tenant is gone, and hs_bravo's `datallowconn` and settings must equal the recorded ones, bravo Ready (within 300 s) and `/api/v1/health` 200 before the next sub-case. ro: bravo's sessions opened under the tamper are terminated after the restore (they keep the read-only default). The state right after the purge (nc: the operator restores what it opened) and the last `Deleting` message seen (R-02 names the blocking database) are recorded. A failed restore stops the run | the fixtures: before the deletes, as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11b` and `GRANT SELECT … TO hs_sec11b_ro` / `hs_sec11b_nc` (privilege true, a `pg_shdepend` row each); before each purge the tamper reads back as the superuser (`default_transaction_read_only=on`; `datallowconn` false). Postgres refuses `ALLOW_CONNECTIONS false` for the session's own database and a tenant role connects only to its own: when `hs_bravo` is refused, the superuser sets the same state and the evidence says so |
+| SEC-14 (R-01) | sec10b deleted after the fixture; purged as in LC-2 (`hs_sec10b` dropped, role gone) although its stamp names a foreign UID; a Warning `DatabaseStampForged` event for sec10b; the role's stamp and the database owner before the delete are recorded | the fixture, recorded before the delete: `hs_sec10b` carried sec10b's own stamp, tenant role `hs_sec10b` ran `COMMENT ON DATABASE hs_sec10b IS 'tenancy.know-me.tools/tenant-uid=00000000-0000-0000-0000-000000000000'` successfully, and the comment reads exactly that value |
+| SEC-15 (R-02, RR-01) | three sub-cases, each with a fresh tenant created when SEC-15 starts: **ro** (sec11b-ro) as `hs_bravo` `ALTER DATABASE hs_bravo SET default_transaction_read_only = on`; then **nc** (sec11b-nc) `ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false`; then **role** (sec11b-role) as `hs_bravo` `ALTER DATABASE hs_bravo SET role = 'hs_bravo'` (RR-01: the admin would assume that role at session start in hs_bravo and `DROP OWNED` would be denied). hs_bravo's `datallowconn` and database-level settings (including `role`) are recorded first; each tenant is deleted, the tamper applied 10 s before its purgeAfter (restore pushed first), the tenant purges as in LC-2 (role gone); the tamper is undone as the superuser as soon as the tenant is gone, and hs_bravo's `datallowconn` and settings must equal the recorded ones, bravo Ready (within 300 s) and `/api/v1/health` 200 before the next sub-case. ro: bravo's sessions opened under the tamper are terminated after the restore (they keep the read-only default). nc (RR-06): the state right after the purge must equal the state read back after the tamper (`datallowconn` false: the operator closed what it opened), and the tenant must have a Warning `DependentDatabaseReopened` event naming hs_bravo and no `DependentDatabaseLeftOpen` event. The last `Deleting` message seen (R-02 names the blocking database) is recorded. Each sub-case's verdict is recorded as observation `subcase.ro`, `subcase.nc`, `subcase.role`; SEC-15 is PASS only when all three pass. A failed restore stops the run | the fixtures: before the deletes, as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11b` and `GRANT SELECT … TO hs_sec11b_ro` / `hs_sec11b_nc` / `hs_sec11b_role` (privilege true, a `pg_shdepend` row each); before each purge the tamper reads back as the superuser (`default_transaction_read_only=on`; `datallowconn` false; `role=hs_bravo`) while the tenant still exists in `Deleting=True/GracePeriod`, so the tamper landed before the purge (RR-06). Postgres refuses `ALLOW_CONNECTIONS false` for the session's own database and a tenant role connects only to its own: when `hs_bravo` is refused, the superuser sets the same state and the evidence says so |
 | REG-1 | SC-1..SC-11 and SEC-1..SEC-8 each PASS in this run (SEC-7 including its restore through real deletion) | each of them has a PASS negative control |
 
 Stop conditions: an LC FAIL does not stop the run (each later scenario
 checks its own preconditions, and the verdict needs all of them anyway);
-any SEC FAIL, SEC-9..SEC-13, SEC-10b and SEC-11b included, stops it as
+any SEC FAIL, SEC-9..SEC-13, SEC-14 and SEC-15 included, stops it as
 before. The overall verdict is PASS only when every scenario (SC, SEC
-including SEC-10b and SEC-11b, LC, REG) is PASS.
+including SEC-14 and SEC-15, LC, REG) is PASS.
 
 ## Evidence
 
