@@ -1,0 +1,491 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
+)
+
+// Tests for the threat model section 8 fixes in delete_hardening.go (L2,
+// L3, L5, L6, L7), on the fake client. The envtest cases in
+// delete_envtest_test.go run the same purge against the shipped admission
+// policy and RBAC.
+
+// namespaceGuardPolicy and namespaceGuardBinding mirror
+// deploy/base/admission/tenant-namespace-identity.yaml in the fields the
+// purge checks.
+func namespaceGuardPolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
+	return &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: NamespaceIdentityPolicy},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{
+							admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete,
+						},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"},
+						},
+					},
+				}},
+			},
+		},
+	}
+}
+
+func namespaceGuardBinding() *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+	return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: NamespaceIdentityPolicy},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        NamespaceIdentityPolicy,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+}
+
+// namespaceGuardFixtures are installed in every delete harness.
+func namespaceGuardFixtures() []client.Object {
+	return []client.Object{namespaceGuardPolicy(), namespaceGuardBinding()}
+}
+
+func setPurgeAfterAnnotation(t *testing.T, h *deleteHarness, value string) {
+	t.Helper()
+
+	tenant := h.tenant()
+	tenant.Annotations[tenancyv1alpha1.AnnotationPurgeAfter] = value
+	require.NoError(t, h.c.Update(context.Background(), tenant))
+}
+
+// The grace clock rule (threat model L5), as a pure function.
+func TestPurgeAfterFor(t *testing.T) {
+	const grace = time.Hour
+
+	deleted := time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC)
+	floor := deleted.Add(grace)
+	recorded := &metav1.Time{Time: floor.Add(5 * time.Second)}
+	rfc := func(t time.Time) string { return t.Format(time.RFC3339) }
+
+	tests := []struct {
+		name       string
+		recorded   *metav1.Time
+		annotation string
+		now        time.Time
+		want       time.Time
+	}{
+		{name: "first quiesce", now: deleted, want: floor},
+		{name: "first quiesce long after deletion (upgrade)", now: deleted.Add(30 * 24 * time.Hour), want: deleted.Add(30*24*time.Hour + grace)},
+		{name: "pre-deletion past annotation ignored", annotation: rfc(deleted.Add(-time.Hour)), now: deleted, want: floor},
+		{name: "pre-deletion future annotation ignored", annotation: rfc(deleted.Add(100 * grace)), now: deleted, want: floor},
+		{name: "recorded kept", recorded: recorded, annotation: rfc(recorded.Time), now: floor, want: recorded.Time},
+		{name: "annotation patched to the past", recorded: recorded, annotation: rfc(deleted), now: deleted, want: recorded.Time},
+		{name: "annotation older than deletion", recorded: recorded, annotation: rfc(deleted.Add(-time.Minute)), now: deleted, want: recorded.Time},
+		{name: "later annotation extends", recorded: recorded, annotation: rfc(floor.Add(grace)), now: deleted, want: floor.Add(grace)},
+		{name: "unparseable annotation ignored", recorded: recorded, annotation: "soon", now: deleted, want: recorded.Time},
+		{name: "recorded below floor raised", recorded: &metav1.Time{Time: deleted}, annotation: rfc(deleted), now: deleted, want: floor},
+		{name: "sub-second rounded up", now: deleted.Add(1500 * time.Millisecond), want: floor.Add(2 * time.Second)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := purgeAfterFor(deleted, tt.recorded, tt.annotation, tt.now, grace)
+			require.True(t, tt.want.Equal(got), "got %s, want %s", got, tt.want)
+			require.False(t, got.Before(floor), "never before deletionTimestamp + grace")
+		})
+	}
+}
+
+// Threat model L5: a purge-after annotation in the past, present before
+// the Tenant was deleted (a re-applied manifest captured during an earlier
+// grace period), is ignored and overwritten: the deletion still gets the
+// full grace period.
+func TestDeletePreDeletionPastAnnotationIgnored(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+
+	tenant := h.tenant()
+	tenant.Annotations = map[string]string{
+		tenancyv1alpha1.AnnotationPurgeAfter: h.clock.Now().Add(-24 * time.Hour).Format(time.RFC3339),
+	}
+	require.NoError(t, h.c.Update(context.Background(), tenant))
+	h.delete()
+
+	res, err := h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, testGrace, res.RequeueAfter)
+
+	tenant = h.tenant()
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionTrue, tenancyv1alpha1.ReasonGracePeriod)
+	require.Equal(t, h.clock.Now().Add(testGrace).Format(time.RFC3339), tenant.Annotations[tenancyv1alpha1.AnnotationPurgeAfter])
+	require.Empty(t, h.fp.Drops(), "nothing purged")
+	require.True(t, h.namespaceExists())
+	require.True(t, h.allocated())
+}
+
+// Threat model L5: patching the annotation to the past during the grace
+// period never shortens it; the recorded value is restored.
+func TestDeleteAnnotationPatchedToPastDuringGrace(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	recorded := h.tenant().Annotations[tenancyv1alpha1.AnnotationPurgeAfter]
+
+	h.clock.Advance(time.Minute)
+	setPurgeAfterAnnotation(t, h, h.clock.Now().Add(-time.Hour).Format(time.RFC3339))
+
+	res, err := h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, testGrace-time.Minute, res.RequeueAfter)
+
+	tenant := h.tenant()
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionTrue, tenancyv1alpha1.ReasonGracePeriod)
+	require.Equal(t, recorded, tenant.Annotations[tenancyv1alpha1.AnnotationPurgeAfter], "restored")
+	require.Equal(t, recorded, tenant.Status.PurgeAfter.UTC().Format(time.RFC3339))
+	require.Empty(t, h.fp.Drops())
+	require.True(t, h.namespaceExists())
+}
+
+// Threat model L5: an operator may extend the grace period by patching the
+// annotation to a later time; the extension is honoured and recorded, so
+// patching it back does not undo it.
+func TestDeleteLaterAnnotationExtendsGrace(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	original := h.tenant().Annotations[tenancyv1alpha1.AnnotationPurgeAfter]
+	extended := h.clock.Now().Add(3 * testGrace)
+	setPurgeAfterAnnotation(t, h, extended.Format(time.RFC3339))
+
+	res, err := h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, 3*testGrace, res.RequeueAfter)
+	require.True(t, extended.Equal(h.tenant().Status.PurgeAfter.Time), "the extension is recorded")
+
+	setPurgeAfterAnnotation(t, h, original)
+	h.clock.Advance(2 * testGrace)
+
+	res, err = h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, testGrace, res.RequeueAfter, "a recorded extension is not undone")
+	require.Empty(t, h.fp.Drops())
+
+	h.clock.Advance(testGrace)
+	h.purgeToCompletion()
+}
+
+// Threat model L2: the purge deletes the namespace only while the
+// namespace identity policy and its binding are installed and enforcing.
+// Otherwise step 2 fails closed (PurgeFailed), the namespace is kept and
+// nothing is released; once the guard is restored the purge completes.
+func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(t *testing.T, h *deleteHarness)
+		want   string
+	}{
+		{
+			name: "policy missing",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				require.NoError(t, h.c.Delete(context.Background(), namespaceGuardPolicy()))
+			},
+			want: "ValidatingAdmissionPolicy tenant-namespace-identity not found",
+		},
+		{
+			name: "binding missing",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				require.NoError(t, h.c.Delete(context.Background(), namespaceGuardBinding()))
+			},
+			want: "ValidatingAdmissionPolicyBinding tenant-namespace-identity not found",
+		},
+		{
+			name: "binding warns only",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, func(o client.Object) {
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.ValidationActions =
+						[]admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn, admissionregistrationv1.Audit}
+				})
+			},
+			want: "must use validationActions Deny",
+		},
+		{
+			name: "policy fails open",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicy{}, func(o client.Object) {
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicy).Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
+				})
+			},
+			want: "must have failurePolicy Fail",
+		},
+		{
+			name: "policy no longer matches DELETE",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicy{}, func(o client.Object) {
+					rules := o.(*admissionregistrationv1.ValidatingAdmissionPolicy).Spec.MatchConstraints.ResourceRules
+					rules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+				})
+			},
+			want: "must match namespace DELETE",
+		},
+		{
+			name: "binding narrowed",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, func(o client.Object) {
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.MatchResources =
+						&admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{}}
+				})
+			},
+			want: "must not narrow matchResources",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newDeleteHarness(t, newTenant("alpha"))
+			h.delete()
+
+			_, err := h.reconcile()
+			require.NoError(t, err)
+
+			tt.mutate(t, h)
+			h.clock.Advance(testGrace)
+
+			for range 2 {
+				_, err = h.reconcile()
+				require.ErrorIs(t, err, errNamespaceGuardNotEnforced)
+			}
+
+			tenant := h.tenant()
+			cond := deletingCondition(t, tenant)
+			require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
+			require.Contains(t, cond.Message, "purge step 2")
+			require.Contains(t, cond.Message, tt.want)
+			require.True(t, controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer))
+			require.True(t, h.namespaceExists(), "no namespace delete without the guard")
+			require.True(t, h.allocated(), "no release")
+			require.Zero(t, h.rel.Releases())
+
+			restoreGuard(t, h)
+			h.purgeToCompletion()
+			require.False(t, h.namespaceExists())
+			require.False(t, h.allocated())
+		})
+	}
+}
+
+func updateGuard(t *testing.T, h *deleteHarness, obj client.Object, mutate func(client.Object)) {
+	t.Helper()
+
+	ctx := context.Background()
+	require.NoError(t, h.c.Get(ctx, types.NamespacedName{Name: NamespaceIdentityPolicy}, obj))
+	mutate(obj)
+	require.NoError(t, h.c.Update(ctx, obj))
+}
+
+// restoreGuard reinstalls the shipped policy and binding.
+func restoreGuard(t *testing.T, h *deleteHarness) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	for _, want := range namespaceGuardFixtures() {
+		current := want.DeepCopyObject().(client.Object)
+
+		err := h.c.Get(ctx, types.NamespacedName{Name: NamespaceIdentityPolicy}, current)
+		if err != nil {
+			require.NoError(t, h.c.Create(ctx, want))
+
+			continue
+		}
+
+		want.SetResourceVersion(current.GetResourceVersion())
+		require.NoError(t, h.c.Update(ctx, want))
+	}
+}
+
+// loginDisablingProvisioner adds DisableLogin to the fake provisioner.
+type loginDisablingProvisioner struct {
+	*fakeProvisioner
+
+	mu    sync.Mutex
+	err   error
+	calls []provisionCall
+}
+
+func (p *loginDisablingProvisioner) factory(admin pgprovision.AdminConfig, limit int) DatabaseProvisioner {
+	_ = p.fakeProvisioner.factory(admin, limit)
+
+	return p
+}
+
+func (p *loginDisablingProvisioner) DisableLogin(_ context.Context, name, ownerUID string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.calls = append(p.calls, provisionCall{name: name, ownerUID: ownerUID})
+
+	return p.err == nil, p.err
+}
+
+func (p *loginDisablingProvisioner) set(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.err = err
+}
+
+func (p *loginDisablingProvisioner) Calls() []provisionCall {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]provisionCall(nil), p.calls...)
+}
+
+// Threat model L6: quiesce sets the tenant role NOLOGIN for the role
+// stamped with this Tenant's UID, without dropping anything.
+func TestDeleteQuiesceDisablesRoleLogin(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	lp := &loginDisablingProvisioner{fakeProvisioner: h.fp}
+	h.r.NewProvisioner = lp.factory
+
+	h.delete()
+
+	res, err := h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, testGrace, res.RequeueAfter)
+
+	calls := lp.Calls()
+	require.NotEmpty(t, calls)
+	require.Equal(t, provisionCall{name: "hs_alpha", ownerUID: string(testTenantUID("alpha"))}, calls[0])
+	require.Empty(t, h.fp.Drops(), "the database and role are kept during the grace period")
+}
+
+// Threat model L6: a NOLOGIN failure is logged and retried within a
+// minute; it never blocks the quiesce.
+func TestDeleteLoginDisableFailureDoesNotBlockQuiesce(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	lp := &loginDisablingProvisioner{fakeProvisioner: h.fp}
+	lp.set(errors.New("postgres unreachable"))
+	h.r.NewProvisioner = lp.factory
+
+	h.delete()
+
+	res, err := h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, loginRetryRequeue, res.RequeueAfter, "retried well before purge-after")
+	requireCondition(t, h.tenant(), tenancyv1alpha1.ConditionDeleting, metav1.ConditionTrue, tenancyv1alpha1.ReasonGracePeriod)
+
+	lp.set(nil)
+
+	res, err = h.reconcile()
+	require.NoError(t, err)
+	require.Equal(t, testGrace, res.RequeueAfter)
+	require.Len(t, lp.Calls(), 2)
+}
+
+// Threat model L7: once the namespace is gone, a ledger that vanished
+// while the Tenant's status still lists its prefixes fails step 3 rather
+// than reading as "already released"; the finalizer is kept.
+func TestDeleteMissingLedgerFailsRelease(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	require.NotEmpty(t, h.tenant().Status.IPv4Prefix)
+
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	ledger := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: fakeLedgerKey.Namespace, Name: fakeLedgerKey.Name}}
+	require.NoError(t, h.c.Delete(context.Background(), ledger))
+
+	h.clock.Advance(testGrace)
+
+	for range 3 {
+		_, err = h.reconcile()
+	}
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "purge step 3")
+
+	tenant := h.tenant()
+	cond := deletingCondition(t, tenant)
+	require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
+	require.Contains(t, cond.Message, "address ledger is missing")
+	require.True(t, controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer))
+	require.False(t, h.namespaceExists(), "steps 1 and 2 completed")
+	require.Zero(t, h.rel.Releases())
+}
+
+// Threat model L3: a database dropped through its owner role's stamp is
+// recorded in a Warning event (a tamper indicator), and the purge
+// completes.
+func TestDeleteDatabaseAttributedByRoleRecorded(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.fp.setDrop(pgprovision.DropResult{DatabaseDropped: true, RoleDropped: true, DatabaseAttributedByRole: true}, nil)
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	h.clock.Advance(testGrace)
+	h.purgeToCompletion()
+
+	events := h.events(eventReasonDatabaseStampMissing)
+	require.NotEmpty(t, events)
+	require.Equal(t, corev1.EventTypeWarning, events[0].Type)
+	require.Contains(t, events[0].Message, "hs_alpha")
+}
+
+// L2's RBAC: the operator may read exactly the namespace identity policy
+// and its binding, and nothing else in admissionregistration.k8s.io.
+func TestOperatorClusterRoleReadsOnlyNamespaceGuard(t *testing.T) {
+	roles := loadGeneratedRoles(t, "role.yaml")
+
+	cr, ok := roles.clusterRoles["controlplane-operator"]
+	require.True(t, ok)
+
+	found := map[string]bool{}
+
+	for _, rule := range cr.Rules {
+		for _, group := range rule.APIGroups {
+			if group != admissionregistrationv1.GroupName {
+				continue
+			}
+
+			for _, resource := range rule.Resources {
+				require.Contains(t, []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}, resource)
+				require.Equal(t, []string{"get"}, rule.Verbs, resource)
+				require.Equal(t, []string{NamespaceIdentityPolicy}, rule.ResourceNames, resource)
+				found[resource] = true
+			}
+		}
+	}
+
+	require.True(t, found["validatingadmissionpolicies"], "policy get granted")
+	require.True(t, found["validatingadmissionpolicybindings"], "binding get granted")
+}

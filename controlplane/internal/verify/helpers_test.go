@@ -23,16 +23,36 @@ func testKey(n int) string {
 }
 
 // staticLister returns fixed targets (or an error) and counts calls.
+// calls counts list calls, eligibleCalls single-tenant lookups.
 type staticLister struct {
-	targets []Target
-	err     error
-	calls   atomic.Int32
+	targets       []Target
+	err           error
+	calls         atomic.Int32
+	eligibleCalls atomic.Int32
 }
 
 func (l *staticLister) ReadyTenants(context.Context) ([]Target, error) {
 	l.calls.Add(1)
 
 	return l.targets, l.err
+}
+
+// TenantEligible answers from the same targets: a listed, non-skipped
+// tenant is eligible.
+func (l *staticLister) TenantEligible(_ context.Context, tenant string) (bool, error) {
+	l.eligibleCalls.Add(1)
+
+	if l.err != nil {
+		return false, l.err
+	}
+
+	for _, t := range l.targets {
+		if t.Tenant == tenant {
+			return t.Skip == "", nil
+		}
+	}
+
+	return false, nil
 }
 
 // tenant is a fake headscale /verify endpoint.

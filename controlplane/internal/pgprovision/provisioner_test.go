@@ -116,6 +116,9 @@ type fakeConn struct {
 	roleSessions int
 	// execErrs fails any Exec whose statement starts with the key.
 	execErrs map[string]error
+	// dependentDBs are the other databases where the tenant role still
+	// owns objects or holds privileges (pg_shdepend).
+	dependentDBs []string
 
 	execs []string
 	args  [][]any
@@ -209,6 +212,8 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 		f.roleSessions = 0
 
 		return fakeRow{vals: []any{n}}
+	case strings.Contains(sql, "pg_shdepend"):
+		return fakeRow{vals: []any{slices.Clone(f.dependentDBs)}}
 	case strings.Contains(sql, "aclexplode"):
 		return fakeRow{vals: []any{slices.Clone(f.grantees)}}
 	case strings.Contains(sql, "current_setting"):
@@ -489,6 +494,8 @@ func stmtKind(sql string) string {
 		return "UNLOCK"
 	case sql == terminateDatabaseSessionsSQL, sql == terminateRoleSessionsSQL:
 		return "TERMINATE"
+	case strings.Contains(sql, "pg_shdepend"):
+		return "DEPS?"
 	case strings.Contains(sql, "aclexplode"):
 		return "ACL?"
 	case strings.Contains(sql, "current_setting('max_connections')"):

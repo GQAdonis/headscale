@@ -4,26 +4,37 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
 // ErrRoleOwnsRetainedDatabase means role hs_<t> carries this Tenant's stamp
-// but owns database hs_<t>, which does not and is therefore kept. The role
-// cannot be dropped while it owns a database, so nothing is dropped; an
-// operator resolves it (stamping the database if it is the Tenant's, see
-// the upgrade notes in deploy/base/README.md, or reassigning it).
-var ErrRoleOwnsRetainedDatabase = errors.New("tenant role owns a database that is not stamped for this tenant")
+// but owns database hs_<t>, which is stamped for another Tenant UID and is
+// therefore kept. The role cannot be dropped while it owns a database, so
+// nothing is dropped; an operator resolves it (reassigning or dropping the
+// database by hand). A database whose stamp is missing, nulled or not a
+// stamp at all is not this case: it is attributed through its owner role
+// (threat model L3) and dropped.
+var ErrRoleOwnsRetainedDatabase = errors.New("tenant role owns a database stamped for another tenant")
 
 // DropResult reports what Drop did with database and role hs_<t>. A
-// "skipped" object exists but its ownership stamp does not carry the
-// Tenant's UID (another UID, or none): it is left untouched and is not an
-// error. All false means neither object existed.
+// "skipped" object exists but is not attributed to the Tenant: a role (or
+// database) stamped with another UID or with none, except that a database
+// without a stamp counts as the Tenant's when the role stamped for it owns
+// it (DatabaseAttributedByRole). A skipped object is left untouched and is
+// not an error. All false means neither object existed.
 type DropResult struct {
 	DatabaseDropped         bool
 	RoleDropped             bool
 	DatabaseSkippedNotOwned bool
 	RoleSkippedNotOwned     bool
+	// DatabaseAttributedByRole means the database carried no stamp for
+	// this Tenant (missing, nulled by its owner, or not a stamp) and was
+	// dropped because its owner is the role stamped for this Tenant. The
+	// role stamp cannot be forged by the tenant (NOCREATEROLE); the
+	// database comment can, by its owner, so this is a tamper indicator.
+	DatabaseAttributedByRole bool
 }
 
 // Session termination. pg_terminate_backend is evaluated only for the rows
@@ -41,6 +52,20 @@ const (
 	 WHERE s.terminated`
 )
 
+// roleDependentDatabasesSQL lists, sorted, every database other than the
+// current one in which role $1 still owns objects or holds privileges
+// (pg_shdepend rows with a non-zero dbid; shared objects such as database
+// grants have dbid 0 and are handled by DROP OWNED in any database).
+// Databases that refuse connections (template0) are left out: DROP OWNED
+// cannot run there, and DROP ROLE then reports the dependency.
+const roleDependentDatabasesSQL = `SELECT COALESCE(pg_catalog.array_agg(DISTINCT d.datname::text ORDER BY d.datname::text), '{}'::text[])
+	  FROM pg_catalog.pg_shdepend s
+	  JOIN pg_catalog.pg_database d ON d.oid = s.dbid
+	 WHERE s.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass
+	   AND s.refobjid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = $1)
+	   AND d.datname <> pg_catalog.current_database()
+	   AND d.datallowconn`
+
 // dropPlan is the decision Drop makes, before anything is modified.
 type dropPlan struct {
 	dropDatabase bool
@@ -48,27 +73,49 @@ type dropPlan struct {
 	result       DropResult
 }
 
-// planDrop decides which of database and role name are this Tenant's: only
-// an object whose stamp is OwnerComment(ownerUID) is dropped. Unlike
-// checkOwnership (Ensure), an unstamped database is never attributed
-// through its owner role: teardown is destructive, so it needs the stamp.
+// planDrop decides which of database and role name are this Tenant's.
+//
+//   - The role is the Tenant's only when its stamp is OwnerComment(ownerUID).
+//     The tenant cannot forge it (the role is NOCREATEROLE).
+//   - The database is the Tenant's when its stamp is OwnerComment(ownerUID),
+//     or when it carries no stamp for any Tenant (missing, nulled, or text
+//     that is not a stamp) and is owned by the role stamped for this Tenant.
+//     The database's owner can rewrite its comment, so the comment alone
+//     cannot be trusted to keep it out of the purge (threat model L3).
+//   - A database stamped for another UID is foreign and is never dropped;
+//     if the role stamped for this Tenant owns it, the role cannot be
+//     dropped either, so Drop refuses with ErrRoleOwnsRetainedDatabase.
+//
+// Unlike checkOwnership (Ensure), a database owned by a role that is not
+// stamped for this Tenant is never attributed to it.
 func planDrop(role roleInfo, db databaseInfo, name, ownerUID string) (dropPlan, error) {
 	want := OwnerComment(ownerUID)
+	roleOurs := role.exists && role.comment == want
 
 	var plan dropPlan
 
-	if db.exists {
-		plan.dropDatabase = db.comment == want
-		plan.result.DatabaseSkippedNotOwned = !plan.dropDatabase
+	if role.exists {
+		plan.dropRole = roleOurs
+		plan.result.RoleSkippedNotOwned = !roleOurs
 	}
 
-	if role.exists {
-		plan.dropRole = role.comment == want
-		plan.result.RoleSkippedNotOwned = !plan.dropRole
+	if db.exists {
+		foreign := db.comment != want && strings.HasPrefix(db.comment, OwnerCommentPrefix)
+		ownedByOurRole := roleOurs && db.owner == name
+
+		switch {
+		case db.comment == want:
+			plan.dropDatabase = true
+		case !foreign && ownedByOurRole:
+			plan.dropDatabase = true
+			plan.result.DatabaseAttributedByRole = true
+		default:
+			plan.result.DatabaseSkippedNotOwned = true
+		}
 	}
 
 	if plan.dropRole && plan.result.DatabaseSkippedNotOwned && db.owner == name {
-		return dropPlan{}, fmt.Errorf("%w: role %s owns database %s, which is not stamped %s",
+		return dropPlan{}, fmt.Errorf("%w: role %s owns database %s, which is stamped for another tenant, not %s",
 			ErrRoleOwnsRetainedDatabase, name, name, want)
 	}
 
@@ -76,14 +123,16 @@ func planDrop(role roleInfo, db databaseInfo, name, ownerUID string) (dropPlan, 
 }
 
 // Drop tears down the tenant's database and role name: it terminates the
-// sessions on the database and drops it, then terminates the role's
-// sessions, revokes what was granted to it (DROP OWNED, run in the admin's
-// maintenance database, which never removes databases) and drops it.
+// sessions on the database and drops it, then disables the role's login,
+// terminates its sessions, revokes what it owns or was granted in every
+// database that still depends on it (DROP OWNED, run in each such database
+// and in the admin's maintenance database, which never removes databases)
+// and drops it.
 //
-// Only an object whose ownership stamp carries ownerUID is touched. An
-// object with another or no stamp is reported as skipped, not an error, and
-// survives; an absent object is a no-op, so Drop is idempotent. A role
-// stamped for this Tenant that owns a database not stamped for it returns
+// Only objects attributed to ownerUID by planDrop are touched. Anything
+// else is reported as skipped, not an error, and survives; an absent
+// object is a no-op, so Drop is idempotent. A role stamped for this Tenant
+// that owns a database stamped for another returns
 // ErrRoleOwnsRetainedDatabase and nothing is dropped.
 //
 // DROP DATABASE cannot run in a transaction, so Drop holds the provisioning
@@ -155,7 +204,7 @@ func (p *Provisioner) Drop(ctx context.Context, name, ownerUID string) (DropResu
 	}
 
 	if plan.dropRole {
-		if err := dropRole(ctx, c, name, ident); err != nil {
+		if err := p.dropRole(ctx, c, name, ident); err != nil {
 			return result, scrub("drop role "+name, err)
 		}
 
@@ -180,12 +229,35 @@ func dropDatabase(ctx context.Context, c conn, name, ident string) error {
 	return nil
 }
 
-// dropRole terminates the role's remaining sessions, revokes privileges
-// granted to it on shared objects (an out-of-band GRANT CONNECT on another
-// tenant's database would otherwise block DROP ROLE) and drops it.
-func dropRole(ctx context.Context, c conn, name, ident string) error {
+// dropRole disables the role's login, terminates its remaining sessions,
+// revokes what it owns or was granted and drops it.
+//
+// DROP OWNED acts on the current database and on shared objects only. A
+// grant to the role inside another database (another tenant's owner role
+// running GRANT SELECT ... TO hs_<t> in its own database, threat model L4)
+// would otherwise make DROP ROLE fail with 2BP01 on every retry, so every
+// database holding such a dependency is visited first, over its own admin
+// connection. NOLOGIN comes first so the role cannot open a new session
+// between the termination and the drop.
+func (p *Provisioner) dropRole(ctx context.Context, c conn, name, ident string) error {
+	if _, err := c.Exec(ctx, "ALTER ROLE "+ident+" NOLOGIN"); err != nil {
+		return fmt.Errorf("disable role login: %w", err)
+	}
+
 	if err := terminateSessions(ctx, c, terminateRoleSessionsSQL, name); err != nil {
 		return err
+	}
+
+	var databases []string
+
+	if err := c.QueryRow(ctx, roleDependentDatabasesSQL, name).Scan(&databases); err != nil {
+		return fmt.Errorf("list databases depending on role: %w", err)
+	}
+
+	for _, database := range databases {
+		if err := p.dropOwnedIn(ctx, database, ident); err != nil {
+			return err
+		}
 	}
 
 	if _, err := c.Exec(ctx, "DROP OWNED BY "+ident); err != nil {
@@ -194,6 +266,37 @@ func dropRole(ctx context.Context, c conn, name, ident string) error {
 
 	if _, err := c.Exec(ctx, "DROP ROLE IF EXISTS "+ident); err != nil {
 		return fmt.Errorf("drop role: %w", err)
+	}
+
+	return nil
+}
+
+// dropOwnedIn runs DROP OWNED BY ident in database, connected as the admin
+// with the provisioner's admin settings. database comes from pg_database
+// and is set on the parsed configuration, never formatted into a
+// connection string.
+func (p *Provisioner) dropOwnedIn(ctx context.Context, database, ident string) error {
+	cfg, err := p.admin.adminConnConfig(p.admin.DBName)
+	if err != nil {
+		return fmt.Errorf("build admin connection: %w", err)
+	}
+
+	cfg.Database = database
+
+	dc, err := p.dial(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("connect to database %q as admin: %w", database, err)
+	}
+
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+
+		_ = dc.Close(closeCtx) // the connection is discarded either way
+	}()
+
+	if _, err := dc.Exec(ctx, "DROP OWNED BY "+ident); err != nil {
+		return fmt.Errorf("revoke role privileges in database %q: %w", database, err)
 	}
 
 	return nil

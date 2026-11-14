@@ -504,3 +504,81 @@ func keys(m map[string]Allocation) []string {
 
 	return out
 }
+
+// Threat model L7: a quarantine record released more than
+// MaxReleasedAtSkew after the allocator's clock would withhold its slot
+// indefinitely. Every allocator path refuses that ledger as corrupt, while
+// a record within the skew (another replica's clock slightly ahead) is
+// accepted.
+func TestLedger_FutureReleasedAtIsCorrupt(t *testing.T) {
+	clk := newFakeClock()
+	record := func(releasedAt time.Time) string {
+		value, err := encodeRecord(QuarantineRecord{
+			Tenant:     "gamma",
+			IPv4:       netip.MustParsePrefix("100.64.4.0/22"),
+			IPv6:       netip.MustParsePrefix("fd7a:115c:a1e0:1::/64"),
+			ReleasedAt: releasedAt,
+		})
+		require.NoError(t, err)
+
+		return value
+	}
+	alpha := `{"ipv4":"100.64.0.0/22","ipv6":"fd7a:115c:a1e0::/64"}`
+
+	newLedgerClient := func(releasedAt time.Time) client.Client {
+		return fake.NewClientBuilder().WithObjects(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ledgerKey.Namespace, Name: ledgerKey.Name},
+			Data:       map[string]string{"alpha": alpha, "quarantine.gamma.0": record(releasedAt)},
+		}).Build()
+	}
+
+	t.Run("far future", func(t *testing.T) {
+		ctx := context.Background()
+		a := newAllocator(t, newLedgerClient(clk.Now().Add(MaxReleasedAtSkew+time.Second)),
+			WithQuarantine(time.Hour), WithClock(clk.Now))
+
+		_, err := a.Allocate(ctx, Request{Tenant: "bravo"})
+		require.ErrorIs(t, err, ErrLedgerCorrupt)
+		require.ErrorIs(t, a.Release(ctx, "alpha"), ErrLedgerCorrupt)
+
+		_, err = a.Allocated(ctx, "alpha")
+		require.ErrorIs(t, err, ErrLedgerCorrupt)
+
+		_, err = a.Quarantined(ctx)
+		require.ErrorIs(t, err, ErrLedgerCorrupt)
+	})
+
+	t.Run("within skew", func(t *testing.T) {
+		ctx := context.Background()
+		a := newAllocator(t, newLedgerClient(clk.Now().Add(MaxReleasedAtSkew)),
+			WithQuarantine(time.Hour), WithClock(clk.Now))
+
+		allocated, err := a.Allocated(ctx, "alpha")
+		require.NoError(t, err)
+		require.True(t, allocated)
+		require.NoError(t, a.Release(ctx, "alpha"))
+	})
+}
+
+// LedgerExists distinguishes a missing ledger from an empty one; the purge
+// relies on it (threat model L7).
+func TestLedgerExists(t *testing.T) {
+	ctx := context.Background()
+	c := fake.NewClientBuilder().Build()
+	a := newAllocator(t, c)
+
+	exists, err := a.LedgerExists(ctx)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	allocated, err := a.Allocated(ctx, "alpha")
+	require.NoError(t, err)
+	require.False(t, allocated, "a missing ledger still reads as not allocated")
+
+	_, err = a.Allocate(ctx, Request{Tenant: "alpha"})
+	require.NoError(t, err)
+
+	exists, err = a.LedgerExists(ctx)
+	require.NoError(t, err)
+	require.True(t, exists)
+}

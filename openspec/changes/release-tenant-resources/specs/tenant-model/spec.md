@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Deletion is blocked
-The system SHALL hold every Tenant with a finalizer that blocks its removal until its resources are released. On deletion it MUST quiesce the tenant at once and keep its namespace, PVC, Secrets, database and role until `purgeAfter`, set once at the first quiesce to that time plus `--deletion-grace-period` and persisted in an annotation. It SHALL then purge in this order: database and role, namespace, prefix release into quarantine, finalizer removal.
+The system SHALL hold every Tenant with a finalizer that blocks its removal until its resources are released. On deletion it MUST quiesce the tenant at once and keep its namespace, PVC, Secrets, database and role until `purgeAfter`, never earlier than deletionTimestamp plus `--deletion-grace-period`; an annotation may extend it, never shorten it. It SHALL then purge in this order: database and role, namespace, prefix release into quarantine, finalizer removal.
 
 #### Scenario: Delete requested
 - **WHEN** an operator runs `kubectl delete tenant alpha`

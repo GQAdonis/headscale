@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -68,6 +67,11 @@ type Target struct {
 // deleting or suspended tenants marked with Skip.
 type TenantLister interface {
 	ReadyTenants(ctx context.Context) ([]Target, error)
+	// TenantEligible reports whether the one named tenant would be asked
+	// now (it exists, is Ready, and is neither deleting nor suspended).
+	// The cached-admit path uses it instead of listing every tenant
+	// (threat model L10). An error means eligibility is unknown.
+	TenantEligible(ctx context.Context, tenant string) (bool, error)
 }
 
 // Config bounds the fan-out.
@@ -90,7 +94,8 @@ type Config struct {
 	GlobalInflight int
 	// PerSourceRate and PerSourceBurst rate-limit decisions per client
 	// address; over the limit a request is denied without a fan-out
-	// (reason rate_limited). Cached admits are not limited.
+	// (reason rate_limited). Cached admits are limited too: the limiter
+	// runs before the cache is consulted (threat model L10).
 	PerSourceRate  float64
 	PerSourceBurst int
 }
@@ -236,14 +241,16 @@ func shuffleTargets(targets []Target) {
 // tenant admits and the key's last admitting tenant is a skipped one, the
 // deny reason is tenant_deleting or tenant_suspended.
 //
-// An unexpired cached admit short-circuits the fan-out while the tenant
-// that admitted it is still eligible and Ready; otherwise the entry is
-// dropped and the request is decided afresh. Denies are never
+// A client over its per-Source rate is denied first (rate_limited), before
+// the cache is consulted, so cached hits cannot be used to bypass the limit
+// (threat model L10). An unexpired cached admit then short-circuits the
+// fan-out while the tenant that admitted it is still eligible and Ready
+// (checked for that one tenant, not by listing every tenant); otherwise the
+// entry is dropped and the request is decided afresh. Denies are never
 // cached (spec "Admit-only caching": a newly registered node is admitted on
-// its next attempt). Before any fan-out, a client over its per-Source rate
-// is denied (rate_limited) and, when GlobalInflight fan-outs are already
-// running, the request is denied at once (overloaded); both are denies the
-// derper retries on reconnect.
+// its next attempt). When GlobalInflight fan-outs are already running, the
+// request is denied at once (overloaded); both denies are retried by the
+// derper on reconnect.
 func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
 	start := f.now()
 
@@ -296,20 +303,20 @@ func splitTargets(all []Target) ([]Target, map[string]string) {
 }
 
 // cachedAdmit reports whether nodeKey has a cached admit whose tenant is
-// still asked. An entry from a tenant that is no longer eligible (or no
-// longer listed, or when tenants cannot be listed) is dropped.
+// still asked. Only that one tenant is looked up (an indexed read of the
+// informer cache, no list or copy of every Tenant). An entry from a tenant
+// that is no longer eligible (or no longer exists, or whose eligibility
+// cannot be read) is dropped, so the request falls through to the fan-out,
+// which fails closed when tenants cannot be listed.
 func (f *Fanout) cachedAdmit(ctx context.Context, nodeKey string) bool {
 	tenant, ok := f.cache.admitted(nodeKey)
 	if !ok {
 		return false
 	}
 
-	all, err := f.lister.ReadyTenants(ctx)
-	if err == nil {
-		eligible, _ := splitTargets(all)
-		if slices.ContainsFunc(eligible, func(t Target) bool { return t.Tenant == tenant }) {
-			return true
-		}
+	eligible, err := f.lister.TenantEligible(ctx, tenant)
+	if err == nil && eligible {
+		return true
 	}
 
 	f.cache.forget(nodeKey)
@@ -337,12 +344,12 @@ func (f *Fanout) attribute(d Decision, nodeKey string, skipped map[string]string
 }
 
 func (f *Fanout) decide(ctx context.Context, req Request) Decision {
-	if f.cachedAdmit(ctx, req.NodeKey) {
-		return Decision{Allow: true, Reason: ReasonCache}
-	}
-
 	if !f.limiter.allow(req.Source, f.now()) {
 		return Decision{Reason: ReasonRateLimited}
+	}
+
+	if f.cachedAdmit(ctx, req.NodeKey) {
+		return Decision{Allow: true, Reason: ReasonCache}
 	}
 
 	select {

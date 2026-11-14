@@ -20,6 +20,13 @@ const AnnotationPool = "tenancy.know-me.tools/address-pool"
 // edits to the ledger are unsupported.
 var ErrLedgerCorrupt = errors.New("address ledger is corrupt")
 
+// MaxReleasedAtSkew is how far in the future a quarantine record's
+// releasedAt may lie before the ledger is treated as corrupt (threat model
+// L7). The operator writes releasedAt from its own clock, so only clock
+// skew between replicas can put it ahead; a record further ahead would
+// withhold its prefixes for that much longer, forever if far enough.
+const MaxReleasedAtSkew = time.Minute
+
 // Allocation is the pair of prefixes held by one tenant.
 type Allocation struct {
 	IPv4 netip.Prefix `json:"ipv4"`
@@ -122,6 +129,22 @@ func decodeLedgerAll(cm *corev1.ConfigMap) (ledger, error) {
 	}
 
 	return l, nil
+}
+
+// checkReleaseTimes refuses a ledger holding a quarantine record released
+// more than MaxReleasedAtSkew after now.
+func checkReleaseTimes(l ledger, now time.Time) error {
+	limit := now.Add(MaxReleasedAtSkew)
+
+	for key, r := range l.records {
+		if r.ReleasedAt.After(limit) {
+			return fmt.Errorf("%w: quarantine record %q has releasedAt %s, more than %s after now (%s)",
+				ErrLedgerCorrupt, key, r.ReleasedAt.UTC().Format(time.RFC3339), MaxReleasedAtSkew,
+				now.UTC().Format(time.RFC3339))
+		}
+	}
+
+	return nil
 }
 
 // decodeRecord decodes the quarantine record stored under key and checks

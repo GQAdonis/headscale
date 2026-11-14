@@ -58,6 +58,19 @@ func (c *testClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+// AtLeast moves the clock forward to t when it is behind it. The API
+// server stamps deletionTimestamp from the real clock, which may have
+// passed a second boundary since the test clock was read; the grace clock
+// never starts before deletionTimestamp, so tests align the two.
+func (c *testClock) AtLeast(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if t.After(c.now) {
+		c.now = t
+	}
+}
+
 // fakeReleaser wraps a real releaser (the allocator) with failure
 // injection, an effect counter and a check run before every Release.
 type fakeReleaser struct {
@@ -108,6 +121,10 @@ func (f *fakeReleaser) Allocated(ctx context.Context, tenant string) (bool, erro
 	return f.inner.Allocated(ctx, tenant)
 }
 
+func (f *fakeReleaser) LedgerExists(ctx context.Context) (bool, error) {
+	return f.inner.LedgerExists(ctx)
+}
+
 func (f *fakeReleaser) set(releaseErr, allocatedErr error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -143,6 +160,7 @@ func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...clie
 
 	h := &deleteHarness{t: t, name: tenant.Name, nsName: "tenant-" + tenant.Name, clock: newTestClock(), fp: &fakeProvisioner{}}
 
+	objs = append(namespaceGuardFixtures(), objs...)
 	base := newFakeClient(t, append([]client.Object{tenant}, objs...)...)
 	h.c = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -185,9 +203,15 @@ func (h *deleteHarness) reconcile() (ctrl.Result, error) {
 	return reconcileTenant(h.t, h.r, h.name)
 }
 
+// delete deletes the Tenant and aligns the test clock with its
+// deletionTimestamp (see testClock.AtLeast).
 func (h *deleteHarness) delete() {
 	h.t.Helper()
 	require.NoError(h.t, h.c.Delete(context.Background(), getTenant(h.t, h.c, h.name)))
+
+	if deleted := h.tenant().DeletionTimestamp; deleted != nil {
+		h.clock.AtLeast(deleted.Time)
+	}
 }
 
 func (h *deleteHarness) tenant() *tenancyv1alpha1.Tenant {
@@ -343,7 +367,9 @@ func TestDeleteQuiescesAndHoldsData(t *testing.T) {
 }
 
 // purgeAfter is written once and survives a restart: a new reconciler
-// instance reads it and neither extends nor shortens the grace period.
+// instance reads it, and a shorter --deletion-grace-period after the
+// restart does not shorten it (threat model L5: the clock is never below
+// what was recorded).
 func TestDeletePurgeAfterSetOnceAcrossRestart(t *testing.T) {
 	h := newDeleteHarness(t, newTenant("alpha"))
 	h.delete()
@@ -358,7 +384,7 @@ func TestDeletePurgeAfterSetOnceAcrossRestart(t *testing.T) {
 	restarted := newReconciler(t, h.c)
 	restarted.NewProvisioner = h.fp.factory
 	restarted.Clock = h.clock.Now
-	restarted.Lifecycle = LifecycleConfig{DeletionGracePeriod: 3 * testGrace} // a changed flag must not move it
+	restarted.Lifecycle = LifecycleConfig{DeletionGracePeriod: testGrace / 3} // a shorter flag must not shorten it
 	restarted.Releaser = h.rel
 
 	res, err := reconcileTenant(t, restarted, h.name)
@@ -571,8 +597,9 @@ func TestDeleteForeignNamespaceIsNotDeleted(t *testing.T) {
 	require.Len(t, h.events(eventReasonSkippedNotOwned), 1)
 }
 
-// Decision 3: a role stamped ours that owns an unstamped database cannot
-// be resolved by a retry; the message says operator action is needed.
+// Decision 3 and threat model L3: a role stamped ours that owns a database
+// stamped for another Tenant cannot be resolved by a retry; the message
+// says operator action is needed.
 func TestDeleteRoleOwnsRetainedDatabaseNeedsAction(t *testing.T) {
 	h := newDeleteHarness(t, newTenant("alpha"))
 	h.fp.setDrop(pgprovision.DropResult{}, pgprovision.ErrRoleOwnsRetainedDatabase)
@@ -593,28 +620,43 @@ func TestDeleteRoleOwnsRetainedDatabaseNeedsAction(t *testing.T) {
 	require.True(t, h.allocated())
 }
 
-// An unparseable purge-after annotation holds the purge (it is never
-// recomputed, so tampering cannot shorten the grace period by making the
-// operator write a new value).
-func TestDeleteInvalidPurgeAfterHoldsPurge(t *testing.T) {
-	h := newDeleteHarness(t, newTenant("alpha"))
+// Threat model L5: an unparseable purge-after annotation, whether it
+// predates the deletion or was written during the grace period, is
+// ignored and overwritten. It never holds the purge and never shortens the
+// grace period.
+func TestDeleteInvalidPurgeAfterIsOverwritten(t *testing.T) {
+	t.Run("before deletion", func(t *testing.T) {
+		h := newDeleteHarness(t, newTenant("alpha"))
 
-	tenant := h.tenant()
-	tenant.Annotations = map[string]string{tenancyv1alpha1.AnnotationPurgeAfter: "soon"}
-	require.NoError(t, h.c.Update(context.Background(), tenant))
-	h.delete()
-	h.clock.Advance(10 * testGrace)
+		tenant := h.tenant()
+		tenant.Annotations = map[string]string{tenancyv1alpha1.AnnotationPurgeAfter: "soon"}
+		require.NoError(t, h.c.Update(context.Background(), tenant))
+		h.delete()
 
-	res, err := h.reconcile()
-	require.NoError(t, err)
-	require.Equal(t, permanentFailureRequeue, res.RequeueAfter)
+		res, err := h.reconcile()
+		require.NoError(t, err)
+		require.Equal(t, testGrace, res.RequeueAfter)
+		requireCondition(t, h.tenant(), tenancyv1alpha1.ConditionDeleting, metav1.ConditionTrue, tenancyv1alpha1.ReasonGracePeriod)
+		require.Equal(t, h.clock.Now().Add(testGrace).Format(time.RFC3339), h.tenant().Annotations[tenancyv1alpha1.AnnotationPurgeAfter])
+	})
 
-	cond := deletingCondition(t, h.tenant())
-	require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
-	require.Contains(t, cond.Message, "purge is held")
-	require.Equal(t, "soon", h.tenant().Annotations[tenancyv1alpha1.AnnotationPurgeAfter])
-	require.Empty(t, h.fp.Drops())
-	require.True(t, h.namespaceExists())
+	t.Run("during grace", func(t *testing.T) {
+		h := newDeleteHarness(t, newTenant("alpha"))
+		h.delete()
+
+		_, err := h.reconcile()
+		require.NoError(t, err)
+
+		recorded := h.tenant().Annotations[tenancyv1alpha1.AnnotationPurgeAfter]
+		setPurgeAfterAnnotation(t, h, "soon")
+		h.clock.Advance(testGrace / 2)
+
+		res, err := h.reconcile()
+		require.NoError(t, err)
+		require.Equal(t, testGrace/2, res.RequeueAfter)
+		require.Equal(t, recorded, h.tenant().Annotations[tenancyv1alpha1.AnnotationPurgeAfter], "restored")
+		require.Empty(t, h.fp.Drops())
+	})
 }
 
 // Decision 11: once deleting, spec.suspend is ignored; the delete flow owns

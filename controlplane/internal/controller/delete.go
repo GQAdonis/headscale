@@ -33,22 +33,26 @@ type PrefixReleaser interface {
 	// is idempotent: releasing an absent tenant is a no-op.
 	Release(ctx context.Context, tenant string) error
 	// Allocated reports whether the tenant still holds a live allocation.
+	// A missing ledger reads as no allocation.
 	Allocated(ctx context.Context, tenant string) (bool, error)
+	// LedgerExists reports whether the address ledger exists, so a ledger
+	// that vanished is not mistaken for a released allocation.
+	LedgerExists(ctx context.Context) (bool, error)
 }
 
 // Event reasons recorded on a Tenant during deletion.
 const (
 	eventReasonSkippedNotOwned = "SkippedNotOwned"
 	eventReasonPurged          = "Purged"
+	// eventReasonDatabaseStampMissing: the database was dropped through its
+	// owner role's stamp because its own stamp was missing (threat model
+	// L3); a tamper indicator.
+	eventReasonDatabaseStampMissing = "DatabaseStampMissing"
 )
 
 // skippedNotOwned prefixes every note about an object the purge left in
 // place because it does not carry this Tenant's ownership stamp.
 const skippedNotOwned = "skipped: not owned"
-
-// errInvalidPurgeAfter means the purge-after annotation cannot be parsed.
-// The purge is held (never recomputed) until it is corrected.
-var errInvalidPurgeAfter = errors.New("invalid purge-after annotation")
 
 // deletionGracePeriod is the configured grace period; a zero or negative
 // value (a reconciler built without cmd/operator's validation) means
@@ -87,8 +91,9 @@ type deletionOutcome struct {
 // the Tenant: spec.suspend is ignored and the provisioning stages never
 // run, so the route and replicas are never restored.
 //
-//   - Quiesce, on every deletion reconcile: record purge-after once, scale
-//     the Deployment to 0 and delete the HTTPRoute. Namespace, PVC,
+//   - Quiesce, on every deletion reconcile: record purge-after (see
+//     purgeAfterFor for the grace clock), scale the Deployment to 0, delete
+//     the HTTPRoute and set the tenant role NOLOGIN. Namespace, PVC,
 //     Secrets, database and role are kept. Deleting=True/GracePeriod.
 //   - Purge, once now >= purge-after, in strict order, each step checking
 //     observed state first so a restart or leader change resumes at the
@@ -98,24 +103,21 @@ type deletionOutcome struct {
 //     Deleting=True/Purging; any error on an owned object sets
 //     Deleting=False/PurgeFailed, keeps the finalizer and is returned for
 //     backoff. Prefixes are never released before steps 1 and 2 are
-//     confirmed.
+//     confirmed. Step 2 runs only while the namespace identity admission
+//     policy is installed and enforcing (checkNamespaceDeleteGuard), and
+//     step 3 treats a missing address ledger as an error while the Tenant
+//     still lists prefixes.
 func (r *TenantReconciler) reconcileDelete(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
 		return ctrl.Result{}, nil
 	}
 
 	purgeAfter, err := r.ensurePurgeAfter(ctx, tenant)
-	before := tenant.DeepCopy()
-
-	switch {
-	case errors.Is(err, errInvalidPurgeAfter):
-		r.setCondition(tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionFalse,
-			tenancyv1alpha1.ReasonPurgeFailed, err.Error())
-
-		return ctrl.Result{RequeueAfter: permanentFailureRequeue}, r.patchStatus(ctx, before, tenant)
-	case err != nil:
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+
+	before := tenant.DeepCopy()
 
 	tenant.Status.PurgeAfter = &metav1.Time{Time: purgeAfter}
 
@@ -138,33 +140,32 @@ func (r *TenantReconciler) reconcileDelete(ctx context.Context, tenant *tenancyv
 	return ctrl.Result{RequeueAfter: outcome.requeueAfter}, workErr
 }
 
-// ensurePurgeAfter returns the Tenant's purge time, recording it in the
-// purge-after annotation on the first deletion reconcile (quiesce time plus
-// the grace period). An existing annotation is never recomputed, so a
-// restart neither extends nor shortens the grace period. The write uses
-// optimistic locking: of two racing reconcilers exactly one records it,
-// and the other retries and reads it.
+// ensurePurgeAfter returns the Tenant's purge time (purgeAfterFor: never
+// before deletionTimestamp + grace, an annotation that predates the first
+// quiesce ignored) and makes the purge-after annotation say exactly that,
+// overwriting a missing, earlier, unparseable or pre-deletion value. The
+// write uses optimistic locking: of two racing reconcilers exactly one
+// writes, and the other retries and reads it.
 func (r *TenantReconciler) ensurePurgeAfter(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (time.Time, error) {
-	if raw, ok := tenant.Annotations[tenancyv1alpha1.AnnotationPurgeAfter]; ok {
-		purgeAfter, err := time.Parse(time.RFC3339, raw)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("%w: %s=%q is not an RFC 3339 time; the purge is held until it is corrected",
-				errInvalidPurgeAfter, tenancyv1alpha1.AnnotationPurgeAfter, raw)
-		}
-
-		return purgeAfter, nil
+	deletedAt := r.now()
+	if tenant.DeletionTimestamp != nil {
+		deletedAt = tenant.DeletionTimestamp.Time
 	}
 
-	// RFC 3339 carries seconds; truncating keeps the annotation, status and
-	// the requeue in exact agreement.
-	purgeAfter := r.now().Add(r.deletionGracePeriod()).UTC().Truncate(time.Second)
+	raw, hadAnnotation := tenant.Annotations[tenancyv1alpha1.AnnotationPurgeAfter]
+	purgeAfter := purgeAfterFor(deletedAt, tenant.Status.PurgeAfter, raw, r.now(), r.deletionGracePeriod())
+	want := purgeAfter.Format(time.RFC3339)
+
+	if raw == want {
+		return purgeAfter, nil
+	}
 
 	patched := tenant.DeepCopy()
 	if patched.Annotations == nil {
 		patched.Annotations = map[string]string{}
 	}
 
-	patched.Annotations[tenancyv1alpha1.AnnotationPurgeAfter] = purgeAfter.Format(time.RFC3339)
+	patched.Annotations[tenancyv1alpha1.AnnotationPurgeAfter] = want
 
 	if err := r.Patch(ctx, patched, client.MergeFromWithOptions(tenant, client.MergeFromWithOptimisticLock{})); err != nil {
 		return time.Time{}, fmt.Errorf("record %s: %w", tenancyv1alpha1.AnnotationPurgeAfter, err)
@@ -172,8 +173,18 @@ func (r *TenantReconciler) ensurePurgeAfter(ctx context.Context, tenant *tenancy
 
 	*tenant = *patched
 
-	logf.FromContext(ctx).Info("tenant deletion started; resources are kept until purge-after",
-		"purgeAfter", purgeAfter.Format(time.RFC3339), "gracePeriod", r.deletionGracePeriod().String())
+	log := logf.FromContext(ctx)
+
+	switch {
+	case tenant.Status.PurgeAfter == nil:
+		log.Info("tenant deletion started; resources are kept until purge-after",
+			"purgeAfter", want, "gracePeriod", r.deletionGracePeriod().String(), "ignoredAnnotation", raw)
+	case hadAnnotation:
+		log.Info("purge-after annotation corrected; the grace period is never shortened",
+			"purgeAfter", want, "annotation", raw)
+	default:
+		log.Info("purge-after annotation restored", "purgeAfter", want)
+	}
 
 	return purgeAfter, nil
 }
@@ -187,6 +198,12 @@ func (r *TenantReconciler) runDeletion(ctx context.Context, tenant *tenancyv1alp
 		return deletionOutcome{}, fmt.Errorf("quiesce deleted tenant: %w", err)
 	}
 
+	// Threat model L6: never blocks the quiesce; retried within a minute.
+	loginErr := r.disableTenantLogin(ctx, tenant)
+	if loginErr != nil {
+		logf.FromContext(ctx).Error(loginErr, "could not disable the tenant database role's login; retrying")
+	}
+
 	now := r.now()
 	if now.Before(purgeAfter) {
 		ids := naming.Derive(tenant.Name)
@@ -194,7 +211,12 @@ func (r *TenantReconciler) runDeletion(ctx context.Context, tenant *tenancyv1alp
 			fmt.Sprintf("instance scaled to 0 and route removed; namespace %s, its PVC and Secrets, database and role %s "+
 				"and the address prefixes are kept until %s", ids.Namespace, ids.DatabaseName, purgeAfter.Format(time.RFC3339)))
 
-		return deletionOutcome{requeueAfter: purgeAfter.Sub(now)}, nil
+		requeue := purgeAfter.Sub(now)
+		if loginErr != nil {
+			requeue = min(requeue, loginRetryRequeue)
+		}
+
+		return deletionOutcome{requeueAfter: requeue}, nil
 	}
 
 	return r.purge(ctx, tenant)
@@ -319,7 +341,7 @@ func (r *TenantReconciler) purge(ctx context.Context, tenant *tenancyv1alpha1.Te
 		return deletionOutcome{requeueAfter: namespaceBusyRequeue}, nil
 	}
 
-	if err := r.releasePrefixes(ctx, tenant.Name); err != nil {
+	if err := r.releasePrefixes(ctx, tenant); err != nil {
 		return r.purgeFailed(tenant, "3 (release address prefixes)", err, notes)
 	}
 
@@ -389,8 +411,8 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 	switch {
 	case errors.Is(err, pgprovision.ErrRoleOwnsRetainedDatabase):
 		// Nothing was dropped; a retry cannot fix it.
-		return nil, fmt.Errorf("operator action needed: role %s is stamped for this Tenant but owns a database %s "+
-			"that is not; reassign or drop that database by hand, then the purge resumes: %w",
+		return nil, fmt.Errorf("operator action needed: role %s is stamped for this Tenant but owns database %s, "+
+			"which is stamped for another Tenant; reassign or drop that database by hand, then the purge resumes: %w",
 			ids.DatabaseName, ids.DatabaseName, err)
 	case err != nil:
 		// Any other error (Postgres unreachable, ErrCapacityLockBusy) is
@@ -413,9 +435,16 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 		r.recordSkip(ctx, tenant, note)
 	}
 
+	if result.DatabaseAttributedByRole {
+		r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDatabaseStampMissing,
+			fmt.Sprintf("database %s carried no ownership stamp for this Tenant; it was dropped because its owner, role %s, "+
+				"is stamped for this Tenant (the stamp may have been removed by the tenant)", ids.DatabaseName, ids.DatabaseName))
+	}
+
 	logf.FromContext(ctx).Info("purge step 1 done", "database", ids.DatabaseName,
 		"databaseDropped", result.DatabaseDropped, "roleDropped", result.RoleDropped,
-		"databaseSkippedNotOwned", result.DatabaseSkippedNotOwned, "roleSkippedNotOwned", result.RoleSkippedNotOwned)
+		"databaseSkippedNotOwned", result.DatabaseSkippedNotOwned, "roleSkippedNotOwned", result.RoleSkippedNotOwned,
+		"databaseAttributedByRole", result.DatabaseAttributedByRole)
 
 	return notes, nil
 }
@@ -441,6 +470,12 @@ func (r *TenantReconciler) purgeNamespace(ctx context.Context, tenant *tenancyv1
 		return false, "", nil
 	}
 
+	// Threat model L2: the operator's namespaces delete is cluster-wide;
+	// only the admission policy confines it, so it must be enforcing.
+	if err := r.checkNamespaceDeleteGuard(ctx); err != nil {
+		return false, "", err
+	}
+
 	// The UID precondition makes sure the namespace deleted is the one just
 	// checked, not a replacement created in between.
 	err = r.Delete(ctx, ns, client.Preconditions{UID: &ns.UID}, client.PropagationPolicy(metav1.DeletePropagationBackground))
@@ -460,27 +495,51 @@ func (r *TenantReconciler) purgeNamespace(ctx context.Context, tenant *tenancyv1
 // releasePrefixes is step 3. A tenant with no live allocation has already
 // been released (or never allocated), so Release is not called again.
 // Release is itself an idempotent CAS write, so two racing reconcilers
-// still produce exactly one quarantine record (decision 6).
-func (r *TenantReconciler) releasePrefixes(ctx context.Context, tenant string) error {
+// still produce exactly one quarantine record (decision 6). A ledger that
+// is missing altogether while the Tenant's status still lists prefixes has
+// lost the allocation and its quarantine records; that is an error, not
+// "nothing to release" (threat model L7).
+func (r *TenantReconciler) releasePrefixes(ctx context.Context, tenant *tenancyv1alpha1.Tenant) error {
 	releaser, err := r.prefixReleaser()
 	if err != nil {
 		return err
 	}
 
-	allocated, err := releaser.Allocated(ctx, tenant)
+	allocated, err := releaser.Allocated(ctx, tenant.Name)
 	if err != nil {
 		return fmt.Errorf("read allocation: %w", err)
 	}
 
 	if !allocated {
-		return nil
+		return r.checkLedgerPresent(ctx, releaser, tenant)
 	}
 
-	if err := releaser.Release(ctx, tenant); err != nil {
+	if err := releaser.Release(ctx, tenant.Name); err != nil {
 		return fmt.Errorf("release: %w", err)
 	}
 
 	logf.FromContext(ctx).Info("purge step 3: address prefixes released into quarantine")
+
+	return nil
+}
+
+// checkLedgerPresent fails when the Tenant lists prefixes but the ledger
+// that should hold them, or their quarantine record, does not exist.
+func (r *TenantReconciler) checkLedgerPresent(ctx context.Context, releaser PrefixReleaser, tenant *tenancyv1alpha1.Tenant) error {
+	if !statusListsPrefixes(tenant) {
+		return nil
+	}
+
+	exists, err := releaser.LedgerExists(ctx)
+	if err != nil {
+		return fmt.Errorf("read address ledger: %w", err)
+	}
+
+	if !exists {
+		return fmt.Errorf("the address ledger is missing although status lists prefixes %s and %s; "+
+			"their quarantine cannot be recorded, so the purge is held until the ledger is restored",
+			tenant.Status.IPv4Prefix, tenant.Status.IPv6Prefix)
+	}
 
 	return nil
 }

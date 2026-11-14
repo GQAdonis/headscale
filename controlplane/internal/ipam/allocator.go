@@ -228,7 +228,7 @@ func (a *Allocator) tryAllocate(ctx context.Context, req Request) (Allocation, e
 		return Allocation{}, fmt.Errorf("%w: ledger has %q, operator has %q", ErrPoolMismatch, fp, a.pool.Fingerprint())
 	}
 
-	l, err := decodeLedgerAll(cm)
+	l, err := a.decode(cm)
 	if err != nil {
 		return Allocation{}, err
 	}

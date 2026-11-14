@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -82,4 +83,28 @@ func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
 	slices.SortFunc(targets, func(a, b Target) int { return strings.Compare(a.Tenant, b.Tenant) })
 
 	return targets, nil
+}
+
+// TenantEligible reports whether tenant would be asked now: a valid name,
+// a Tenant that exists, is neither deleting nor suspended, and is Ready.
+// It reads the one object by name (from the informer cache in the
+// operator: an indexed lookup that copies one Tenant, not the whole
+// list). A missing Tenant is not eligible; any other read error is
+// returned, and the caller treats it as not eligible (fail closed).
+func (l KubeTenantLister) TenantEligible(ctx context.Context, tenant string) (bool, error) {
+	if naming.Validate(tenant) != nil {
+		return false, nil
+	}
+
+	var t tenancyv1alpha1.Tenant
+
+	err := l.Reader.Get(ctx, client.ObjectKey{Name: tenant}, &t)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("get tenant %s: %w", tenant, err)
+	}
+
+	return Ineligibility(&t) == "" && meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady), nil
 }

@@ -48,7 +48,7 @@ func (a *Allocator) tryRelease(ctx context.Context, tenant string, seen *Allocat
 		return err
 	}
 
-	l, err := decodeLedgerAll(cm)
+	l, err := a.decode(cm)
 	if err != nil {
 		return err
 	}
@@ -98,7 +98,9 @@ func (a *Allocator) tryRelease(ctx context.Context, tenant string, seen *Allocat
 }
 
 // Allocated reports whether the tenant still holds an allocation in the
-// ledger. A missing ledger holds none.
+// ledger. A missing ledger holds none; callers for which a missing ledger
+// means lost state (the purge, while a Tenant still lists prefixes) check
+// LedgerExists.
 func (a *Allocator) Allocated(ctx context.Context, tenant string) (bool, error) {
 	l, err := a.readLedger(ctx)
 	if err != nil {
@@ -108,6 +110,16 @@ func (a *Allocator) Allocated(ctx context.Context, tenant string) (bool, error) 
 	_, ok := l.allocs[tenant]
 
 	return ok, nil
+}
+
+// LedgerExists reports whether the ledger ConfigMap exists. A ledger that
+// vanished takes every allocation and quarantine record with it, so the
+// purge treats its absence as an error while the Tenant still lists
+// prefixes (threat model L7) rather than as "nothing allocated".
+func (a *Allocator) LedgerExists(ctx context.Context) (bool, error) {
+	_, found, err := a.getLedger(ctx)
+
+	return found, err
 }
 
 // Quarantined returns every quarantine record in the ledger, expired ones
@@ -158,5 +170,22 @@ func (a *Allocator) readLedger(ctx context.Context) (ledger, error) {
 		return ledger{allocs: map[string]Allocation{}, records: map[string]QuarantineRecord{}}, nil
 	}
 
-	return decodeLedgerAll(cm)
+	return a.decode(cm)
+}
+
+// decode decodes the ledger and refuses quarantine records released
+// implausibly far in the future by this allocator's clock (threat model
+// L7): such a record would withhold its prefixes indefinitely. Every read
+// the allocator acts on goes through it.
+func (a *Allocator) decode(cm *corev1.ConfigMap) (ledger, error) {
+	l, err := decodeLedgerAll(cm)
+	if err != nil {
+		return ledger{}, err
+	}
+
+	if err := checkReleaseTimes(l, a.now()); err != nil {
+		return ledger{}, err
+	}
+
+	return l, nil
 }

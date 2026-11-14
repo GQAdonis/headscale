@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -85,9 +86,14 @@ func tenantExists(t *testing.T, c client.Client, name string) bool {
 }
 
 // drivePurge reconciles until the Tenant is gone, finalizing its namespace
-// whenever it is Terminating.
+// whenever it is Terminating. The grace clock never ends before
+// deletionTimestamp + grace (threat model L5), and the API server stamps
+// deletionTimestamp from the real clock, which may be ahead of a test
+// clock read earlier; r's clock is therefore moved up to that floor.
 func drivePurge(t *testing.T, s *securitySuite, r *TenantReconciler, name string) {
 	t.Helper()
+
+	liftClockToGraceFloor(t, s, r, name)
 
 	deadline := time.Now().Add(2 * envTimeout)
 
@@ -99,6 +105,41 @@ func drivePurge(t *testing.T, s *securitySuite, r *TenantReconciler, name string
 		require.True(t, time.Now().Before(deadline), "tenant %s not purged (last error %v)", name, err)
 		time.Sleep(envTick)
 	}
+}
+
+// liftClockToGraceFloor makes r's clock read at least the Tenant's
+// deletionTimestamp + grace.
+func liftClockToGraceFloor(t *testing.T, s *securitySuite, r *TenantReconciler, name string) {
+	t.Helper()
+
+	tenant := &tenancyv1alpha1.Tenant{}
+
+	err := s.admin.Get(context.Background(), types.NamespacedName{Name: name}, tenant)
+	if apierrors.IsNotFound(err) || (err == nil && tenant.DeletionTimestamp == nil) {
+		return
+	}
+
+	require.NoError(t, err)
+
+	floor := tenant.DeletionTimestamp.Add(r.deletionGracePeriod())
+	clock := r.Clock
+
+	if clock == nil {
+		clock = time.Now
+	}
+
+	r.Clock = func() time.Time { return later(clock(), floor) }
+}
+
+// alignClockWithDeletion moves clock up to the Tenant's deletionTimestamp
+// (see testClock.AtLeast).
+func alignClockWithDeletion(t *testing.T, s *securitySuite, clock *testClock, name string) {
+	t.Helper()
+
+	tenant := &tenancyv1alpha1.Tenant{}
+	require.NoError(t, s.admin.Get(context.Background(), types.NamespacedName{Name: name}, tenant))
+	require.NotNil(t, tenant.DeletionTimestamp)
+	clock.AtLeast(tenant.DeletionTimestamp.Time)
 }
 
 // reconcileUntilReady drives r until the Tenant is Ready.
@@ -177,6 +218,7 @@ func TestEnvtest_DeleteLifecycleAsOperator(t *testing.T) {
 	ready := reconcileUntilReady(t, s, r, name)
 
 	require.NoError(t, s.admin.Delete(ctx, ready))
+	alignClockWithDeletion(t, s, clock, name)
 
 	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 	require.NoError(t, err)
@@ -275,7 +317,10 @@ func (c *namespaceDeleteFailer) Delete(ctx context.Context, obj client.Object, o
 // deletedTenantFixture creates, as admin, a Tenant held by the finalizer
 // with purge-after already set, its prefixes and, when withNamespace, its
 // tenant namespace (as the operator, which alone may label it), then
-// deletes it.
+// deletes it and records purge-after in status as a first quiesce would
+// have (an annotation without it is ignored, threat model L5). The grace
+// clock still never ends before deletionTimestamp + grace: callers move
+// their clock past that (drivePurge does).
 func deletedTenantFixture(
 	t *testing.T,
 	s *securitySuite,
@@ -301,6 +346,12 @@ func deletedTenantFixture(
 	}
 
 	require.NoError(t, s.admin.Delete(ctx, tenant))
+
+	require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: name}, tenant))
+
+	before := tenant.DeepCopy()
+	tenant.Status.PurgeAfter = &metav1.Time{Time: purgeAfter.UTC().Truncate(time.Second)}
+	require.NoError(t, s.admin.Status().Patch(ctx, tenant, client.MergeFrom(before)))
 
 	return tenant
 }
@@ -350,6 +401,7 @@ func TestEnvtest_PurgeFailureInjection(t *testing.T) {
 			r.Releaser = rel
 
 			deletedTenantFixture(t, s, r.Allocator, tt.name, clock.Now(), true)
+			liftClockToGraceFloor(t, s, r, tt.name)
 			tt.inject(fp, nc, rel)
 
 			// Several attempts. A Terminating namespace is completed so the
@@ -477,6 +529,10 @@ func (r *raceReleaser) Allocated(ctx context.Context, tenant string) (bool, erro
 	return r.inner.Allocated(ctx, tenant)
 }
 
+func (r *raceReleaser) LedgerExists(ctx context.Context) (bool, error) {
+	return r.inner.LedgerExists(ctx)
+}
+
 func (r *raceReleaser) Release(ctx context.Context, tenant string) error {
 	r.mu.Lock()
 	r.arrived++
@@ -546,6 +602,7 @@ func TestEnvtest_ConcurrentPurgeReleasesOnce(t *testing.T) {
 			var wg sync.WaitGroup
 			for range 2 {
 				r := newR()
+				liftClockToGraceFloor(t, s, r, tt.name)
 				wg.Go(func() {
 					_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tt.name}})
 				})
@@ -624,4 +681,72 @@ func TestNamespaceDeletePolicy(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, narrowed, "the binding must not narrow the operations it covers")
 	})
+}
+
+// SEC-9 extended (threat model L2), on the shipped policy and RBAC: the
+// operator reads the namespace identity policy and binding with its own
+// credentials, and while the binding is absent it holds the purge at step
+// 2 (PurgeFailed) instead of deleting the namespace; once the binding is
+// restored the purge completes.
+func TestEnvtest_PurgeHeldWithoutNamespaceGuardBinding(t *testing.T) {
+	s := requireSecuritySuite(t)
+	ctx := context.Background()
+	name := "pf-guard"
+
+	clock := newTestClock()
+	fp := &fakeProvisioner{}
+	r := operatorPurgeReconciler(t, s, s.operator, clock, fp)
+
+	require.NoError(t, r.checkNamespaceDeleteGuard(ctx), "the shipped policy and binding satisfy the guard, read as the operator")
+
+	deletedTenantFixture(t, s, r.Allocator, name, clock.Now(), true)
+	liftClockToGraceFloor(t, s, r, name)
+
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+	require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: NamespaceIdentityPolicy}, binding))
+
+	saved := binding.DeepCopy()
+	saved.ResourceVersion, saved.UID, saved.CreationTimestamp, saved.ManagedFields = "", "", metav1.Time{}, nil
+
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+
+		restored = true
+
+		require.NoError(t, s.admin.Create(ctx, saved.DeepCopy()))
+		require.NoError(t, waitForNamespacePolicy(ctx, s.admin))
+	}
+
+	require.NoError(t, s.admin.Delete(ctx, binding))
+	t.Cleanup(restore)
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}
+
+	var lastErr error
+	for range 3 {
+		_, lastErr = r.Reconcile(ctx, req)
+	}
+
+	require.ErrorIs(t, lastErr, errNamespaceGuardNotEnforced)
+
+	tenant := &tenancyv1alpha1.Tenant{}
+	require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: name}, tenant))
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionFalse, tenancyv1alpha1.ReasonPurgeFailed)
+	require.Contains(t, meta.FindStatusCondition(tenant.Status.Conditions, tenancyv1alpha1.ConditionDeleting).Message,
+		"ValidatingAdmissionPolicyBinding tenant-namespace-identity not found")
+
+	ns := &corev1.Namespace{}
+	require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-" + name}, ns))
+	require.True(t, ns.DeletionTimestamp.IsZero(), "no namespace delete without the binding")
+
+	allocated, err := r.Allocator.Allocated(ctx, name)
+	require.NoError(t, err)
+	require.True(t, allocated, "no release")
+
+	restore()
+	drivePurge(t, s, r, name)
+	require.Len(t, quarantineRecords(t, r.Allocator, name), 1)
 }

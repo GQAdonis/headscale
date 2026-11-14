@@ -33,6 +33,10 @@
   failurePolicy Fail and matches namespace DELETE, and its binding does not
   narrow the operations it covers (no matchResources), so the operator's
   namespace deletes are confined by the policy.
+- Threat model L2: the operator ClusterRole may only `get` the
+  ValidatingAdmissionPolicy and binding named tenant-namespace-identity
+  (it checks them before every namespace delete) and holds nothing else
+  in admissionregistration.k8s.io.
 
 Usage: kustomize build deploy/base | check_rendered.py deploy/base
 """
@@ -161,6 +165,13 @@ def operator_clusterrole_violations(kind, name, doc):
         for r in sorted(resources & READ_ONLY_CLUSTER_RESOURCES):
             if verbs - READ_VERBS:
                 problems.append(f"ClusterRole/{name}: grants {sorted(verbs - READ_VERBS)} on {r} cluster-wide (B1)")
+        if "admissionregistration.k8s.io" in (rule.get("apiGroups") or []):
+            if not resources <= NAMESPACE_GUARD_RESOURCES or verbs != {"get"} or \
+                    (rule.get("resourceNames") or []) != [NAMESPACE_POLICY]:
+                problems.append(
+                    f"ClusterRole/{name}: admissionregistration.k8s.io may only grant get on "
+                    f"{sorted(NAMESPACE_GUARD_RESOURCES)} named {NAMESPACE_POLICY} (L2), "
+                    f"got {sorted(verbs)} on {sorted(resources)} names {rule.get('resourceNames')}")
     return problems
 
 
@@ -221,6 +232,7 @@ def operator_namespace_violations(docs):
 
 
 NAMESPACE_POLICY = "tenant-namespace-identity"
+NAMESPACE_GUARD_RESOURCES = {"validatingadmissionpolicies", "validatingadmissionpolicybindings"}
 
 
 def namespace_delete_violations(docs):

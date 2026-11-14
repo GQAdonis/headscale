@@ -859,3 +859,127 @@ func TestIntegration_DropLockTimeoutSurfaced(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
 }
+
+// tenantExec runs statements as tenant role user on database.
+func (s *postgresServer) tenantExec(t *testing.T, user, password, database string, statements ...string) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	cfg, err := s.admin.connConfig(user, Password(password), database)
+	require.NoError(t, err)
+
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+
+	defer func() { _ = c.Close(ctx) }()
+
+	for _, stmt := range statements {
+		_, err := c.Exec(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+}
+
+// Threat model L4: another tenant's owner role grants, inside its own
+// database, a table privilege to this tenant's role. DROP OWNED in the
+// maintenance database does not revoke that grant, so without visiting
+// the granting database DROP ROLE fails with 2BP01 on every retry. Drop
+// revokes it there and the role is dropped; the other tenant keeps its
+// database, role and table.
+func TestIntegration_DropRevokesGrantInsideAnotherDatabase(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	hostPassword := GeneratePassword()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres",
+			`DROP DATABASE IF EXISTS hs_l4_host`, `DROP ROLE IF EXISTS hs_l4_host`,
+			`DROP DATABASE IF EXISTS hs_l4_guest`, `DROP ROLE IF EXISTS hs_l4_guest`)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_l4_host", hostPassword, ownerUID("hs_l4_host")))
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_l4_guest", GeneratePassword(), ownerUID("hs_l4_guest")))
+
+	s.tenantExec(t, "hs_l4_host", hostPassword, "hs_l4_host",
+		`CREATE TABLE leak (id int)`,
+		`GRANT SELECT ON leak TO hs_l4_guest`)
+
+	dependencies := `SELECT count(*)::int FROM pg_catalog.pg_shdepend s
+	                   JOIN pg_catalog.pg_database d ON d.oid = s.dbid
+	                  WHERE d.datname = 'hs_l4_host'
+	                    AND s.refobjid = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'hs_l4_guest')`
+	require.Positive(t, s.adminQueryInt(t, dependencies), "positive control: the grant is recorded in hs_l4_host")
+
+	res, err := New(s.admin).Drop(ctx, "hs_l4_guest", ownerUID("hs_l4_guest"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+	require.Zero(t, s.dropCount(t, "hs_l4_guest"), "database and role are gone")
+
+	require.Equal(t, 2, s.dropCount(t, "hs_l4_host"), "the granting tenant is untouched")
+	s.tenantExec(t, "hs_l4_host", hostPassword, "hs_l4_host", `SELECT count(*) FROM leak`)
+}
+
+// Threat model L3: the tenant role, owner of its database, nulls the
+// database stamp. The purge still drops the database (attributed through
+// the role stamp, which the tenant cannot forge) and the role. A stamp
+// forged to name another Tenant is refused and nothing is dropped.
+func TestIntegration_DropDatabaseWithTamperedStamp(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres",
+			`DROP DATABASE IF EXISTS hs_l3_nulled`, `DROP ROLE IF EXISTS hs_l3_nulled`,
+			`DROP DATABASE IF EXISTS hs_l3_forged`, `DROP ROLE IF EXISTS hs_l3_forged`)
+	})
+
+	nulledPassword := GeneratePassword()
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_l3_nulled", nulledPassword, ownerUID("hs_l3_nulled")))
+	s.tenantExec(t, "hs_l3_nulled", nulledPassword, "hs_l3_nulled", `COMMENT ON DATABASE hs_l3_nulled IS NULL`)
+
+	res, err := New(s.admin).Drop(ctx, "hs_l3_nulled", ownerUID("hs_l3_nulled"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true, DatabaseAttributedByRole: true}, res)
+	require.Zero(t, s.dropCount(t, "hs_l3_nulled"))
+
+	forgedPassword := GeneratePassword()
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_l3_forged", forgedPassword, ownerUID("hs_l3_forged")))
+	s.tenantExec(t, "hs_l3_forged", forgedPassword, "hs_l3_forged",
+		`COMMENT ON DATABASE hs_l3_forged IS '`+OwnerComment(ownerUID("another tenant object"))+`'`)
+
+	_, err = New(s.admin).Drop(ctx, "hs_l3_forged", ownerUID("hs_l3_forged"))
+	require.ErrorIs(t, err, ErrRoleOwnsRetainedDatabase)
+	require.Equal(t, 2, s.dropCount(t, "hs_l3_forged"), "nothing is dropped")
+}
+
+// Threat model L6: DisableLogin makes the stamped role unable to log in,
+// is idempotent, and leaves a role stamped for another Tenant alone.
+func TestIntegration_DisableLogin(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	password := GeneratePassword()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres", `DROP DATABASE IF EXISTS hs_l6`, `DROP ROLE IF EXISTS hs_l6`)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, "hs_l6", password, ownerUID("hs_l6")))
+	require.NoError(t, s.ping(ctx, "hs_l6", Password(password), "hs_l6"), "positive control")
+
+	disabled, err := New(s.admin).DisableLogin(ctx, "hs_l6", ownerUID("another tenant object"))
+	require.NoError(t, err)
+	require.False(t, disabled)
+	require.NoError(t, s.ping(ctx, "hs_l6", Password(password), "hs_l6"), "a foreign UID changes nothing")
+
+	for range 2 {
+		disabled, err = New(s.admin).DisableLogin(ctx, "hs_l6", ownerUID("hs_l6"))
+		require.NoError(t, err)
+		require.True(t, disabled)
+	}
+
+	requireSQLState(t, s.ping(ctx, "hs_l6", Password(password), "hs_l6"), "28000")
+
+	res, err := New(s.admin).Drop(ctx, "hs_l6", ownerUID("hs_l6"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+}
