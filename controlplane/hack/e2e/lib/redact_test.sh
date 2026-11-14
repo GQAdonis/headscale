@@ -55,6 +55,16 @@ for kind in api auth client oauthtok; do
 	expect_eq "redact hskey-${kind}" "${got}" "token hskey-[REDACTED] end"
 done
 
+# --- a tailscale private key (LC-1/LC-4 relay probes) is redacted and scanned -
+pk="privkey:$(hex 32)"
+got=$(printf '{"k":"%s"}\n' "${pk}" | redact)
+expect_eq "redact privkey" "${got}" '{"k":"privkey:[REDACTED]"}'
+mkdir -p "${TEST_ROOT}/privkey"
+printf 'state %s\n' "${pk}" >"${TEST_ROOT}/privkey/state.txt"
+if evidence_scan "${TEST_ROOT}/privkey" >/dev/null; then fail "scan misses a privkey"; else pass; fi
+printf 'public nodekey:%s\n' "$(hex 32)" >"${TEST_ROOT}/privkey/state.txt"
+if evidence_scan "${TEST_ROOT}/privkey" >/dev/null; then pass; else fail "scan flags a public nodekey"; fi
+
 # --- a display prefix is not a credential: the scan ignores it --------------
 mkdir -p "${TEST_ROOT}/prefix"
 printf 'listed prefix hskey-api-0123456789ab\n' >"${TEST_ROOT}/prefix/list.txt"

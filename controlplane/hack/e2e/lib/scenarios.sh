@@ -76,10 +76,11 @@ sc1() {
 	obs="${obs}after 10s get tenant derp: exit ${RC} ($(head -c 200 "${ERR}" | tr '\n' ' '))"
 	if [[ ${absent} == false ]]; then
 		# Admission let it through (a FAIL): remove it so it does not hold
-		# capacity or a namespace for the rest of the run (re-review 6.6, NB2).
+		# capacity or a namespace for the rest of the run (deleted through the
+		# operator, never by editing finalizers).
 		local removed=no
 		delete_tenant derp && removed=yes
-		obs="${obs}; Tenant derp removed (finalizer dropped): ${removed}"
+		obs="${obs}; Tenant derp deleted through the operator: ${removed}"
 		run_cmd -- kubectl --context "${KCTX}" delete namespace tenant-derp --ignore-not-found --wait=false
 	fi
 	part SC-1 negativeControl "$([[ ${rejected} == true && ${absent} == true ]] && echo PASS || echo FAIL)" \

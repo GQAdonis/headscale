@@ -179,3 +179,63 @@ func TestOutside(t *testing.T) {
 		})
 	}
 }
+
+// LC-3: gamma's quarantined slot 2 is skipped, so the lowest free slot is
+// 3 in both families (slot 4 is held by sc8-1 in this fixture), and gamma's
+// slots lie below it.
+func TestFreeSlot(t *testing.T) {
+	tests := []struct {
+		name     string
+		fixture  string
+		args     []string
+		expected int
+		output   string
+	}{
+		{
+			name:     "lowest free skips quarantine",
+			fixture:  "lc3-ledger.json",
+			expected: exitHolds,
+			output:   `"ipv4":"100.64.12.0/22","ipv4Index":3,"ipv6":"fd7a:115c:a1e0:3::/64","ipv6Index":3`,
+		},
+		{
+			name:     "gamma below the free slots",
+			fixture:  "lc3-ledger.json",
+			args:     []string{"-below-ipv4", "100.64.8.0/22", "-below-ipv6", "fd7a:115c:a1e0:2::/64"},
+			expected: exitHolds,
+		},
+		{
+			name:     "a slot above the free one is violated",
+			fixture:  "lc3-ledger.json",
+			args:     []string{"-below-ipv4", "100.64.16.0/22"},
+			expected: exitViolated,
+		},
+		{
+			name:     "not a slot is violated",
+			fixture:  "lc3-ledger.json",
+			args:     []string{"-below-ipv6", "fd7a:115c:a1e0:2::/56"},
+			expected: exitViolated,
+		},
+		{
+			name:     "malformed quarantine record is a parse error",
+			fixture:  "lc3-ledger-malformed.json",
+			expected: exitUsage,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := run(t, tt.fixture, append([]string{"freeslot"}, tt.args...)...)
+			require.Equal(t, tt.expected, code, "stderr: %s", stderr)
+			require.Contains(t, stdout, tt.output)
+		})
+	}
+}
+
+// Without any ledger entry the lowest free slots are the first ones.
+func TestFreeSlotEmptyLedger(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	code := dispatch([]string{"freeslot"}, strings.NewReader(`{"data":{}}`), &stdout, &stderr)
+	require.Equal(t, exitHolds, code, stderr.String())
+	require.Contains(t, stdout.String(), `"ipv4":"100.64.0.0/22","ipv4Index":0`)
+}

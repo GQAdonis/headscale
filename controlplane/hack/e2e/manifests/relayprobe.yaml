@@ -1,0 +1,69 @@
+# Registered-key relay probe (lifecycle-acceptance design decision 3; LC-1
+# and LC-4). Template: run.sh substitutes __NAME__, __SECRET__, __ATTEMPTS__
+# and __DERPFLOOD_IMAGE__. It runs derpflood in its -key-file mode: every
+# connection to derp.know-me.tools uses the node private key of a client
+# that is registered and online in a tenant (read from that client's
+# tailscaled state by run.sh and handed over in Secret __SECRET__, created
+# from a private file and deleted right after), one connection per wave,
+# 2s apart. The summary line on stdout counts admitted and refused
+# connections and names the public node key; the private key is never
+# printed. Upstream derpprobe always uses fresh keys, which would pass
+# without the eligibility filter and prove nothing.
+#
+# Runs in e2e-clients (Pod Security restricted, no egress policy: the same
+# path to the derper as the tailscale clients).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: __NAME__
+  namespace: e2e-clients
+  labels:
+    app.kubernetes.io/name: e2e-relayprobe
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: __DERPFLOOD_IMAGE__
+      args:
+        - -url=https://derp.know-me.tools/derp
+        - -key-file=/etc/e2e-key/authkey
+        - -n=1
+        - -waves=__ATTEMPTS__
+        - -wave-gap=2s
+        # Short hold: the probe shares the key with the real client, which
+        # stays connected to the derper meanwhile.
+        - -hold=1s
+        - -timeout=15s
+      env:
+        - name: SSL_CERT_FILE
+          value: /etc/e2e-ca/ca.crt
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 65532
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+        - name: key
+          mountPath: /etc/e2e-key
+          readOnly: true
+  volumes:
+    - name: ca
+      configMap:
+        name: e2e-ca
+    - name: key
+      secret:
+        secretName: __SECRET__
+        defaultMode: 0440

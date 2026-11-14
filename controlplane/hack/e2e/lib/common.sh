@@ -55,6 +55,7 @@ redact() {
 		s/(Authorization:\s*Bearer\s+)[^\s"\\,]+/$1\[REDACTED]/gi;
 		s/(PGPASSWORD=)[^\s"\\,]+/$1\[REDACTED]/g;
 		s/(TS_AUTHKEY=)[^\s"\\,]+/$1\[REDACTED]/g;
+		s/privkey:[0-9a-f]{64}/privkey:[REDACTED]/g;
 	'
 }
 
@@ -62,6 +63,11 @@ redact() {
 # pre-auth, OAuth client and OAuth token). evidence_scan treats any match as
 # a leak; display prefixes ("hskey-api-<12 hex>") do not match it.
 HSKEY_SHAPE='hskey-(api|auth|client|oauthtok)-[0-9a-f]{12}-[0-9a-f]{64}'
+
+# PRIVKEY_SHAPE: a tailscale private key in text form (node or machine).
+# LC-1 and LC-4 read a registered client's node private key for the relay
+# probe; evidence_scan treats any match as a leak.
+PRIVKEY_SHAPE='privkey:[0-9a-f]{64}'
 
 # redact_in_place FILE: rewrite FILE through redact().
 redact_in_place() {
@@ -86,7 +92,7 @@ evidence_scan() {
 	if [[ -s ${list} ]]; then
 		grep -rIlF -f "${list}" -- "$@" >>"${hits}" 2>/dev/null
 	fi
-	grep -rIlE -- "${HSKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
+	grep -rIlE -- "${HSKEY_SHAPE}|${PRIVKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
 	rm -f "${list}"
 	if [[ -s ${hits} ]]; then
 		sort -u "${hits}"
@@ -193,22 +199,20 @@ run_with_timeout() {
 	RC=$?
 }
 
-# delete_tenant NAME: delete a Tenant the harness created (re-review 6.6,
-# NB2). The operator's deletion-guard finalizer is never removed by the
-# operator (deletion is unsupported), so a waiting delete never returns.
-# The delete is issued first, without waiting: once deletionTimestamp is
-# set the operator can no longer re-add the finalizer, which it would do
-# to a live Tenant between a finalizer patch and the delete. Then the
-# finalizer is dropped and the Tenant must be gone within 60s. Idempotent:
-# a missing Tenant succeeds. Namespace, database and other tenant
-# resources are left for the caller.
+# delete_tenant NAME [TIMEOUT]: delete a Tenant the harness created through
+# the operator (lifecycle-acceptance: real deletion; re-review 6.6 NB2
+# re-verified). `kubectl delete tenant` is issued without waiting, then the
+# Tenant must be gone within TIMEOUT seconds (default: the grace period
+# plus 210s for the purge). Finalizers are never edited: the operator
+# quiesces, keeps everything for the grace period, purges what it owns
+# (skipping what it does not) and removes its own finalizer. Idempotent: a
+# missing Tenant succeeds.
 delete_tenant() {
+	local timeout=${2:-$((GRACE_SECONDS + 210))}
 	k get tenant "$1" >/dev/null 2>&1 || return 0
 	run_cmd -- kubectl --context "${KCTX}" delete tenant "$1" --ignore-not-found --wait=false
 	((RC == 0)) || return 1
-	run_cmd -- kubectl --context "${KCTX}" patch tenant "$1" --type=merge -p '{"metadata":{"finalizers":null}}'
-	if ((RC != 0)) && ! grep -q 'NotFound' "${ERR}"; then return 1; fi
-	poll 60 2 tenant_absent "$1"
+	poll "${timeout}" 5 tenant_absent "$1"
 }
 
 # tenant_absent NAME: true when the Tenant no longer exists.
@@ -321,14 +325,18 @@ run_scenario() {
 	if [[ ${ov} == MISSING ]]; then part "${id}" oracle BLOCKED "harness" "oracle result not recorded"; ov=BLOCKED; fi
 	if [[ ${cv} == MISSING ]]; then part "${id}" negativeControl BLOCKED "harness" "negative control result not recorded"; cv=BLOCKED; fi
 
+	# PASS only when both parts are PASS. INCONCLUSIVE (LC-7: the leader
+	# kill missed the purge window on every attempt) is never PASS.
 	if [[ ${ov} == FAIL || ${cv} == FAIL ]]; then
 		verdict=FAIL
 	elif [[ ${ov} == BLOCKED || ${cv} == BLOCKED ]]; then
 		verdict=BLOCKED
-	elif [[ ${ov} == NOT_EXERCISED || ${cv} == NOT_EXERCISED ]]; then
-		verdict=NOT_EXERCISED
-	else
+	elif [[ ${ov} == INCONCLUSIVE || ${cv} == INCONCLUSIVE ]]; then
+		verdict=INCONCLUSIVE
+	elif [[ ${ov} == PASS && ${cv} == PASS ]]; then
 		verdict=PASS
+	else
+		verdict=NOT_EXERCISED
 	fi
 
 	jq -n --arg id "${id}" --arg name "${name}" --arg v "${verdict}" --arg started "${started}" \
@@ -349,7 +357,11 @@ run_scenario() {
 	# every other scenario, so its FAIL stops it too. BLOCKED isolation
 	# scenarios also stop: later results would be unjudgeable. Any SEC
 	# check FAIL stops the run (contract digest 2d31e402); the remaining
-	# SEC checks are recorded NOT_EXERCISED.
+	# SEC checks are recorded NOT_EXERCISED. SEC-9..SEC-13 (lifecycle)
+	# follow the same rule. Lifecycle scenarios (LC-*) do not stop the run:
+	# each later one checks its own preconditions, and the overall verdict
+	# requires every scenario to PASS anyway. A failed restore of SEC-13's
+	# policy binding stops the run (lifecycle_restore_failed).
 	if [[ ${STOP} == false ]]; then
 		case "${id}:${verdict}" in
 		SC-1:FAIL | SC-1:BLOCKED | SC-4:FAIL | SC-5:FAIL | SC-6:FAIL | SC-7:FAIL | SC-11:FAIL | \

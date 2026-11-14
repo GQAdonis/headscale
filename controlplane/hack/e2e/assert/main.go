@@ -1,6 +1,6 @@
 // Command assert holds the pure assertions of the tenant-isolation e2e
 // harness (controlplane/hack/e2e/run.sh, OpenSpec change
-// tenant-isolation-acceptance, task 6.2).
+// tenant-isolation-acceptance, task 6.2; lifecycle-acceptance, task 6.2).
 //
 // Each subcommand reads live cluster data (JSON on stdin or from files) and
 // exits 0 when the assertion holds, 1 when it is violated and 2 on a usage
@@ -14,6 +14,7 @@
 //	monitor-select  SC-10 Services a ServiceMonitor's selector picks
 //	prefix          SC-1/SC-2 prefix containment and an unassigned address
 //	outside         SEC-4 cluster prefixes and addresses outside a range (CGNAT)
+//	freeslot        LC-3  lowest slots neither allocated nor quarantined in the ledger
 //
 // It prints no credential: its inputs carry node keys and prefixes, which
 // are public within the cluster.
@@ -51,6 +52,7 @@ func subcommands() map[string]subcommand {
 		"monitor-select": runMonitorSelect,
 		"prefix":         runPrefix,
 		"outside":        runOutside,
+		"freeslot":       runFreeSlot,
 	}
 }
 
@@ -60,7 +62,7 @@ func main() {
 
 func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: assert <netmap-clean|disjoint|same-nodes|monitor-select|prefix|outside> [flags]")
+		fmt.Fprintln(stderr, "usage: assert <netmap-clean|disjoint|same-nodes|monitor-select|prefix|outside|freeslot> [flags]")
 
 		return exitUsage
 	}

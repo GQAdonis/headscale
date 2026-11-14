@@ -19,8 +19,9 @@
 # liveness and curl-exit checks (NM3), SEC-2 attribution and the tenant
 # PSA dry-run (NB1, NM3), SEC-5 single-database outage and forged stored
 # key (NH1, NM4), SEC-6 multi-source flood, fresh client and raised-limit
-# phase with per-pod deltas (NM5, NL4), SEC-7 finalizer-aware idempotent
-# restore and canary labelling (NB2, NL5).
+# phase with per-pod deltas (NM5, NL4), SEC-7 idempotent restore (real
+# deletion through the operator since lifecycle-acceptance; NB2) and canary
+# labelling (NL5).
 
 SA_OPERATOR="system:serviceaccount:controlplane-system:controlplane-operator"
 CGNAT=100.64.0.0/10
@@ -991,31 +992,81 @@ sec6() {
 # SEC-7 Per-tenant Postgres connection limits and template isolation hold
 # (R17/R18, H3, M2, M4).
 
-# restore_sec7: undo SEC-7 (re-review 6.6, NB2). Safe to run any number
-# of times and from any point of SEC-7: every step tolerates objects that
-# are already gone. The Tenants are deleted without waiting after their
-# deletion-guard finalizer is dropped (the operator never removes it:
-# deletion is unsupported and leaves every tenant resource in place), then
-# what the operator left (namespaces tenant-sec7c and tenant-sec7f, role
-# and database hs_sec7c) and the harness fixtures (canary, hs_sec7f) are
-# removed.
+# restore_sec7: undo SEC-7 through real deletion (lifecycle-acceptance,
+# REG-1; re-review 6.6 NB2 re-verified). Safe to run any number of times
+# and from any point of SEC-7. The template1 canary (a harness fixture) is
+# dropped; Tenants sec7c and sec7f are deleted through the operator with
+# `kubectl delete tenant` and waited for, never by editing finalizers: the
+# operator purges what it owns (hs_sec7c, both namespaces, both
+# allocations) and skips what it does not (the foreign hs_sec7f). Only
+# once Tenant sec7f is gone does the harness remove its own fixture,
+# database and role hs_sec7f. hs_sec7c is never dropped by the harness: it
+# is the operator's, and LC-2-style checks in sec7_real_delete prove the
+# purge removed it.
 restore_sec7() {
 	local rc=0 t
 	pg_admin_load || return 1
 	pg_admin template1 'DROP TABLE IF EXISTS public.e2e_canary_sec7'
 	((RC == 0)) || rc=1
 	for t in sec7c sec7f; do
+		run_cmd -- kubectl --context "${KCTX}" delete tenant "${t}" --ignore-not-found --wait=false
+		((RC == 0)) || rc=1
+	done
+	for t in sec7c sec7f; do
 		delete_tenant "${t}" || rc=1
-		run_cmd -- kubectl --context "${KCTX}" delete namespace "tenant-${t}" --ignore-not-found --wait=false
-		((RC == 0)) || rc=1
 	done
-	for t in hs_sec7c hs_sec7f; do
-		pg_admin postgres "DROP DATABASE IF EXISTS ${t} WITH (FORCE)"
-		((RC == 0)) || rc=1
-		pg_admin postgres "DROP ROLE IF EXISTS ${t}"
-		((RC == 0)) || rc=1
-	done
+	if tenant_absent sec7f; then
+		sec7_drop_foreign_fixture || rc=1
+	else
+		rc=1
+	fi
 	return "${rc}"
+}
+
+# sec7_drop_foreign_fixture: the harness's own hs_sec7f database and role.
+sec7_drop_foreign_fixture() {
+	local rc=0
+	pg_admin postgres 'DROP DATABASE IF EXISTS hs_sec7f WITH (FORCE)'
+	((RC == 0)) || rc=1
+	pg_admin postgres 'DROP ROLE IF EXISTS hs_sec7f'
+	((RC == 0)) || rc=1
+	return "${rc}"
+}
+
+# sec7_real_delete: REG-1's SEC-7 restore assertion. Deletes sec7c and
+# sec7f through the operator (both at once, so their grace periods
+# overlap), waits until both Tenants are gone, and requires hs_sec7c purged
+# (database and role absent: owned) while the foreign hs_sec7f database and
+# role still exist (skipped as not owned). Then the harness removes its own
+# hs_sec7f fixture. Sets SEC7_DEL_OK (true/false) and SEC7_DEL_OBS.
+SEC7_DEL_OK=false
+SEC7_DEL_OBS=""
+sec7_real_delete() {
+	local t gone=yes c_db c_role f_db f_role skip_ev
+	SEC7_DEL_OK=true
+	for t in sec7c sec7f; do
+		run_cmd -- kubectl --context "${KCTX}" delete tenant "${t}" --ignore-not-found --wait=false
+		((RC == 0)) || SEC7_DEL_OK=false
+	done
+	for t in sec7c sec7f; do
+		poll $((GRACE_SECONDS + 240)) 5 tenant_absent "${t}" || gone=no
+	done
+	c_db=$(db_count hs_sec7c)
+	c_role=$(role_count hs_sec7c)
+	f_db=$(db_count hs_sec7f)
+	f_role=$(role_count hs_sec7f)
+	skip_ev=$(k -n controlplane-system get events -o json 2>/dev/null |
+		jq -r '[.items[] | select(.involvedObject.kind == "Tenant" and .involvedObject.name == "sec7f" and .reason == "SkippedNotOwned") | .message] | join(" | ")')
+	[[ ${gone} == yes && ${c_db} == 0 && ${c_role} == 0 && ${f_db} == 1 && ${f_role} == 1 ]] || SEC7_DEL_OK=false
+	SEC7_DEL_OBS="restore through real deletion: kubectl delete tenant sec7c sec7f (no finalizer edits); both Tenants gone within grace+240s: ${gone}; hs_sec7c database ${c_db} role ${c_role} (owned: must be 0/0, purged); foreign hs_sec7f database ${f_db} role ${f_role} (not owned: must be 1/1, skipped); SkippedNotOwned events for sec7f: [${skip_ev}]; "
+	if [[ ${gone} == yes ]]; then
+		if sec7_drop_foreign_fixture; then
+			SEC7_DEL_OBS="${SEC7_DEL_OBS}harness then dropped its own hs_sec7f fixture; "
+		else
+			SEC7_DEL_OK=false
+			SEC7_DEL_OBS="${SEC7_DEL_OBS}dropping the harness's hs_sec7f fixture failed; "
+		fi
+	fi
 }
 
 # connection_limit: k from the operator's --tenant-db-connection-limit
@@ -1203,22 +1254,8 @@ sec7() {
 		pg_admin postgres "select md5(rolpassword) || ':' || rolconnlimit from pg_authid where rolname = 'hs_sec7f'"
 		after=$(tr -d '[:space:]' <"${OUT}")
 		[[ ${refused} == yes && ${before} == "${after}" ]] || ok=false
-		obs="${obs}Tenant sec7f over a foreign-uid hs_sec7f: DatabaseReady $(condition_reason sec7f DatabaseReady) (refused: ${refused}); role password verifier and connection limit unchanged: $([[ ${before} == "${after}" ]] && echo yes || echo no)"
-		delete_tenant sec7f
-		pg_admin postgres "select count(*) from pg_database where datname = 'hs_sec7f'"
-		observe SEC-7 "foreign database after deleting the refused Tenant" \
-			"hs_sec7f still exists after Tenant sec7f was deleted: $([[ $(tr -d '[:space:]' <"${OUT}") == 1 ]] && echo yes || echo 'no (the operator dropped a database it did not own)')"
+		obs="${obs}Tenant sec7f over a foreign-uid hs_sec7f: DatabaseReady $(condition_reason sec7f DatabaseReady) (refused: ${refused}); role password verifier and connection limit unchanged: $([[ ${before} == "${after}" ]] && echo yes || echo no); "
 	fi
-
-	local v_ok
-	case ${ok} in
-	true) v_ok=PASS ;;
-	inconclusive) v_ok=BLOCKED ;;
-	*) v_ok=FAIL ;;
-	esac
-	part SEC-7 oracle "${v_ok}" \
-		"as alpha's role open k sessions then one more; bravo Ready; alpha's role on database postgres; template1 canary vs a tenant database created afterwards (hs_sec7c; hs_alpha and hs_bravo recorded only); Tenant over a foreign tenant-uid database" \
-		"${obs}"
 
 	SECTION=SEC-7.negativeControl
 	psql_sql "${PG_ADMIN_USER}" postgres "${PG_ADMIN_PASS}" 'select current_user'
@@ -1231,6 +1268,20 @@ sec7() {
 	*) v_ok=FAIL ;;
 	esac
 	part SEC-7 negativeControl "${v_ok}" "the k-th concurrent session of alpha's role succeeds; the admin role connects to postgres" "${ctl_obs}"
+
+	# 5) The restore, through real deletion (REG-1): part of the oracle.
+	SECTION=SEC-7.oracle
+	sec7_real_delete
+	[[ ${SEC7_DEL_OK} == true ]] || ok=false
+	obs="${obs}${SEC7_DEL_OBS}"
+	case ${ok} in
+	true) v_ok=PASS ;;
+	inconclusive) v_ok=BLOCKED ;;
+	*) v_ok=FAIL ;;
+	esac
+	part SEC-7 oracle "${v_ok}" \
+		"as alpha's role open k sessions then one more; bravo Ready; alpha's role on database postgres; template1 canary vs a tenant database created afterwards (hs_sec7c; hs_alpha and hs_bravo recorded only); Tenant over a foreign tenant-uid database; restore: delete sec7c and sec7f through the operator without finalizer edits, hs_sec7c purged, foreign hs_sec7f database and role kept until the harness drops its fixture" \
+		"${obs}"
 
 	if restore_sec7; then
 		restore_pop restore_sec7

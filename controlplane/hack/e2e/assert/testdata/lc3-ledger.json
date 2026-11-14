@@ -1,0 +1,11 @@
+{
+  "apiVersion": "v1",
+  "kind": "ConfigMap",
+  "metadata": {"name": "tenant-address-ledger", "namespace": "controlplane-system"},
+  "data": {
+    "alpha": "{\"ipv4\":\"100.64.0.0/22\",\"ipv6\":\"fd7a:115c:a1e0::/64\"}",
+    "bravo": "{\"ipv4\":\"100.64.4.0/22\",\"ipv6\":\"fd7a:115c:a1e0:1::/64\"}",
+    "quarantine.gamma.0": "{\"tenant\":\"gamma\",\"ipv4\":\"100.64.8.0/22\",\"ipv6\":\"fd7a:115c:a1e0:2::/64\",\"releasedAt\":\"2026-11-14T10:00:00Z\"}",
+    "sc8-1": "{\"ipv4\":\"100.64.16.0/22\",\"ipv6\":\"fd7a:115c:a1e0:4::/64\"}"
+  }
+}

@@ -129,10 +129,11 @@ registry_digest() {
 		tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}'
 }
 
-# local_push_digest NAME: the digest the local Docker daemon recorded for
-# localhost:${REGISTRY_PORT}/NAME when it pushed it (RepoDigests).
+# local_push_digest NAME [TAG]: the digest the local Docker daemon recorded
+# for localhost:${REGISTRY_PORT}/NAME:TAG (default e2e) when it pushed it
+# (RepoDigests).
 local_push_digest() {
-	docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "localhost:${REGISTRY_PORT}/$1:e2e" 2>/dev/null |
+	docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "localhost:${REGISTRY_PORT}/$1:${2:-e2e}" 2>/dev/null |
 		sed -n "s|^localhost:${REGISTRY_PORT}/$1@\(sha256:[a-f0-9]\{64\}\)\$|\1|p" | head -n 1
 }
 
@@ -141,28 +142,31 @@ local_push_digest() {
 # push produced; the registry must serve the same digest for the tag, or
 # the step fails (review 6.4 N4: a digest read back from the tag alone
 # would pin whatever another writer pushed in between). Both digests are
-# recorded.
+# recorded. BUILD_TAG (default e2e) is the tag pushed and checked; the
+# second headscale build of LC-5 uses e2e-b in the same repository.
 build_push() {
-	local name=$1 ctx=$2 file=$3 digest local_digest
+	local name=$1 ctx=$2 file=$3 digest local_digest tag=${BUILD_TAG:-e2e}
 	shift 3
-	local host_ref="localhost:${REGISTRY_PORT}/${name}:e2e"
+	local host_ref="localhost:${REGISTRY_PORT}/${name}:${tag}"
 	run_cmd --timeout 2400 -- docker build -f "${file}" "$@" -t "${host_ref}" "${ctx}"
 	if ((RC != 0)); then STEP_NOTE="docker build ${name} failed"; return 1; fi
 	run_cmd --timeout 600 -- docker push "${host_ref}"
 	if ((RC != 0)); then STEP_NOTE="docker push ${name} failed"; return 1; fi
-	local_digest=$(local_push_digest "${name}")
-	digest=$(registry_digest "${name}" e2e)
+	local_digest=$(local_push_digest "${name}" "${tag}")
+	digest=$(registry_digest "${name}" "${tag}")
 	if [[ ! ${local_digest} =~ ^sha256:[a-f0-9]{64}$ || ! ${digest} =~ ^sha256:[a-f0-9]{64}$ || ${digest} != "${local_digest}" ]]; then
-		jq -cn --arg n "${name}" --arg l "${local_digest}" --arg d "${digest}" --arg f "${file}" \
-			'{name: $n, localDigest: $l, registryDigest: $d, digestsMatch: false, dockerfile: $f, builtFrom: "this tree"}' \
+		jq -cn --arg n "${name}" --arg t "${tag}" --arg l "${local_digest}" --arg d "${digest}" --arg f "${file}" \
+			'{name: $n, tag: $t, localDigest: $l, registryDigest: $d, digestsMatch: false, dockerfile: $f, builtFrom: "this tree"}' \
 			>>"${RUN_DIR}/images-built.jsonl"
 		STEP_NOTE="${name}: local push digest '${local_digest}' and registry digest '${digest}' are missing or differ"
 		return 1
 	fi
 	IMG_REF="k3d-${REGISTRY_NAME}:${REGISTRY_PORT}/${name}@${digest}"
-	jq -cn --arg n "${name}" --arg r "${IMG_REF}" --arg d "${digest}" --arg l "${local_digest}" --arg f "${file}" \
-		'{name: $n, ref: $r, digest: $d, localDigest: $l, registryDigest: $d, digestsMatch: true,
-		  pinnedBy: "local-push-digest==registry-digest", dockerfile: $f, builtFrom: "this tree"}' >>"${RUN_DIR}/images-built.jsonl"
+	jq -cn --arg n "${name}" --arg t "${tag}" --arg r "${IMG_REF}" --arg d "${digest}" --arg l "${local_digest}" --arg f "${file}" \
+		--arg label "${BUILD_LABEL:-}" \
+		'{name: $n, tag: $t, ref: $r, digest: $d, localDigest: $l, registryDigest: $d, digestsMatch: true,
+		  pinnedBy: "local-push-digest==registry-digest", dockerfile: $f, builtFrom: "this tree"}
+		 + (if $label == "" then {} else {buildLabel: $label} end)' >>"${RUN_DIR}/images-built.jsonl"
 	return 0
 }
 
@@ -170,8 +174,20 @@ build_images() {
 	TAILSCALE_GO_VERSION=$(awk '$1 == "tailscale.com" {print $2; exit}' "${REPO}/go.mod")
 	if [[ -z ${TAILSCALE_GO_VERSION} ]]; then STEP_NOTE="tailscale.com not found in go.mod"; return 1; fi
 
-	build_push headscale-dev "${REPO}" "${E2E_DIR}/images/headscale.Dockerfile" || return 1
+	BUILD_LABEL=a build_push headscale-dev "${REPO}" "${E2E_DIR}/images/headscale.Dockerfile" \
+		--build-arg E2E_BUILD_LABEL=a || return 1
 	HEADSCALE_REF=${IMG_REF}
+	# LC-5: the same tree with a distinct build label, pushed to the same
+	# repository (tag e2e-b), so --allowed-image-repositories at its default
+	# (the repository of --headscale-image) admits it and only the digest
+	# differs. Both digests are freshness keys (images-built.jsonl).
+	BUILD_TAG=e2e-b BUILD_LABEL=b build_push headscale-dev "${REPO}" "${E2E_DIR}/images/headscale.Dockerfile" \
+		--build-arg E2E_BUILD_LABEL=b || return 1
+	HEADSCALE2_REF=${IMG_REF}
+	if [[ ${HEADSCALE2_REF#*@} == "${HEADSCALE_REF#*@}" ]]; then
+		STEP_NOTE="the second headscale build (label b) has the same digest as the first; LC-5 needs a different one"
+		return 1
+	fi
 	build_push headscale-controlplane "${REPO}" "${REPO}/controlplane/Dockerfile" || return 1
 	OPERATOR_REF=${IMG_REF}
 	build_push derper-dev "${REPO}/controlplane/hack/derper" "${REPO}/controlplane/hack/derper/Dockerfile" \
@@ -361,6 +377,9 @@ ${config_patch}
   - path: apiserver-egress.yaml
   # Harness-only: the operator logs each /verify decision at V(1) with the
   # node-key prefix; SC-7 needs "a verify call per connecting node".
+  # Lifecycle flags of the e2e run (lifecycle-acceptance design decision
+  # 2): a 90s grace period so purges finish within the run, and quarantine
+  # in force for the whole run. Two replicas come from deploy/base.
   - target:
       kind: Deployment
       name: controlplane-operator
@@ -368,6 +387,12 @@ ${config_patch}
       - op: add
         path: /spec/template/spec/containers/0/args/-
         value: --zap-log-level=debug
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --deletion-grace-period=${E2E_DELETION_GRACE}
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --prefix-quarantine=${E2E_PREFIX_QUARANTINE}
 EOF
 	if ! base_uses_config_generator; then
 		cat >"${OVERLAY}/operator-config.yaml" <<EOF
@@ -487,10 +512,34 @@ dns_resolves() {
 # ---------------------------------------------------------------------------
 # Tenants and clients.
 
+# tenant_has_prefixes NAME: status carries both prefixes.
+tenant_has_prefixes() {
+	[[ -n $(k get tenant "$1" -o 'jsonpath={.status.ipv4Prefix}' 2>/dev/null) &&
+		-n $(k get tenant "$1" -o 'jsonpath={.status.ipv6Prefix}' 2>/dev/null) ]]
+}
+
+# apply_tenants: alpha and bravo, then (once both hold their prefixes)
+# gamma, the tenant LC-1..LC-3 delete. Created right after alpha and bravo,
+# gamma takes the next-lowest slots; LC-3 nevertheless reads the actual
+# ledger instead of assuming it.
 apply_tenants() {
 	run_cmd -- kubectl --context "${KCTX}" apply -f "${E2E_DIR}/manifests/tenants.yaml"
 	if ((RC != 0)); then STEP_NOTE="apply tenants alpha and bravo"; return 1; fi
+	if ! poll 600 5 tenant_has_prefixes alpha || ! poll 600 5 tenant_has_prefixes bravo; then
+		STEP_NOTE="alpha or bravo got no address prefixes within 600s"
+		return 1
+	fi
+	create_tenant gamma || { STEP_NOTE="apply tenant gamma"; return 1; }
 	return 0
+}
+
+# create_tenant NAME [TEMPLATE]: apply a Tenant from a template
+# (__NAME__ substituted; default manifests/lc-tenant.yaml).
+create_tenant() {
+	local name=$1 src=${2:-${E2E_DIR}/manifests/lc-tenant.yaml}
+	sed "s|__NAME__|${name}|g" "${src}" >"${WORK}/tenant-${name}.yaml"
+	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/tenant-${name}.yaml"
+	((RC == 0))
 }
 
 # Admin keys are read once SC-1 has seen the tenants Ready.
@@ -642,6 +691,13 @@ join_clients() {
 	start_client alpha-c2 alpha "${key}" || { STEP_NOTE="alpha-c2 did not reach Running"; return 1; }
 	key=$(mint_preauth bravo) || { STEP_NOTE="minting a bravo pre-auth key failed"; return 1; }
 	start_client bravo-c2 bravo "${key}" || { STEP_NOTE="bravo-c2 did not reach Running"; return 1; }
+	# gamma-c1 (lifecycle-acceptance design decision 1): the registered
+	# client whose key LC-1 probes the relay with.
+	run_cmd --timeout 960 -- kubectl --context "${KCTX}" wait tenant/gamma --for=condition=Ready --timeout=900s
+	((RC == 0)) || { STEP_NOTE="tenant gamma not Ready within 900s"; return 1; }
+	register_tenant_secrets gamma
+	key=$(secret_value tenant-gamma tenant-preauth preauth-key) || { STEP_NOTE="Secret tenant-gamma/tenant-preauth unreadable"; return 1; }
+	start_client gamma-c1 gamma "${key}" || { STEP_NOTE="gamma-c1 did not reach Running"; return 1; }
 	unset key
 	return 0
 }
