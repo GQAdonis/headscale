@@ -36,6 +36,13 @@ var DefaultBackoff = wait.Backoff{
 	Cap:      2 * time.Second,
 }
 
+// DefaultQuarantine is how long a released prefix stays unavailable for
+// reallocation (operator flag --prefix-quarantine).
+const DefaultQuarantine = 720 * time.Hour
+
+// ErrNegativeQuarantine means WithQuarantine was given a negative duration.
+var ErrNegativeQuarantine = errors.New("prefix quarantine must not be negative")
+
 const (
 	labelManagedBy = "app.kubernetes.io/managed-by"
 	managedByValue = "headscale-controlplane"
@@ -70,6 +77,10 @@ type Allocator struct {
 	key     types.NamespacedName
 	pool    Pool
 	backoff wait.Backoff
+	// quarantine is how long a released prefix stays unavailable; 0 makes
+	// it reusable at once. Release and its enforcement in allocation land
+	// with the deletion lifecycle (release-tenant-resources).
+	quarantine time.Duration
 }
 
 // Option configures an Allocator.
@@ -86,16 +97,24 @@ func WithBackoff(b wait.Backoff) Option {
 	return func(a *Allocator) { a.backoff = b }
 }
 
+// WithQuarantine sets how long a released prefix stays unavailable for
+// reallocation; 0 disables quarantine. NewAllocator refuses a negative
+// value.
+func WithQuarantine(d time.Duration) Option {
+	return func(a *Allocator) { a.quarantine = d }
+}
+
 // NewAllocator returns an Allocator over the ledger ConfigMap key. reader
 // should be uncached (for example manager.GetAPIReader()) so reads are
 // fresh; stale reads are still safe because writes are conditional.
 func NewAllocator(reader client.Reader, writer client.Writer, key types.NamespacedName, opts ...Option) (*Allocator, error) {
 	a := &Allocator{
-		reader:  reader,
-		writer:  writer,
-		key:     key,
-		pool:    DefaultPool(),
-		backoff: DefaultBackoff,
+		reader:     reader,
+		writer:     writer,
+		key:        key,
+		pool:       DefaultPool(),
+		backoff:    DefaultBackoff,
+		quarantine: DefaultQuarantine,
 	}
 	for _, opt := range opts {
 		opt(a)
@@ -109,12 +128,21 @@ func NewAllocator(reader client.Reader, writer client.Writer, key types.Namespac
 		return nil, err
 	}
 
+	if a.quarantine < 0 {
+		return nil, fmt.Errorf("%w: %s", ErrNegativeQuarantine, a.quarantine)
+	}
+
 	return a, nil
 }
 
 // Pool returns the allocator's pool.
 func (a *Allocator) Pool() Pool {
 	return a.pool
+}
+
+// Quarantine returns how long a released prefix stays unavailable.
+func (a *Allocator) Quarantine() time.Duration {
+	return a.quarantine
 }
 
 // Allocate returns the tenant's allocation, recording a new one in the

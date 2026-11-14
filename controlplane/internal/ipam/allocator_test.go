@@ -382,6 +382,28 @@ func TestNewAllocatorValidates(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidPool)
 }
 
+// extend-tenant-lifecycle-api 2.1: --prefix-quarantine reaches the
+// allocator; 0 is accepted (no quarantine) and a negative value is refused.
+func TestNewAllocatorQuarantine(t *testing.T) {
+	c := fake.NewClientBuilder().Build()
+
+	a, err := NewAllocator(c, c, ledgerKey)
+	require.NoError(t, err)
+	require.Equal(t, DefaultQuarantine, a.Quarantine())
+	require.Equal(t, 720*time.Hour, DefaultQuarantine)
+
+	a, err = NewAllocator(c, c, ledgerKey, WithQuarantine(0))
+	require.NoError(t, err)
+	require.Zero(t, a.Quarantine())
+
+	a, err = NewAllocator(c, c, ledgerKey, WithQuarantine(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, time.Hour, a.Quarantine())
+
+	_, err = NewAllocator(c, c, ledgerKey, WithQuarantine(-time.Hour))
+	require.ErrorIs(t, err, ErrNegativeQuarantine)
+}
+
 func TestCheckDisjoint(t *testing.T) {
 	a := Allocation{
 		IPv4: netip.MustParsePrefix("100.64.0.0/22"),

@@ -123,9 +123,37 @@ type TenantReconciler struct {
 	// DefaultExecTimeout.
 	ExecTimeout time.Duration
 
+	// Lifecycle holds the operator-wide deletion settings
+	// (--deletion-grace-period, --prefix-quarantine). The deletion lifecycle
+	// that consumes them lands in release-tenant-resources.
+	Lifecycle LifecycleConfig
+
 	// routeWatch is the deferred HTTPRoute watch, set by SetupWithManager
 	// when WatchRoutes is false.
 	routeWatch *routeWatch
+}
+
+// Lifecycle defaults, matching the operator flags.
+const (
+	// DefaultDeletionGracePeriod is how long a deleted Tenant is kept
+	// quiesced before its resources are purged.
+	DefaultDeletionGracePeriod = 168 * time.Hour
+	// DefaultPrefixQuarantine is how long a released address prefix stays
+	// unavailable for reallocation (ipam.DefaultQuarantine).
+	DefaultPrefixQuarantine = ipam.DefaultQuarantine
+)
+
+// LifecycleConfig holds the operator-wide tenant lifecycle settings.
+// cmd/operator validates them before the manager starts.
+type LifecycleConfig struct {
+	// DeletionGracePeriod is how long a deleted Tenant is kept quiesced
+	// before it is purged; it is always greater than zero.
+	DeletionGracePeriod time.Duration
+	// PrefixQuarantine is how long a released prefix stays unavailable for
+	// reallocation; 0 means released prefixes are reusable at once. The
+	// allocator enforces it (ipam.WithQuarantine); it is recorded here for
+	// status messages.
+	PrefixQuarantine time.Duration
 }
 
 // stageResult is the outcome of one provisioning stage.

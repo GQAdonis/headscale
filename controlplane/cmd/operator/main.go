@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -70,6 +71,52 @@ type options struct {
 	tenantDBConnectionLimit int
 	instance                instanceOptions
 	verify                  verifyOptions
+	lifecycle               lifecycleOptions
+}
+
+// lifecycleOptions are the tenant lifecycle flags. Both take headscale's
+// duration syntax, as --api-key-expiration does (so 7d and 168h are equal).
+type lifecycleOptions struct {
+	deletionGracePeriod string
+	prefixQuarantine    string
+}
+
+// Lifecycle flag defaults (operator decisions 2026-11-14).
+const (
+	defaultDeletionGracePeriod = "168h"
+	defaultPrefixQuarantine    = "720h"
+)
+
+func bindLifecycleFlags(fs *flag.FlagSet, o *lifecycleOptions) {
+	fs.StringVar(&o.deletionGracePeriod, "deletion-grace-period", defaultDeletionGracePeriod,
+		"How long a deleted Tenant is kept quiesced (instance scaled to zero, data kept) before its database, "+
+			"namespace and address prefixes are purged, in headscale's duration syntax (e.g. 7d, 168h); must be greater than zero.")
+	fs.StringVar(&o.prefixQuarantine, "prefix-quarantine", defaultPrefixQuarantine,
+		"How long a purged tenant's address prefixes stay unavailable for reallocation, in headscale's duration syntax "+
+			"(e.g. 30d, 720h); 0 makes them reusable at once.")
+}
+
+// config validates the lifecycle flags; every error names its flag.
+func (o lifecycleOptions) config() (controller.LifecycleConfig, error) {
+	grace, err := parseHeadscaleDuration(o.deletionGracePeriod)
+	if err != nil {
+		return controller.LifecycleConfig{}, fmt.Errorf("--deletion-grace-period: %w", err)
+	}
+
+	if grace <= 0 {
+		return controller.LifecycleConfig{}, fmt.Errorf("--deletion-grace-period %q must be greater than zero", o.deletionGracePeriod)
+	}
+
+	quarantine, err := parseHeadscaleDuration(o.prefixQuarantine)
+	if err != nil {
+		return controller.LifecycleConfig{}, fmt.Errorf("--prefix-quarantine: %w", err)
+	}
+
+	if quarantine < 0 {
+		return controller.LifecycleConfig{}, fmt.Errorf("--prefix-quarantine %q must not be negative", o.prefixQuarantine)
+	}
+
+	return controller.LifecycleConfig{DeletionGracePeriod: grace, PrefixQuarantine: quarantine}, nil
 }
 
 // verifyOptions configure the DERP client verification fan-out
@@ -244,6 +291,56 @@ func validateAPIKeyExpiration(value string) error {
 	return fmt.Errorf("--api-key-expiration %q must be greater than zero", value)
 }
 
+// headscaleDurationUnits maps the units of headscaleDuration to their
+// length; d, w and y are 24h, 7d and 365d, as in Prometheus model durations.
+var headscaleDurationUnits = map[string]time.Duration{
+	"ms": time.Millisecond,
+	"s":  time.Second,
+	"m":  time.Minute,
+	"h":  time.Hour,
+	"d":  24 * time.Hour,
+	"w":  7 * 24 * time.Hour,
+	"y":  365 * 24 * time.Hour,
+}
+
+// parseHeadscaleDuration parses a headscaleDuration with an optional
+// leading minus sign; a bare "0" is zero, as in Prometheus model durations.
+// The sign is accepted so that a negative value is refused by the caller's
+// range check, with a message naming the flag, rather than as a syntax
+// error.
+func parseHeadscaleDuration(value string) (time.Duration, error) {
+	body, negative := strings.CutPrefix(value, "-")
+	if body == "0" {
+		return 0, nil
+	}
+
+	if !headscaleDuration.MatchString(body) {
+		return 0, fmt.Errorf("%q is not a duration like 7d or 168h", value)
+	}
+
+	var total time.Duration
+
+	for _, term := range headscaleDurationTerm.FindAllStringSubmatch(body, -1) {
+		n, err := strconv.ParseInt(term[1], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%q: %w", value, err)
+		}
+
+		unit := headscaleDurationUnits[term[2]]
+		if n > (math.MaxInt64-int64(total))/int64(unit) {
+			return 0, fmt.Errorf("%q is out of range", value)
+		}
+
+		total += time.Duration(n) * unit
+	}
+
+	if negative {
+		total = -total
+	}
+
+	return total, nil
+}
+
 func selector(flagName, value string) (map[string]string, error) {
 	set, err := labels.ConvertSelectorToLabelsMap(value)
 	if err != nil {
@@ -400,6 +497,7 @@ func run() error {
 			"New tenant roles are refused while (tenant roles + 1) x this limit exceeds max_connections - superuser_reserved_connections - 5.")
 	bindInstanceFlags(flag.CommandLine, &opts.instance)
 	bindVerifyFlags(flag.CommandLine, &opts.verify)
+	bindLifecycleFlags(flag.CommandLine, &opts.lifecycle)
 
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -488,6 +586,11 @@ func start(opts options) error {
 		return err
 	}
 
+	lifecycle, err := opts.lifecycle.config()
+	if err != nil {
+		return err
+	}
+
 	restConfig := ctrl.GetConfigOrDie()
 
 	watchRoutes, err := gatewayAPIInstalled(restConfig)
@@ -517,7 +620,8 @@ func start(opts options) error {
 	}
 
 	allocator, err := ipam.NewAllocator(mgr.GetAPIReader(), mgr.GetClient(),
-		types.NamespacedName{Namespace: opts.namespace, Name: opts.ledgerName})
+		types.NamespacedName{Namespace: opts.namespace, Name: opts.ledgerName},
+		ipam.WithQuarantine(lifecycle.PrefixQuarantine))
 	if err != nil {
 		return fmt.Errorf("create address allocator: %w", err)
 	}
@@ -546,6 +650,7 @@ func start(opts options) error {
 		WatchRoutes:             watchRoutes,
 		OperatorServiceAccount:  types.NamespacedName{Namespace: opts.namespace, Name: opts.serviceAccount},
 		TenantDBConnectionLimit: opts.tenantDBConnectionLimit,
+		Lifecycle:               lifecycle,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up tenant controller: %w", err)
@@ -570,7 +675,9 @@ func start(opts options) error {
 	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace,
 		"pool", allocator.Pool().Fingerprint(), "postgresAdminSecret", adminSecret.String(),
 		"baseDomain", instance.BaseDomain, "headscaleImage", instance.Image,
-		"gateway", gateway.String(), "watchRoutes", watchRoutes)
+		"gateway", gateway.String(), "watchRoutes", watchRoutes,
+		"deletionGracePeriod", lifecycle.DeletionGracePeriod.String(),
+		"prefixQuarantine", lifecycle.PrefixQuarantine.String())
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		return fmt.Errorf("run manager: %w", err)

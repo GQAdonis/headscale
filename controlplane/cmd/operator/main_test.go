@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/controller"
 	"github.com/juanfont/headscale/controlplane/internal/verify"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
@@ -339,4 +340,105 @@ func TestCacheSyncCheck(t *testing.T) {
 
 	require.NoError(t, cacheSyncCheck(fakeSyncer{synced: true})(req))
 	require.Error(t, cacheSyncCheck(fakeSyncer{synced: false})(req))
+}
+
+// lifecycleFlags parses args with only the lifecycle flags bound, so every
+// case exercises the real flag names and defaults.
+func lifecycleFlags(t *testing.T, args ...string) lifecycleOptions {
+	t.Helper()
+
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+
+	var o lifecycleOptions
+	bindLifecycleFlags(fs, &o)
+	require.NoError(t, fs.Parse(args))
+
+	return o
+}
+
+// extend-tenant-lifecycle-api, scenario "Defaults": 168h grace, 720h
+// quarantine.
+func TestLifecycleFlagDefaults(t *testing.T) {
+	cfg, err := lifecycleFlags(t).config()
+	require.NoError(t, err)
+	require.Equal(t, 168*time.Hour, cfg.DeletionGracePeriod)
+	require.Equal(t, 720*time.Hour, cfg.PrefixQuarantine)
+	require.Equal(t, controller.LifecycleConfig{
+		DeletionGracePeriod: controller.DefaultDeletionGracePeriod,
+		PrefixQuarantine:    controller.DefaultPrefixQuarantine,
+	}, cfg)
+}
+
+// Scenario "Zero grace period refused": zero and negative values are
+// refused and the error names the flag.
+func TestDeletionGracePeriodMustBePositive(t *testing.T) {
+	for _, value := range []string{"0", "0s", "0h0m", "0d", "-1h", "-1s", "-7d"} {
+		t.Run("refuses "+value, func(t *testing.T) {
+			_, err := lifecycleFlags(t, "--deletion-grace-period="+value).config()
+			require.ErrorContains(t, err, "--deletion-grace-period")
+			require.ErrorContains(t, err, "greater than zero")
+		})
+	}
+
+	for value, expected := range map[string]time.Duration{
+		"90s":   90 * time.Second,
+		"7d":    168 * time.Hour,
+		"1w":    168 * time.Hour,
+		"1d12h": 36 * time.Hour,
+		"1ms":   time.Millisecond,
+	} {
+		t.Run("accepts "+value, func(t *testing.T) {
+			cfg, err := lifecycleFlags(t, "--deletion-grace-period="+value).config()
+			require.NoError(t, err)
+			require.Equal(t, expected, cfg.DeletionGracePeriod)
+		})
+	}
+}
+
+// Scenarios "Negative quarantine refused" and "Zero quarantine accepted".
+func TestPrefixQuarantineMustNotBeNegative(t *testing.T) {
+	for _, value := range []string{"-1h", "-1s", "-30d"} {
+		t.Run("refuses "+value, func(t *testing.T) {
+			_, err := lifecycleFlags(t, "--prefix-quarantine="+value).config()
+			require.ErrorContains(t, err, "--prefix-quarantine")
+			require.ErrorContains(t, err, "must not be negative")
+		})
+	}
+
+	for _, value := range []string{"0", "0s", "0h", "0d", "0h0m"} {
+		t.Run("accepts "+value, func(t *testing.T) {
+			cfg, err := lifecycleFlags(t, "--prefix-quarantine="+value).config()
+			require.NoError(t, err)
+			require.Zero(t, cfg.PrefixQuarantine)
+		})
+	}
+
+	cfg, err := lifecycleFlags(t, "--prefix-quarantine=30d").config()
+	require.NoError(t, err)
+	require.Equal(t, 720*time.Hour, cfg.PrefixQuarantine)
+}
+
+// Malformed values are refused by the parser, and the error still names
+// the flag.
+func TestLifecycleFlagsRejectMalformed(t *testing.T) {
+	for _, value := range []string{"", "forever", "1.5h", "h", "--1h", "1h-", "99999999999999999999y"} {
+		t.Run("grace "+value, func(t *testing.T) {
+			_, err := lifecycleFlags(t, "--deletion-grace-period="+value).config()
+			require.ErrorContains(t, err, "--deletion-grace-period")
+		})
+
+		t.Run("quarantine "+value, func(t *testing.T) {
+			_, err := lifecycleFlags(t, "--prefix-quarantine="+value).config()
+			require.ErrorContains(t, err, "--prefix-quarantine")
+		})
+	}
+}
+
+func TestParseHeadscaleDurationOverflow(t *testing.T) {
+	_, err := parseHeadscaleDuration("300y")
+	require.ErrorContains(t, err, "out of range")
+
+	got, err := parseHeadscaleDuration("292y")
+	require.NoError(t, err)
+	require.Equal(t, 292*365*24*time.Hour, got)
 }

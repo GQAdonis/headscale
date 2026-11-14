@@ -34,9 +34,15 @@ const (
 	// namespace routes <name>.<base-domain> to the tenant Service and that
 	// the shared Gateway has accepted it with all references resolved.
 	ConditionRouteReady = "RouteReady"
-	// ConditionDeleting is set when deletion has been requested. It is always
-	// False in this release, with reason DeletionNotSupported.
+	// ConditionDeleting is set when deletion has been requested. Its reasons
+	// are GracePeriod (quiesced, data kept until status.purgeAfter), Purging
+	// and PurgeFailed. Until the deletion lifecycle is implemented it is
+	// False with reason DeletionNotSupported.
 	ConditionDeleting = "Deleting"
+	// ConditionSuspended reports whether the tenant is suspended
+	// (spec.suspend). While it is True, Ready is False with reason
+	// Suspended.
+	ConditionSuspended = "Suspended"
 )
 
 // Condition reasons. Reasons are CamelCase machine-readable values.
@@ -56,6 +62,27 @@ const (
 	// immutable and the operator does not replace it; an administrator must
 	// delete the binding (security review 6.4, B1).
 	ReasonRBACConflict = "RBACConflict"
+)
+
+// Lifecycle reasons: deletion (on Deleting), suspension (on Ready and
+// Suspended) and per-tenant upgrade (on InstanceReady).
+const (
+	// ReasonGracePeriod means the deleted tenant is quiesced and its data is
+	// kept until status.purgeAfter.
+	ReasonGracePeriod = "GracePeriod"
+	// ReasonPurging means the grace period has ended and the tenant's
+	// database, namespace and address prefixes are being released.
+	ReasonPurging = "Purging"
+	// ReasonPurgeFailed means a purge step failed; it is retried and the
+	// finalizer stays until every step has completed.
+	ReasonPurgeFailed = "PurgeFailed"
+	// ReasonSuspended means spec.suspend is true: the instance is scaled to
+	// zero and its route removed, with all data kept.
+	ReasonSuspended = "Suspended"
+	// ReasonUpgrading means the instance Deployment is rolling out a new
+	// headscale image; status.headscaleImage keeps the previous image until
+	// the rollout completes.
+	ReasonUpgrading = "Upgrading"
 )
 
 // Reasons reported on the DatabaseReady condition.
@@ -146,13 +173,34 @@ const (
 // namespace.
 const AnnotationTenantUID = "tenancy.know-me.tools/tenant-uid"
 
+// AnnotationPurgeAfter carries, on a deleted Tenant, the RFC 3339 time after
+// which its resources are purged. It is written once, when the deleted
+// Tenant is first quiesced (quiesce time + --deletion-grace-period), and is
+// never recomputed, so an operator restart neither extends nor shortens the
+// grace period. status.purgeAfter mirrors it.
+const AnnotationPurgeAfter = "tenancy.know-me.tools/purge-after"
+
 // TenantSpec is the desired state of a Tenant.
 //
 // The tenant name (metadata.name) is the tenant's identity: every derived
 // identifier (namespace, database, hostname, MagicDNS domain) is computed
-// from it. The spec has no fields yet; later changes add optional fields
-// without breaking existing objects.
-type TenantSpec struct{}
+// from it. Every spec field is optional, so an empty spec is valid.
+type TenantSpec struct {
+	// Suspend scales the tenant's headscale instance to zero and removes its
+	// route while keeping all of its data. Absent and false are the same.
+	// +kubebuilder:default=false
+	// +optional
+	Suspend bool `json:"suspend,omitempty"`
+
+	// HeadscaleImage overrides the operator's --headscale-image for this
+	// tenant. It must be pinned by digest: <repo>[:tag]@sha256:<64 lowercase
+	// hex>. Whether the image exists is not checked at admission. Empty
+	// means the operator default.
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[^@\\s]+(:[^@\\s/]+)?@sha256:[a-f0-9]{64}$')`,message="headscaleImage must be pinned by digest: <repo>[:tag]@sha256:<64 lowercase hex>"
+	// +optional
+	HeadscaleImage string `json:"headscaleImage,omitempty"`
+}
 
 // TenantStatus is the observed state of a Tenant.
 type TenantStatus struct {
@@ -204,6 +252,17 @@ type TenantStatus struct {
 	// never the key.
 	// +optional
 	PreAuthKeySecret string `json:"preAuthKeySecret,omitempty"`
+
+	// PurgeAfter is, for a deleted Tenant, the time after which its
+	// resources are purged. It mirrors annotation
+	// tenancy.know-me.tools/purge-after.
+	// +optional
+	PurgeAfter *metav1.Time `json:"purgeAfter,omitempty"`
+
+	// HeadscaleImage is the image the tenant's instance has fully rolled
+	// out. It changes only after a rollout completes.
+	// +optional
+	HeadscaleImage string `json:"headscaleImage,omitempty"`
 }
 
 // Tenant is one isolated headscale tailnet served by its own headscale
@@ -226,6 +285,7 @@ type Tenant struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// +kubebuilder:default={}
 	// +optional
 	Spec TenantSpec `json:"spec,omitempty"`
 	// +optional

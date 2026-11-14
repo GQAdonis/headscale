@@ -64,13 +64,32 @@ spec:
           metadata:
             type: object
           spec:
+            default: {}
             description: |-
               TenantSpec is the desired state of a Tenant.
 
               The tenant name (metadata.name) is the tenant's identity: every derived
               identifier (namespace, database, hostname, MagicDNS domain) is computed
-              from it. The spec has no fields yet; later changes add optional fields
-              without breaking existing objects.
+              from it. Every spec field is optional, so an empty spec is valid.
+            properties:
+              headscaleImage:
+                description: |-
+                  HeadscaleImage overrides the operator's --headscale-image for this
+                  tenant. It must be pinned by digest: <repo>[:tag]@sha256:<64 lowercase
+                  hex>. Whether the image exists is not checked at admission. Empty
+                  means the operator default.
+                maxLength: 512
+                type: string
+                x-kubernetes-validations:
+                - message: 'headscaleImage must be pinned by digest: <repo>[:tag]@sha256:<64
+                    lowercase hex>'
+                  rule: self.matches('^[^@\\s]+(:[^@\\s/]+)?@sha256:[a-f0-9]{64}$')
+              suspend:
+                default: false
+                description: |-
+                  Suspend scales the tenant's headscale instance to zero and removes its
+                  route while keeping all of its data. Absent and false are the same.
+                type: boolean
             type: object
           status:
             description: TenantStatus is the observed state of a Tenant.
@@ -146,6 +165,11 @@ spec:
                   DatabaseName is the Postgres database and role identifier,
                   hs_<name> with hyphens mapped to underscores.
                 type: string
+              headscaleImage:
+                description: |-
+                  HeadscaleImage is the image the tenant's instance has fully rolled
+                  out. It changes only after a rollout completes.
+                type: string
               hostname:
                 description: Hostname is the public headscale hostname, <name>.know-me.tools.
                 type: string
@@ -177,6 +201,13 @@ spec:
                   PreAuthKeySecret names the Secret in the tenant namespace holding the
                   tenant user's single-use pre-auth key. Only the name is recorded,
                   never the key.
+                type: string
+              purgeAfter:
+                description: |-
+                  PurgeAfter is, for a deleted Tenant, the time after which its
+                  resources are purged. It mirrors annotation
+                  tenancy.know-me.tools/purge-after.
+                format: date-time
                 type: string
             type: object
         type: object

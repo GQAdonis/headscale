@@ -32,8 +32,8 @@ const (
 	// tenantNamespacePrefix starts every tenant namespace; it equals the
 	// prefix internal/naming derives (tenant-<name>), pinned by a test.
 	tenantNamespacePrefix = "tenant-"
-	postgresPort       = 5432
-	dnsPort            = 53
+	postgresPort          = 5432
+	dnsPort               = 53
 )
 
 // ErrNetworkConfig reports an invalid NetworkConfig.

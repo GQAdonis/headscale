@@ -44,7 +44,7 @@ func checkConfigDERP(body string) []error {
 			// URLs is a pointer so a missing (or null) key is told
 			// apart from an explicit empty list.
 			URLs  *[]string `yaml:"urls"`
-			Paths []string `yaml:"paths"`
+			Paths []string  `yaml:"paths"`
 		} `yaml:"derp"`
 	}
 
