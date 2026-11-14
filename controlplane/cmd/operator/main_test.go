@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -441,4 +442,63 @@ func TestParseHeadscaleDurationOverflow(t *testing.T) {
 	got, err := parseHeadscaleDuration("292y")
 	require.NoError(t, err)
 	require.Equal(t, 292*365*24*time.Hour, got)
+}
+
+// Threat model L14: --allowed-image-repositories defaults to the
+// repository of --headscale-image.
+func TestAllowedImageRepositoriesDefault(t *testing.T) {
+	cfg, err := defaultInstanceOptions(t).instanceConfig("controlplane-system")
+	require.NoError(t, err)
+	require.Equal(t, []string{"localhost/headscale-dev"}, cfg.AllowedImageRepositories)
+
+	o := defaultInstanceOptions(t)
+	o.image = "registry.local:5000/team/headscale:v0.30.0@sha256:" + strings.Repeat("c", 64)
+
+	cfg, err = o.instanceConfig("controlplane-system")
+	require.NoError(t, err)
+	require.Equal(t, []string{"registry.local:5000/team/headscale"}, cfg.AllowedImageRepositories,
+		"the default is the repository before @, minus the :tag, keeping the registry port")
+}
+
+func TestAllowedImageRepositoriesFlag(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		wantErr  bool
+	}{
+		{name: "unset", args: nil, expected: []string{"localhost/headscale-dev"}},
+		{name: "single", args: []string{"--allowed-image-repositories=ghcr.io/org/headscale"}, expected: []string{"ghcr.io/org/headscale"}},
+		{
+			name:     "list with spaces and prefix",
+			args:     []string{"--allowed-image-repositories= ghcr.io/org/ , localhost/headscale-dev"},
+			expected: []string{"ghcr.io/org/", "localhost/headscale-dev"},
+		},
+		{name: "empty entry", args: []string{"--allowed-image-repositories=ghcr.io/org/headscale,"}, wantErr: true},
+		{name: "tag", args: []string{"--allowed-image-repositories=ghcr.io/org/headscale:v1"}, wantErr: true},
+		{name: "digest", args: []string{"--allowed-image-repositories=ghcr.io/org/headscale@sha256:" + strings.Repeat("a", 64)}, wantErr: true},
+		{name: "uppercase", args: []string{"--allowed-image-repositories=GHCR.io/org"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+
+			var o instanceOptions
+			bindInstanceFlags(fs, &o)
+			require.NoError(t, fs.Parse(tt.args))
+
+			o.image = testImage
+
+			cfg, err := o.instanceConfig("controlplane-system")
+			if tt.wantErr {
+				require.ErrorContains(t, err, "--allowed-image-repositories")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, cfg.AllowedImageRepositories)
+		})
+	}
 }

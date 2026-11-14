@@ -185,6 +185,7 @@ func (o verifyOptions) config() (cfg verify.Config, enabled bool, err error) {
 type instanceOptions struct {
 	baseDomain           string
 	image                string
+	allowedRepositories  string
 	apiKeyExpiration     string
 	preAuthKeyExpiration time.Duration
 	logLevel             string
@@ -217,6 +218,10 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 	fs.StringVar(&o.image, "headscale-image", "",
 		"Required. headscale image for tenant instances, pinned by digest (<repo>[:tag]@sha256:<64 hex>). "+
 			"There is no default: released images up to 0.29.x do not serve the HTTP /api/v1 this operator calls.")
+	fs.StringVar(&o.allowedRepositories, "allowed-image-repositories", "",
+		"Comma-separated image repositories (or prefixes ending in \"/\") a Tenant's spec.headscaleImage may come from. "+
+			"Empty means the repository of --headscale-image (everything before \"@\", minus any :tag). "+
+			"--headscale-image itself is always allowed.")
 	fs.StringVar(&o.apiKeyExpiration, "api-key-expiration", controller.DefaultAPIKeyExpiration,
 		"Lifetime of minted admin API keys, in headscale's duration syntax (e.g. 90d, 720h).")
 	fs.DurationVar(&o.preAuthKeyExpiration, "preauth-key-expiration", controller.DefaultPreAuthKeyExpiration,
@@ -387,6 +392,11 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
 		return controller.InstanceConfig{}, fmt.Errorf("--headscale-image: %w", err)
 	}
 
+	allowed, err := parseAllowedImageRepositories(o.allowedRepositories, o.image)
+	if err != nil {
+		return controller.InstanceConfig{}, err
+	}
+
 	if err := validateAPIKeyExpiration(o.apiKeyExpiration); err != nil {
 		return controller.InstanceConfig{}, err
 	}
@@ -422,16 +432,40 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
 	}
 
 	return controller.InstanceConfig{
-		BaseDomain:           o.baseDomain,
-		Image:                o.image,
-		Network:              network,
-		DERP:                 derp,
-		LogLevel:             o.logLevel,
-		StorageSize:          size,
-		StorageClassName:     o.storageClass,
-		APIKeyExpiration:     o.apiKeyExpiration,
-		PreAuthKeyExpiration: o.preAuthKeyExpiration,
+		BaseDomain:               o.baseDomain,
+		Image:                    o.image,
+		AllowedImageRepositories: allowed,
+		Network:                  network,
+		DERP:                     derp,
+		LogLevel:                 o.logLevel,
+		StorageSize:              size,
+		StorageClassName:         o.storageClass,
+		APIKeyExpiration:         o.apiKeyExpiration,
+		PreAuthKeyExpiration:     o.preAuthKeyExpiration,
 	}, nil
+}
+
+// parseAllowedImageRepositories parses --allowed-image-repositories. An
+// empty value means the repository of the default image (threat model
+// L14); an explicit value must list only valid repositories or prefixes.
+func parseAllowedImageRepositories(value, defaultImage string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return []string{workload.ImageRepository(defaultImage)}, nil
+	}
+
+	parts := strings.Split(value, ",")
+	allowed := make([]string, 0, len(parts))
+
+	for _, part := range parts {
+		prefix := strings.TrimSpace(part)
+		if err := workload.ValidateRepositoryPrefix(prefix); err != nil {
+			return nil, fmt.Errorf("--allowed-image-repositories: %w", err)
+		}
+
+		allowed = append(allowed, prefix)
+	}
+
+	return allowed, nil
 }
 
 func (o instanceOptions) networkConfig(operatorNamespace string) (workload.NetworkConfig, error) {
@@ -675,6 +709,7 @@ func start(opts options) error {
 	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace,
 		"pool", allocator.Pool().Fingerprint(), "postgresAdminSecret", adminSecret.String(),
 		"baseDomain", instance.BaseDomain, "headscaleImage", instance.Image,
+		"allowedImageRepositories", instance.AllowedImageRepositories,
 		"gateway", gateway.String(), "watchRoutes", watchRoutes,
 		"deletionGracePeriod", lifecycle.DeletionGracePeriod.String(),
 		"prefixQuarantine", lifecycle.PrefixQuarantine.String())

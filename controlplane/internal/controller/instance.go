@@ -58,8 +58,13 @@ type PodExecutor interface {
 type InstanceConfig struct {
 	// BaseDomain is --base-domain; empty means naming.BaseDomain.
 	BaseDomain string
-	// Image is the headscale image, pinned by digest.
+	// Image is the default headscale image, pinned by digest. A Tenant's
+	// spec.headscaleImage overrides it (image.go).
 	Image string
+	// AllowedImageRepositories are the repositories (or prefixes ending in
+	// "/") a spec.headscaleImage override may come from; empty means the
+	// repository of Image. Image itself is always allowed.
+	AllowedImageRepositories []string
 	// Network names the peers in the tenant allow NetworkPolicies.
 	Network workload.NetworkConfig
 	// DERP is the shared DERP region (seam for shared-derp-verify-fanout);
@@ -168,9 +173,11 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
 // succeeds once the Deployment is available. For a suspended tenant the
 // Deployment is converged to 0 replicas and the stage reports
 // InstanceReady=False/Suspended, which runStages does not count as a
-// failure (suspend.go).
+// failure (suspend.go). The image is spec.headscaleImage or the operator
+// default; status.headscaleImage follows it only once rolled out (image.go).
 func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
-	if err := workload.ValidateImage(r.Instance.Image); err != nil {
+	image, err := r.desiredImage(tenant)
+	if err != nil {
 		return configInvalid(err)
 	}
 
@@ -188,7 +195,7 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 	params := workload.Params{
 		Tenant:             tenant.Name,
 		Namespace:          ids.Namespace,
-		Image:              r.Instance.Image,
+		Image:              image,
 		Rendered:           rendered,
 		StorageSize:        r.Instance.StorageSize,
 		StorageClassName:   r.Instance.StorageClassName,
@@ -212,13 +219,26 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 		}
 	}
 
-	deploy, err := r.ensureDeployment(ctx, workload.Deployment(params))
+	deploy, previousImage, err := r.ensureDeployment(ctx, workload.Deployment(params))
 	if err != nil {
 		return apiError("apply Deployment "+workload.DeploymentName+" in "+ids.Namespace, err)
 	}
 
+	if previousImage != "" && previousImage != image {
+		r.recordImageChange(ctx, tenant, previousImage, image)
+	}
+
 	if params.Suspended {
+		// 0 replicas: no rollout completes, so status.headscaleImage keeps
+		// the image that last ran until the tenant resumes.
 		return suspendedInstance(ids.Namespace, deploy)
+	}
+
+	switch running := tenant.Status.HeadscaleImage; {
+	case rolloutComplete(deploy, image):
+		tenant.Status.HeadscaleImage = image
+	case running != "" && running != image:
+		return upgradingInstance(ids.Namespace, running, image)
 	}
 
 	if !deploymentAvailable(deploy) {
@@ -375,32 +395,40 @@ func (r *TenantReconciler) ensureService(ctx context.Context, desired *corev1.Se
 }
 
 // ensureDeployment converges the Deployment and returns it as last read or
-// written, for the availability check. The replica count is compared
-// besides the spec hash: a scale to 0 that bypassed the hash (the suspend
-// fallback, or kubectl scale) must still be undone on resume.
-func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) (*appsv1.Deployment, error) {
+// written, for the availability check, plus the image its pod template had
+// before an update ("" when it was created or not rewritten). The replica
+// count is compared besides the spec hash: a scale to 0 that bypassed the
+// hash (the suspend fallback, or kubectl scale) must still be undone on
+// resume. The image is part of the hashed spec, so an image change always
+// rewrites the template and rolls the pod.
+func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) (*appsv1.Deployment, string, error) {
 	hash := specHash(desired.Spec)
 	withSpecHash(desired, hash)
 
 	existing := &appsv1.Deployment{}
+
+	var previousImage string
 
 	err := r.upsert(ctx, desired, existing,
 		func() bool {
 			return existing.Annotations[workload.AnnotationSpecHash] == hash &&
 				equality.Semantic.DeepEqual(existing.Spec.Replicas, desired.Spec.Replicas)
 		},
-		func() { existing.Spec = desired.Spec })
+		func() {
+			previousImage = deploymentImage(existing)
+			existing.Spec = desired.Spec
+		})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// upsert leaves existing empty when it created desired; Create filled
 	// desired from the API server's answer.
 	if existing.Name == "" {
-		return desired, nil
+		return desired, "", nil
 	}
 
-	return existing, nil
+	return existing, previousImage, nil
 }
 
 // ensureAllowPolicies converges the tenant's allow NetworkPolicies and
