@@ -109,3 +109,23 @@ func TestConnConfigSetsStatementAndLockTimeouts(t *testing.T) {
 	require.Equal(t, "30s", cfg.RuntimeParams["statement_timeout"])
 	require.Equal(t, "10s", cfg.RuntimeParams["lock_timeout"])
 }
+
+// Security review R-02: admin sessions pin the GUCs a database owner could
+// otherwise set for them with ALTER DATABASE ... SET; tenant sessions
+// (connConfig) are left at the server's defaults.
+func TestAdminConnConfigPinsSessionSettings(t *testing.T) {
+	admin, err := ParseAdminSecret(validAdminData())
+	require.NoError(t, err)
+
+	for _, database := range []string{"postgres", "hs_bravo"} {
+		cfg, err := admin.adminConnConfig(database)
+		require.NoError(t, err)
+		require.Equal(t, "off", cfg.RuntimeParams["default_transaction_read_only"], database)
+		require.Equal(t, "pg_catalog", cfg.RuntimeParams["search_path"], database)
+	}
+
+	tenant, err := admin.connConfig("hs_alpha", Password("tenant-password"), "hs_alpha")
+	require.NoError(t, err)
+	require.NotContains(t, tenant.RuntimeParams, "default_transaction_read_only")
+	require.NotContains(t, tenant.RuntimeParams, "search_path")
+}

@@ -22,6 +22,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
@@ -123,6 +124,10 @@ func (f *fakeReleaser) Allocated(ctx context.Context, tenant string) (bool, erro
 
 func (f *fakeReleaser) LedgerExists(ctx context.Context) (bool, error) {
 	return f.inner.LedgerExists(ctx)
+}
+
+func (f *fakeReleaser) Quarantined(ctx context.Context) ([]ipam.QuarantineRecord, error) {
+	return f.inner.Quarantined(ctx)
 }
 
 func (f *fakeReleaser) set(releaseErr, allocatedErr error) {
@@ -597,12 +602,37 @@ func TestDeleteForeignNamespaceIsNotDeleted(t *testing.T) {
 	require.Len(t, h.events(eventReasonSkippedNotOwned), 1)
 }
 
-// Decision 3 and threat model L3: a role stamped ours that owns a database
-// stamped for another Tenant cannot be resolved by a retry; the message
-// says operator action is needed.
-func TestDeleteRoleOwnsRetainedDatabaseNeedsAction(t *testing.T) {
+// Security review R-01: a database dropped although it carried another
+// Tenant's stamp (forged by the tenant role that owns it) is recorded in a
+// DatabaseStampForged Warning event, not DatabaseStampMissing, and the
+// purge completes.
+func TestDeleteForgedDatabaseStampRecorded(t *testing.T) {
 	h := newDeleteHarness(t, newTenant("alpha"))
-	h.fp.setDrop(pgprovision.DropResult{}, pgprovision.ErrRoleOwnsRetainedDatabase)
+	h.fp.setDrop(pgprovision.DropResult{
+		DatabaseDropped: true, RoleDropped: true, DatabaseAttributedByRole: true, DatabaseStampForged: true,
+	}, nil)
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	h.clock.Advance(testGrace)
+	h.purgeToCompletion()
+
+	forged := h.events(eventReasonDatabaseStampForged)
+	require.NotEmpty(t, forged)
+	require.Equal(t, corev1.EventTypeWarning, forged[0].Type)
+	require.Contains(t, forged[0].Message, "hs_alpha")
+	require.Empty(t, h.events(eventReasonDatabaseStampMissing), "a forged stamp is reported as forged")
+}
+
+// Security review R-02: a Drop that fails on a grant in another database
+// sets PurgeFailed with a message naming the blocking database; a database
+// Drop reopened is recorded in a Warning event even when Drop then failed.
+func TestDeleteBlockingDatabaseNamedInPurgeFailed(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.fp.setDrop(pgprovision.DropResult{DatabaseDropped: true, ReconnectedDatabases: []string{"hs_bravo"}},
+		errors.New(`drop role hs_alpha: revoke role privileges in database "hs_bravo": permission denied`))
 	h.delete()
 
 	_, err := h.reconcile()
@@ -611,13 +641,19 @@ func TestDeleteRoleOwnsRetainedDatabaseNeedsAction(t *testing.T) {
 	h.clock.Advance(testGrace)
 
 	_, err = h.reconcile()
-	require.ErrorIs(t, err, pgprovision.ErrRoleOwnsRetainedDatabase)
+	require.Error(t, err)
 
 	cond := deletingCondition(t, h.tenant())
 	require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
-	require.Contains(t, cond.Message, "operator action needed")
+	require.Contains(t, cond.Message, "purge step 1 (drop database")
+	require.Contains(t, cond.Message, `"hs_bravo"`)
 	require.True(t, h.namespaceExists())
 	require.True(t, h.allocated())
+
+	reopened := h.events(eventReasonDependentDatabaseReopened)
+	require.NotEmpty(t, reopened)
+	require.Equal(t, corev1.EventTypeWarning, reopened[0].Type)
+	require.Contains(t, reopened[0].Message, "hs_bravo")
 }
 
 // Threat model L5: an unparseable purge-after annotation, whether it

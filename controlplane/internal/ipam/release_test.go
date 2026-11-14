@@ -548,6 +548,18 @@ func TestLedger_FutureReleasedAtIsCorrupt(t *testing.T) {
 		require.ErrorIs(t, err, ErrLedgerCorrupt)
 	})
 
+	// Security review R-05b: a replica a couple of minutes ahead (beyond
+	// the old one-minute limit) no longer fails the ledger closed.
+	t.Run("two minutes ahead accepted", func(t *testing.T) {
+		require.Equal(t, 5*time.Minute, MaxReleasedAtSkew)
+
+		a := newAllocator(t, newLedgerClient(clk.Now().Add(2*time.Minute)),
+			WithQuarantine(time.Hour), WithClock(clk.Now))
+
+		_, err := a.Quarantined(context.Background())
+		require.NoError(t, err)
+	})
+
 	t.Run("within skew", func(t *testing.T) {
 		ctx := context.Background()
 		a := newAllocator(t, newLedgerClient(clk.Now().Add(MaxReleasedAtSkew)),

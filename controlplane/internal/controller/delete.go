@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,8 +22,8 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/naming"
-	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
@@ -38,6 +40,9 @@ type PrefixReleaser interface {
 	// LedgerExists reports whether the address ledger exists, so a ledger
 	// that vanished is not mistaken for a released allocation.
 	LedgerExists(ctx context.Context) (bool, error)
+	// Quarantined returns every quarantine record in the ledger, so a
+	// missing allocation can be told apart from a released one.
+	Quarantined(ctx context.Context) ([]ipam.QuarantineRecord, error)
 }
 
 // Event reasons recorded on a Tenant during deletion.
@@ -48,6 +53,14 @@ const (
 	// owner role's stamp because its own stamp was missing (threat model
 	// L3); a tamper indicator.
 	eventReasonDatabaseStampMissing = "DatabaseStampMissing"
+	// eventReasonDatabaseStampForged: the database, owned by the role
+	// stamped for this Tenant, carried another Tenant's stamp; it was
+	// dropped (security review R-01). A tamper indicator.
+	eventReasonDatabaseStampForged = "DatabaseStampForged"
+	// eventReasonDependentDatabaseReopened: another database that refused
+	// connections held a grant to the tenant role; the purge opened it to
+	// revoke the grant and closed it again (security review R-02).
+	eventReasonDependentDatabaseReopened = "DependentDatabaseReopened"
 )
 
 // skippedNotOwned prefixes every note about an object the purge left in
@@ -104,9 +117,12 @@ type deletionOutcome struct {
 //     Deleting=False/PurgeFailed, keeps the finalizer and is returned for
 //     backoff. Prefixes are never released before steps 1 and 2 are
 //     confirmed. Step 2 runs only while the namespace identity admission
-//     policy is installed and enforcing (checkNamespaceDeleteGuard), and
-//     step 3 treats a missing address ledger as an error while the Tenant
-//     still lists prefixes.
+//     policy is installed and enforcing (checkNamespaceDeleteGuard); while
+//     the owned namespace still has to be deleted, that guard is checked
+//     before step 1 too, so a broken guard stops the purge before anything
+//     irreversible (security review R-04). Step 3 treats a missing address
+//     ledger, or a missing allocation without its quarantine record, as an
+//     error while the Tenant still lists prefixes.
 func (r *TenantReconciler) reconcileDelete(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
 		return ctrl.Result{}, nil
@@ -317,6 +333,10 @@ func (r *TenantReconciler) purge(ctx context.Context, tenant *tenancyv1alpha1.Te
 
 	var notes []string
 
+	if err := r.checkGuardBeforeDatabaseDrop(ctx, tenant); err != nil {
+		return r.purgeFailed(tenant, "1 (namespace delete guard, checked before dropping database and role "+ids.DatabaseName+")", err, notes)
+	}
+
 	dbNotes, err := r.purgeDatabase(ctx, tenant)
 	if err != nil {
 		return r.purgeFailed(tenant, "1 (drop database and role "+ids.DatabaseName+")", err, notes)
@@ -346,6 +366,26 @@ func (r *TenantReconciler) purge(ctx context.Context, tenant *tenancyv1alpha1.Te
 	}
 
 	return r.finalize(ctx, tenant, notes)
+}
+
+// checkGuardBeforeDatabaseDrop runs checkNamespaceDeleteGuard ahead of
+// step 1 whenever step 2 will have to delete the owned namespace (it exists,
+// carries this Tenant's identity and is not yet terminating). The database
+// drop cannot be undone, so a guard that would stop step 2 must stop the
+// purge before it, leaving the tenant whole rather than half-purged
+// (security review R-04). purgeNamespace checks the guard again before the
+// delete itself.
+func (r *TenantReconciler) checkGuardBeforeDatabaseDrop(ctx context.Context, tenant *tenancyv1alpha1.Tenant) error {
+	ns, found, owned, err := r.ownedNamespace(ctx, tenant)
+	if err != nil {
+		return err
+	}
+
+	if !found || !owned || !ns.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	return r.checkNamespaceDeleteGuard(ctx)
 }
 
 // finalize is step 4: the finalizer goes last, so until then the Tenant is
@@ -408,15 +448,13 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 
 	result, err := factory(admin, r.dbConnectionLimit()).Drop(ctx, ids.DatabaseName, string(tenant.UID))
 
-	switch {
-	case errors.Is(err, pgprovision.ErrRoleOwnsRetainedDatabase):
-		// Nothing was dropped; a retry cannot fix it.
-		return nil, fmt.Errorf("operator action needed: role %s is stamped for this Tenant but owns database %s, "+
-			"which is stamped for another Tenant; reassign or drop that database by hand, then the purge resumes: %w",
-			ids.DatabaseName, ids.DatabaseName, err)
-	case err != nil:
-		// Any other error (Postgres unreachable, ErrCapacityLockBusy) is
-		// retried with backoff; result says what was dropped before it.
+	r.recordReopenedDatabases(ctx, tenant, ids.DatabaseName, result.ReconnectedDatabases)
+
+	if err != nil {
+		// Any error (Postgres unreachable, ErrCapacityLockBusy, a grant in
+		// another database that cannot be revoked) is retried with
+		// backoff; result says what was dropped before it. Drop's error
+		// names the database that blocked it.
 		return nil, fmt.Errorf("drop %s on %s (database dropped: %t, role dropped: %t): %w",
 			ids.DatabaseName, admin.Address(), result.DatabaseDropped, result.RoleDropped, err)
 	}
@@ -435,7 +473,13 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 		r.recordSkip(ctx, tenant, note)
 	}
 
-	if result.DatabaseAttributedByRole {
+	switch {
+	case result.DatabaseStampForged:
+		r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDatabaseStampForged,
+			fmt.Sprintf("database %s carried another Tenant's ownership stamp although its owner, role %s, is stamped for "+
+				"this Tenant; no Tenant's role is ever allowed to own another Tenant's database, so the stamp was written by "+
+				"the tenant, and the database was dropped", ids.DatabaseName, ids.DatabaseName))
+	case result.DatabaseAttributedByRole:
 		r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDatabaseStampMissing,
 			fmt.Sprintf("database %s carried no ownership stamp for this Tenant; it was dropped because its owner, role %s, "+
 				"is stamped for this Tenant (the stamp may have been removed by the tenant)", ids.DatabaseName, ids.DatabaseName))
@@ -444,9 +488,24 @@ func (r *TenantReconciler) purgeDatabase(ctx context.Context, tenant *tenancyv1a
 	logf.FromContext(ctx).Info("purge step 1 done", "database", ids.DatabaseName,
 		"databaseDropped", result.DatabaseDropped, "roleDropped", result.RoleDropped,
 		"databaseSkippedNotOwned", result.DatabaseSkippedNotOwned, "roleSkippedNotOwned", result.RoleSkippedNotOwned,
-		"databaseAttributedByRole", result.DatabaseAttributedByRole)
+		"databaseAttributedByRole", result.DatabaseAttributedByRole, "databaseStampForged", result.DatabaseStampForged,
+		"reconnectedDatabases", result.ReconnectedDatabases)
 
 	return notes, nil
+}
+
+// recordReopenedDatabases records, in a Warning event, each database that
+// refused connections and that Drop opened to revoke a grant to role, then
+// closed again (security review R-02). Another tenant owns such a
+// database; refusing connections after granting to this tenant's role is
+// how it would block the purge. It is recorded whether or not Drop then
+// succeeded.
+func (r *TenantReconciler) recordReopenedDatabases(ctx context.Context, tenant *tenancyv1alpha1.Tenant, role string, databases []string) {
+	for _, database := range databases {
+		r.recordEvent(ctx, tenant, corev1.EventTypeWarning, eventReasonDependentDatabaseReopened,
+			fmt.Sprintf("database %s refused connections but held a grant to role %s; it was opened to connections as the "+
+				"Postgres admin, the grant was revoked, and it was set to refuse connections again", database, role))
+	}
 }
 
 // purgeNamespace is step 2: it deletes tenant-<name> and reports gone only
@@ -511,7 +570,7 @@ func (r *TenantReconciler) releasePrefixes(ctx context.Context, tenant *tenancyv
 	}
 
 	if !allocated {
-		return r.checkLedgerPresent(ctx, releaser, tenant)
+		return r.checkReleased(ctx, releaser, tenant)
 	}
 
 	if err := releaser.Release(ctx, tenant.Name); err != nil {
@@ -523,9 +582,16 @@ func (r *TenantReconciler) releasePrefixes(ctx context.Context, tenant *tenancyv
 	return nil
 }
 
-// checkLedgerPresent fails when the Tenant lists prefixes but the ledger
-// that should hold them, or their quarantine record, does not exist.
-func (r *TenantReconciler) checkLedgerPresent(ctx context.Context, releaser PrefixReleaser, tenant *tenancyv1alpha1.Tenant) error {
+// checkReleased decides whether a missing allocation means the prefixes
+// were already released. It fails when the Tenant lists prefixes but the
+// ledger that should hold them does not exist (threat model L7), and, with
+// a prefix quarantine configured, when no quarantine.<tenant>.* record
+// holds exactly the prefixes the status lists (security review R-05a): an
+// allocation key deleted from the ledger would otherwise read as released
+// and put the prefixes back in the pool at once. The record found is the
+// one this purge's Release wrote (on an earlier reconcile, or by a racing
+// replica), so a resumed purge passes.
+func (r *TenantReconciler) checkReleased(ctx context.Context, releaser PrefixReleaser, tenant *tenancyv1alpha1.Tenant) error {
 	if !statusListsPrefixes(tenant) {
 		return nil
 	}
@@ -541,7 +607,39 @@ func (r *TenantReconciler) checkLedgerPresent(ctx context.Context, releaser Pref
 			tenant.Status.IPv4Prefix, tenant.Status.IPv6Prefix)
 	}
 
-	return nil
+	if r.Lifecycle.PrefixQuarantine <= 0 {
+		return nil
+	}
+
+	records, err := releaser.Quarantined(ctx)
+	if err != nil {
+		return fmt.Errorf("read quarantine records: %w", err)
+	}
+
+	if slices.ContainsFunc(records, func(rec ipam.QuarantineRecord) bool { return quarantineMatches(rec, tenant) }) {
+		return nil
+	}
+
+	return fmt.Errorf("allocation missing without quarantine: the address ledger holds no allocation for tenant %s and "+
+		"no quarantine record for prefixes %s and %s, so they were not released by this purge; the purge is held "+
+		"until the allocation is restored to the ledger", tenant.Name, tenant.Status.IPv4Prefix, tenant.Status.IPv6Prefix)
+}
+
+// quarantineMatches reports whether rec is the Tenant's and holds exactly
+// the prefixes its status lists (an empty status prefix must be unset in
+// the record too).
+func quarantineMatches(rec ipam.QuarantineRecord, tenant *tenancyv1alpha1.Tenant) bool {
+	return rec.Tenant == tenant.Name &&
+		prefixString(rec.IPv4) == tenant.Status.IPv4Prefix &&
+		prefixString(rec.IPv6) == tenant.Status.IPv6Prefix
+}
+
+func prefixString(p netip.Prefix) string {
+	if !p.IsValid() {
+		return ""
+	}
+
+	return p.String()
 }
 
 // withNotes appends skip notes to a condition message.

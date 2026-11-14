@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+	"github.com/juanfont/headscale/controlplane/internal/ipam"
 	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
 )
 
@@ -44,6 +46,24 @@ func namespaceGuardPolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
 						},
 					},
 				}},
+				// The API server defaults both selectors to {}.
+				NamespaceSelector: &metav1.LabelSelector{},
+				ObjectSelector:    &metav1.LabelSelector{},
+			},
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "isOperator", Expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"},
+				{Name: "isDelete", Expression: guardIsDeleteExpression},
+				// Folded the way the YAML block scalar is, to show whitespace
+				// does not matter.
+				{Name: "oldT", Expression: "oldObject != null && has(oldObject.metadata.labels) &&\n  " +
+					"'tenancy.know-me.tools/tenant' in oldObject.metadata.labels\n  " +
+					"? oldObject.metadata.labels['tenancy.know-me.tools/tenant'] : ''"},
+				{Name: "oldUID", Expression: guardOldUIDExpression},
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "variables.isDelete || variables.isOperator"},
+				{Expression: "!variables.isDelete || !variables.isOperator ||\n(variables.oldT != '' && variables.oldUID != '' &&\n" +
+					"oldObject.metadata.name == 'tenant-' + variables.oldT)\n"},
 			},
 		},
 	}
@@ -252,6 +272,68 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 			want: "must match namespace DELETE",
 		},
 		{
+			name: "policy has matchConditions",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "skip", Expression: "false"}}
+			}),
+			want: "must not have matchConditions",
+		},
+		{
+			name: "policy excludes resources",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.ExcludeResourceRules = p.Spec.MatchConstraints.ResourceRules
+			}),
+			want: "must not have matchConstraints.excludeResourceRules",
+		},
+		{
+			name: "policy namespace selector",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"guarded": "yes"}}
+			}),
+			want: "must not have a matchConstraints.namespaceSelector",
+		},
+		{
+			name: "policy object selector",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.MatchConstraints.ObjectSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "guarded", Operator: metav1.LabelSelectorOpExists},
+				}}
+			}),
+			want: "must not have a matchConstraints.objectSelector",
+		},
+		{
+			name: "rule 5 removed",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.Validations = p.Spec.Validations[:1]
+			}),
+			want: "must keep the rule-5 validation",
+		},
+		{
+			name: "rule 5 weakened",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.Validations[1].Expression = guardRule5Expression + " || true"
+			}),
+			want: "must keep the rule-5 validation",
+		},
+		{
+			name: "rule 5 variable rewritten",
+			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
+				p.Spec.Variables[2].Expression = "'alpha'"
+			}),
+			want: "variable oldT, read by rule 5",
+		},
+		{
+			name: "binding takes params",
+			mutate: func(t *testing.T, h *deleteHarness) {
+				t.Helper()
+				updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, func(o client.Object) {
+					o.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding).Spec.ParamRef =
+						&admissionregistrationv1.ParamRef{Name: "params"}
+				})
+			},
+			want: "must not set paramRef",
+		},
+		{
 			name: "binding narrowed",
 			mutate: func(t *testing.T, h *deleteHarness) {
 				t.Helper()
@@ -283,8 +365,11 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 			tenant := h.tenant()
 			cond := deletingCondition(t, tenant)
 			require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
-			require.Contains(t, cond.Message, "purge step 2")
+			// R-04: checked before step 1, so nothing irreversible ran.
+			require.Contains(t, cond.Message, "purge step 1 (namespace delete guard")
+			require.Contains(t, cond.Message, "namespace delete guard is not enforced")
 			require.Contains(t, cond.Message, tt.want)
+			require.Empty(t, h.fp.Drops(), "the database is not dropped while the guard is broken")
 			require.True(t, controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer))
 			require.True(t, h.namespaceExists(), "no namespace delete without the guard")
 			require.True(t, h.allocated(), "no release")
@@ -296,6 +381,35 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
 			require.False(t, h.allocated())
 		})
 	}
+}
+
+// mutatePolicy returns a guard mutation that edits the stored policy.
+func mutatePolicy(edit func(*admissionregistrationv1.ValidatingAdmissionPolicy)) func(t *testing.T, h *deleteHarness) {
+	return func(t *testing.T, h *deleteHarness) {
+		t.Helper()
+		updateGuard(t, h, &admissionregistrationv1.ValidatingAdmissionPolicy{}, func(o client.Object) {
+			edit(o.(*admissionregistrationv1.ValidatingAdmissionPolicy))
+		})
+	}
+}
+
+// Security review R-03: the shipped shape passes; a policy whose rule 5
+// differs only in whitespace passes; and the startup check reports the
+// same errors as the purge.
+func TestCheckNamespaceDeleteGuard(t *testing.T) {
+	ctx := context.Background()
+
+	c := newFakeClient(t, namespaceGuardFixtures()...)
+	require.NoError(t, CheckNamespaceDeleteGuard(ctx, c))
+
+	policy := namespaceGuardPolicy()
+	policy.Spec.Validations[1].Expression = "  " + guardRule5Expression + "  "
+	policy.Spec.MatchConstraints.NamespaceSelector, policy.Spec.MatchConstraints.ObjectSelector = nil, nil
+	require.NoError(t, policyEnforcesNamespaceDelete(policy), "whitespace and nil selectors are accepted")
+
+	err := CheckNamespaceDeleteGuard(ctx, newFakeClient(t, namespaceGuardBinding()))
+	require.ErrorIs(t, err, errNamespaceGuardNotEnforced)
+	require.ErrorContains(t, err, "ValidatingAdmissionPolicy tenant-namespace-identity not found")
 }
 
 func updateGuard(t *testing.T, h *deleteHarness, obj client.Object, mutate func(client.Object)) {
@@ -439,6 +553,93 @@ func TestDeleteMissingLedgerFailsRelease(t *testing.T) {
 	require.True(t, controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer))
 	require.False(t, h.namespaceExists(), "steps 1 and 2 completed")
 	require.Zero(t, h.rel.Releases())
+}
+
+// Security review R-05a: with a prefix quarantine configured, a tenant
+// allocation deleted from the ledger by hand (no quarantine record for the
+// prefixes the status lists) is not mistaken for a release: step 3 fails
+// with "allocation missing without quarantine" and the finalizer is kept.
+// Once a matching record exists the purge completes.
+func TestDeleteAllocationMissingWithoutQuarantineFails(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.r.Lifecycle.PrefixQuarantine = time.Hour
+
+	status := h.tenant().Status
+	require.NotEmpty(t, status.IPv4Prefix)
+
+	h.delete()
+
+	_, err := h.reconcile()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	ledger := &corev1.ConfigMap{}
+	require.NoError(t, h.c.Get(ctx, fakeLedgerKey, ledger))
+	delete(ledger.Data, h.name)
+	require.NoError(t, h.c.Update(ctx, ledger))
+	require.False(t, h.allocated(), "positive control: the allocation key is gone")
+
+	h.clock.Advance(testGrace)
+
+	for range 3 {
+		_, err = h.reconcile()
+	}
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "purge step 3")
+
+	tenant := h.tenant()
+	cond := deletingCondition(t, tenant)
+	require.Equal(t, tenancyv1alpha1.ReasonPurgeFailed, cond.Reason)
+	require.Contains(t, cond.Message, "allocation missing without quarantine")
+	require.True(t, controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer))
+	require.Zero(t, h.rel.Releases())
+
+	// A record for other prefixes does not count; one for these does.
+	require.Error(t, checkReleasedWith(t, h, ipam.QuarantineRecord{Tenant: h.name}))
+	require.NoError(t, checkReleasedWith(t, h, ipam.QuarantineRecord{
+		Tenant: h.name,
+		IPv4:   netip.MustParsePrefix(status.IPv4Prefix),
+		IPv6:   netip.MustParsePrefix(status.IPv6Prefix),
+	}))
+}
+
+// Without a configured quarantine (0: released prefixes are reusable at
+// once) a missing allocation is not checked against records.
+func TestDeleteAllocationMissingWithoutQuarantineConfigured(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.r.Lifecycle.PrefixQuarantine = 0
+
+	require.NoError(t, h.r.checkReleased(context.Background(), &recordsReleaser{PrefixReleaser: h.rel}, h.tenant()))
+}
+
+// A purge resumed after its own Release (for example a conflict at step 4)
+// finds the record that Release wrote and passes step 3 again.
+func TestDeleteResumedPurgeFindsOwnQuarantineRecord(t *testing.T) {
+	h := newDeleteHarness(t, newTenant("alpha"))
+	h.r.Lifecycle.PrefixQuarantine = time.Hour
+
+	ctx := context.Background()
+	require.NoError(t, h.r.Allocator.Release(ctx, h.name))
+	require.False(t, h.allocated())
+	require.NoError(t, h.r.checkReleased(ctx, h.rel, h.tenant()))
+}
+
+// recordsReleaser answers Quarantined with records and delegates the rest.
+type recordsReleaser struct {
+	PrefixReleaser
+
+	records []ipam.QuarantineRecord
+}
+
+func (r *recordsReleaser) Quarantined(context.Context) ([]ipam.QuarantineRecord, error) {
+	return r.records, nil
+}
+
+func checkReleasedWith(t *testing.T, h *deleteHarness, rec ipam.QuarantineRecord) error {
+	t.Helper()
+
+	return h.r.checkReleased(context.Background(), &recordsReleaser{PrefixReleaser: h.rel, records: []ipam.QuarantineRecord{rec}}, h.tenant())
 }
 
 // Threat model L3: a database dropped through its owner role's stamp is

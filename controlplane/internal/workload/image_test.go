@@ -38,6 +38,23 @@ func TestValidateRepositoryPrefix(t *testing.T) {
 	}
 }
 
+// Security review R-12: an entry without a path component would admit a
+// whole registry, so it is refused unless the trailing "/" says so.
+func TestValidateRepositoryPrefixRequiresPathOrExplicitRegistry(t *testing.T) {
+	for _, hostOnly := range []string{"ghcr.io", "localhost:5000", "localhost", "headscale"} {
+		err := ValidateRepositoryPrefix(hostOnly)
+		require.ErrorIs(t, err, ErrInvalidRepositoryPrefix, hostOnly)
+		require.ErrorContains(t, err, hostOnly+"/", "the error names the explicit opt-in")
+	}
+
+	for _, wholeRegistry := range []string{"ghcr.io/", "localhost:5000/"} {
+		require.NoError(t, ValidateRepositoryPrefix(wholeRegistry), wholeRegistry)
+	}
+
+	require.True(t, RepositoryAllowed("ghcr.io/anyone/anything"+testDigest, []string{"ghcr.io/"}),
+		"the explicit opt-in admits the registry")
+}
+
 // Threat model L14: an override is accepted only from an allowlisted
 // repository, matched on a path boundary.
 func TestRepositoryAllowed(t *testing.T) {

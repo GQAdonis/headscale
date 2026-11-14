@@ -25,7 +25,16 @@ var ErrLedgerCorrupt = errors.New("address ledger is corrupt")
 // L7). The operator writes releasedAt from its own clock, so only clock
 // skew between replicas can put it ahead; a record further ahead would
 // withhold its prefixes for that much longer, forever if far enough.
-const MaxReleasedAtSkew = time.Minute
+//
+// The check fails closed for the whole cluster: one record past the limit
+// makes every allocation and release refuse the ledger until it is
+// repaired. Five minutes (security review R-05b, raised from one) keeps
+// that from firing on the skew of an unsynchronised node, NTP stepping
+// after a VM resume or a lagging replica, while still bounding how much a
+// record can extend its own quarantine (5 minutes against the 720h
+// default). Keep node clocks synchronised; skew beyond this is a fault the
+// ledger reports as ErrLedgerCorrupt.
+const MaxReleasedAtSkew = 5 * time.Minute
 
 // Allocation is the pair of prefixes held by one tenant.
 type Allocation struct {

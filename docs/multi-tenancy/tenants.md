@@ -275,8 +275,9 @@ Events about a Tenant are written to the operator's namespace:
 kubectl -n controlplane-system get events --field-selector involvedObject.name=alpha
 ```
 
-Reasons you can see are `SkippedNotOwned`, `DatabaseStampMissing` (the database had lost its stamp and was dropped
-through its owner role; a tamper indicator), `Purged` and `ImageChanged`. Events expire after the cluster's event
+Reasons you can see are `SkippedNotOwned`, `DatabaseStampMissing` and `DatabaseStampForged` (the database had lost its
+stamp, or carried another tenant's stamp, and was dropped through its owner role; both are tamper indicators),
+`DependentDatabaseReopened`, `Purged` and `ImageChanged`. Events expire after the cluster's event
 retention, so read them while you need them.
 
 ### When the purge fails

@@ -120,6 +120,17 @@ printf 'k=hskey-client-%s-%s\n' "$(hex 6)" "$(hex 32)" >"${TEST_ROOT}/scan/shape
 evidence_scan "${TEST_ROOT}/scan" >/dev/null
 expect_eq "scan exit on hskey shape" "$?" 1
 
+# A binary file (NUL bytes) holding a registered secret or an hskey shape
+# is flagged too (lifecycle review R-08: grep -a, not -I).
+rm -f "${TEST_ROOT}/scan/shape.txt"
+printf '\000\001bin %s\000\n' "${secret}" >"${TEST_ROOT}/scan/planted.bin"
+evidence_scan "${TEST_ROOT}/scan" >/dev/null
+expect_eq "scan exit on a secret in a binary file" "$?" 1
+printf '\000\001hskey-api-%s-%s\000\n' "$(hex 6)" "$(hex 32)" >"${TEST_ROOT}/scan/planted.bin"
+evidence_scan "${TEST_ROOT}/scan" >/dev/null
+expect_eq "scan exit on an hskey shape in a binary file" "$?" 1
+rm -f "${TEST_ROOT}/scan/planted.bin"
+
 # --- redact_in_place then scan: the finish() sequence ----------------------
 printf 'leak %s and hskey-auth-%s-%s\n' "${secret}" "$(hex 6)" "$(hex 32)" >"${TEST_ROOT}/scan/late.log"
 rm -f "${TEST_ROOT}/scan/shape.txt"

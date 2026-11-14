@@ -616,18 +616,36 @@ mint_preauth() {
 	rm -f "${API_BODY}" "${OUT}"
 }
 
-# key_secret NAME VALUE: Secret NAME in e2e-clients with key authkey,
-# created from a private file (never argv) and labelled
-# e2e.know-me.tools/key=true, so finish() deletes any that an early return
-# or an abort left behind (review 6.4 N6).
+# key_secret NAME VALUE: Secret NAME in e2e-clients with key authkey and
+# label e2e.know-me.tools/key=true, created labelled in ONE server-side
+# apply from a mode-600 manifest (security review lifecycle R-07: creating
+# it and labelling it in a second step left an unlabelled key Secret behind
+# when the run aborted in between). The value reaches the manifest through
+# jq --rawfile from a mode-600 file, never argv; server-side apply keeps no
+# last-applied-configuration annotation, so the key is not copied into the
+# object's metadata. finish() deletes every labelled Secret, and every
+# e2e-clients Secret named *-key, that an early return or an abort left
+# behind (review 6.4 N6).
 key_secret() {
-	local f="${WORK}/key-${RANDOM}${RANDOM}"
-	(umask 077 && printf '%s' "$2" >"${f}")
-	k -n e2e-clients delete secret "$1" --ignore-not-found >/dev/null 2>&1
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients create secret generic "$1" --from-file=authkey="${f}"
+	local f="${WORK}/key-${RANDOM}${RANDOM}" m="${WORK}/key-secret-${RANDOM}${RANDOM}.json" mrc
+	(
+		umask 077
+		printf '%s' "$2" >"${f}"
+		jq -n --arg n "$1" --rawfile v "${f}" \
+			'{apiVersion: "v1", kind: "Secret", type: "Opaque",
+			  metadata: {name: $n, namespace: "e2e-clients", labels: {"e2e.know-me.tools/key": "true"}},
+			  data: {authkey: ($v | @base64)}}' >"${m}"
+	)
+	mrc=$?
 	rm -f "${f}"
-	((RC == 0)) || return 1
-	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients label secret "$1" e2e.know-me.tools/key=true --overwrite
+	if ((mrc != 0)); then
+		rm -f "${m}"
+		return 1
+	fi
+	# A leftover of an earlier use goes first, so no stale field survives.
+	k -n e2e-clients delete secret "$1" --ignore-not-found >/dev/null 2>&1
+	run_cmd -- kubectl --context "${KCTX}" apply --server-side --force-conflicts --field-manager=e2e-harness -f "${m}"
+	rm -f "${m}"
 	if ((RC != 0)); then
 		drop_key_secret "$1"
 		return 1

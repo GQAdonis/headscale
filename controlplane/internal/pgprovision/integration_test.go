@@ -402,8 +402,9 @@ func TestIntegration_TenantRoleCannotConnectToPostgresDB(t *testing.T) {
 	ctx := context.Background()
 	password := GeneratePassword()
 
-	s.adminExec(t, "template1", "CREATE TABLE IF NOT EXISTS template1_canary (id int)")
-	t.Cleanup(func() { s.adminExec(t, "template1", "DROP TABLE IF EXISTS template1_canary") })
+	// Schema-qualified: admin sessions pin search_path=pg_catalog (R-02).
+	s.adminExec(t, "template1", "CREATE TABLE IF NOT EXISTS public.template1_canary (id int)")
+	t.Cleanup(func() { s.adminExec(t, "template1", "DROP TABLE IF EXISTS public.template1_canary") })
 
 	require.NoError(t, New(s.admin).Ensure(ctx, "hs_maint", password, ownerUID("hs_maint")))
 	require.NoError(t, s.ping(ctx, "hs_maint", Password(password), "hs_maint"), "positive control")
@@ -922,7 +923,8 @@ func TestIntegration_DropRevokesGrantInsideAnotherDatabase(t *testing.T) {
 // Threat model L3: the tenant role, owner of its database, nulls the
 // database stamp. The purge still drops the database (attributed through
 // the role stamp, which the tenant cannot forge) and the role. A stamp
-// forged to name another Tenant is refused and nothing is dropped.
+// forged to name another Tenant no longer wedges the purge (security
+// review R-01, SEC-10b): the database is dropped and the forgery reported.
 func TestIntegration_DropDatabaseWithTamperedStamp(t *testing.T) {
 	s := requirePostgres(t)
 	ctx := context.Background()
@@ -947,9 +949,12 @@ func TestIntegration_DropDatabaseWithTamperedStamp(t *testing.T) {
 	s.tenantExec(t, "hs_l3_forged", forgedPassword, "hs_l3_forged",
 		`COMMENT ON DATABASE hs_l3_forged IS '`+OwnerComment(ownerUID("another tenant object"))+`'`)
 
-	_, err = New(s.admin).Drop(ctx, "hs_l3_forged", ownerUID("hs_l3_forged"))
-	require.ErrorIs(t, err, ErrRoleOwnsRetainedDatabase)
-	require.Equal(t, 2, s.dropCount(t, "hs_l3_forged"), "nothing is dropped")
+	res, err = New(s.admin).Drop(ctx, "hs_l3_forged", ownerUID("hs_l3_forged"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{
+		DatabaseDropped: true, RoleDropped: true, DatabaseAttributedByRole: true, DatabaseStampForged: true,
+	}, res)
+	require.Zero(t, s.dropCount(t, "hs_l3_forged"), "database and role are gone")
 }
 
 // Threat model L6: DisableLogin makes the stamped role unable to log in,
@@ -982,4 +987,109 @@ func TestIntegration_DisableLogin(t *testing.T) {
 	res, err := New(s.admin).Drop(ctx, "hs_l6", ownerUID("hs_l6"))
 	require.NoError(t, err)
 	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+}
+
+// adminQueryBool runs a single-boolean query as the admin role.
+func (s *postgresServer) adminQueryBool(t *testing.T, sql string, args ...any) bool {
+	t.Helper()
+
+	return s.adminQueryInt(t, "SELECT ("+sql+")::int", args...) == 1
+}
+
+// l4Pair provisions a host tenant that grants a table privilege inside its
+// own database to a guest tenant (threat model L4) and returns the host's
+// password. Cleanup drops both (DROP DATABASE needs no ALLOW_CONNECTIONS).
+func (s *postgresServer) l4Pair(t *testing.T, host, guest string) string {
+	t.Helper()
+
+	ctx := context.Background()
+	hostPassword := GeneratePassword()
+
+	t.Cleanup(func() {
+		s.adminExec(t, "postgres",
+			`DROP DATABASE IF EXISTS `+host, `DROP ROLE IF EXISTS `+host,
+			`DROP DATABASE IF EXISTS `+guest, `DROP ROLE IF EXISTS `+guest)
+	})
+
+	require.NoError(t, New(s.admin).Ensure(ctx, host, hostPassword, ownerUID(host)))
+	require.NoError(t, New(s.admin).Ensure(ctx, guest, GeneratePassword(), ownerUID(guest)))
+
+	s.tenantExec(t, host, hostPassword, host,
+		`CREATE TABLE leak (id int)`,
+		`GRANT SELECT ON leak TO `+guest)
+
+	return hostPassword
+}
+
+// Security review R-02 (a), SEC-11b: after granting to the guest role, the
+// host tenant makes its database refuse connections. Without a fix the
+// database drops out of the dependency list and DROP ROLE fails with 2BP01
+// on every retry. Drop opens it as the admin, revokes the grant, closes it
+// again and drops the guest; the host keeps its table, and its database
+// still refuses connections.
+func TestIntegration_DropRevokesGrantInDatabaseRefusingConnections(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	hostPassword := s.l4Pair(t, "hs_r02a_host", "hs_r02a_guest")
+
+	s.tenantExec(t, "hs_r02a_host", hostPassword, "hs_r02a_host",
+		`ALTER DATABASE hs_r02a_host ALLOW_CONNECTIONS false`)
+	require.False(t, s.adminQueryBool(t,
+		`SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'hs_r02a_host'`),
+		"positive control: the host database refuses connections")
+
+	res, err := New(s.admin).Drop(ctx, "hs_r02a_guest", ownerUID("hs_r02a_guest"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{
+		DatabaseDropped: true, RoleDropped: true, ReconnectedDatabases: []string{"hs_r02a_host"},
+	}, res)
+	require.Zero(t, s.dropCount(t, "hs_r02a_guest"), "database and role are gone")
+
+	require.False(t, s.adminQueryBool(t,
+		`SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'hs_r02a_host'`),
+		"the host database refuses connections again")
+	require.Equal(t, 2, s.dropCount(t, "hs_r02a_host"), "the host tenant is untouched")
+
+	s.adminExec(t, "postgres", `ALTER DATABASE hs_r02a_host ALLOW_CONNECTIONS true`)
+	s.tenantExec(t, "hs_r02a_host", hostPassword, "hs_r02a_host", `SELECT count(*) FROM leak`)
+}
+
+// Security review R-02 (b), SEC-11b: after granting to the guest role, the
+// host tenant sets default_transaction_read_only = on for its database.
+// That default would apply to the admin's session there and fail DROP
+// OWNED; the admin's pinned startup parameters override it. The guest is
+// dropped and the host's setting is left as the host set it.
+func TestIntegration_DropIgnoresReadOnlyDefaultOnGrantorDatabase(t *testing.T) {
+	s := requirePostgres(t)
+	ctx := context.Background()
+	hostPassword := s.l4Pair(t, "hs_r02b_host", "hs_r02b_guest")
+
+	s.tenantExec(t, "hs_r02b_host", hostPassword, "hs_r02b_host",
+		`ALTER DATABASE hs_r02b_host SET default_transaction_read_only = on`,
+		`ALTER DATABASE hs_r02b_host SET search_path = leak_schema, public`)
+
+	readOnlySetting := `SELECT count(*)::int FROM pg_catalog.pg_db_role_setting rs
+	                      JOIN pg_catalog.pg_database d ON d.oid = rs.setdatabase
+	                     WHERE d.datname = 'hs_r02b_host' AND rs.setrole = 0
+	                       AND 'default_transaction_read_only=on' = ANY (rs.setconfig)`
+	require.Equal(t, 1, s.adminQueryInt(t, readOnlySetting), "positive control: the read-only default is set")
+
+	unpinned, err := s.admin.connConfig(s.admin.User, s.admin.Password, "hs_r02b_host")
+	require.NoError(t, err)
+
+	c, err := pgx.ConnectConfig(ctx, unpinned)
+	require.NoError(t, err)
+
+	_, err = c.Exec(ctx, `REVOKE SELECT ON public.leak FROM hs_r02b_guest`)
+	_ = c.Close(ctx)
+
+	requireSQLState(t, err, "25006") // read_only_sql_transaction: the attack works on an unpinned session
+
+	res, err := New(s.admin).Drop(ctx, "hs_r02b_guest", ownerUID("hs_r02b_guest"))
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true}, res)
+	require.Zero(t, s.dropCount(t, "hs_r02b_guest"), "database and role are gone")
+
+	require.Equal(t, 1, s.adminQueryInt(t, readOnlySetting), "the host's own setting is unchanged")
+	require.Equal(t, 2, s.dropCount(t, "hs_r02b_host"), "the host tenant is untouched")
 }

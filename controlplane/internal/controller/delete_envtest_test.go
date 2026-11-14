@@ -533,6 +533,10 @@ func (r *raceReleaser) LedgerExists(ctx context.Context) (bool, error) {
 	return r.inner.LedgerExists(ctx)
 }
 
+func (r *raceReleaser) Quarantined(ctx context.Context) ([]ipam.QuarantineRecord, error) {
+	return r.inner.Quarantined(ctx)
+}
+
 func (r *raceReleaser) Release(ctx context.Context, tenant string) error {
 	r.mu.Lock()
 	r.arrived++
@@ -685,9 +689,11 @@ func TestNamespaceDeletePolicy(t *testing.T) {
 
 // SEC-9 extended (threat model L2), on the shipped policy and RBAC: the
 // operator reads the namespace identity policy and binding with its own
-// credentials, and while the binding is absent it holds the purge at step
-// 2 (PurgeFailed) instead of deleting the namespace; once the binding is
-// restored the purge completes.
+// credentials, and while the binding is absent it holds the purge before
+// step 1 (PurgeFailed, security review R-04) instead of dropping the
+// database and deleting the namespace; once the binding is restored the
+// purge completes. The shipped policy also passes the R-03 shape checks
+// (rule 5 and its variables as written in the YAML).
 func TestEnvtest_PurgeHeldWithoutNamespaceGuardBinding(t *testing.T) {
 	s := requireSecuritySuite(t)
 	ctx := context.Background()
@@ -741,6 +747,7 @@ func TestEnvtest_PurgeHeldWithoutNamespaceGuardBinding(t *testing.T) {
 	ns := &corev1.Namespace{}
 	require.NoError(t, s.admin.Get(ctx, types.NamespacedName{Name: "tenant-" + name}, ns))
 	require.True(t, ns.DeletionTimestamp.IsZero(), "no namespace delete without the binding")
+	require.Empty(t, fp.Drops(), "the database is not dropped without the binding (R-04)")
 
 	allocated, err := r.Allocator.Allocated(ctx, name)
 	require.NoError(t, err)

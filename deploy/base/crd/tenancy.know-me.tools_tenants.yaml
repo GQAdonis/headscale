@@ -206,8 +206,10 @@ spec:
               purgeAfter:
                 description: |-
                   PurgeAfter is, for a deleted Tenant, the time after which its
-                  resources are purged. It mirrors annotation
-                  tenancy.know-me.tools/purge-after.
+                  resources are purged. It is written by the operator only, and holds
+                  the same time as annotation tenancy.know-me.tools/purge-after (see
+                  AnnotationPurgeAfter for how that time is computed; it never moves
+                  earlier).
                 format: date-time
                 type: string
             type: object

@@ -42,9 +42,19 @@ func ImageRepository(image string) string {
 // (ghcr.io/org/headscale) or a repository prefix ending in "/"
 // (ghcr.io/org/). It refuses digests and tags: the allowlist names where
 // images come from, not which image runs.
+//
+// An entry must name a path below a registry (security review R-12): a
+// bare host such as ghcr.io or localhost:5000 would admit every image the
+// registry serves, which is rarely what was meant. Allowing a whole
+// registry takes an explicit trailing "/" (ghcr.io/).
 func ValidateRepositoryPrefix(prefix string) error {
 	if !repositoryPrefixPattern.MatchString(prefix) || ImageRepository(prefix) != prefix {
 		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
+	}
+
+	if !strings.Contains(prefix, "/") {
+		return fmt.Errorf("%w: %q has no path component; name a repository (registry/path) "+
+			"or write %q to allow the whole registry", ErrInvalidRepositoryPrefix, prefix, prefix+"/")
 	}
 
 	return nil

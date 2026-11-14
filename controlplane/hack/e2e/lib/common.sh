@@ -83,16 +83,18 @@ save_evidence() {
 
 # evidence_scan PATH...: print every regular file under PATH... that holds
 # a registered secret (plain or base64, at least 6 characters, the same
-# floor as redact()) or an hskey-shaped string. Returns 0 when nothing is
-# found, 1 on a hit, 2 when the scan itself could not run.
+# floor as redact()) or an hskey-shaped string. Binary files are scanned
+# too (grep -a; security review lifecycle R-08): a key copied into an
+# archive or a non-UTF-8 log must not pass unseen. Returns 0 when nothing
+# is found, 1 on a hit, 2 when the scan itself could not run.
 evidence_scan() {
 	local list="${WORK}/scan-secrets" hits="${WORK}/scan-hits" rc=0
 	awk 'length($0) >= 6' "${WORK}/secrets" >"${list}" 2>/dev/null || return 2
 	: >"${hits}"
 	if [[ -s ${list} ]]; then
-		grep -rIlF -f "${list}" -- "$@" >>"${hits}" 2>/dev/null
+		grep -rlaF -f "${list}" -- "$@" >>"${hits}" 2>/dev/null
 	fi
-	grep -rIlE -- "${HSKEY_SHAPE}|${PRIVKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
+	grep -rlaE -- "${HSKEY_SHAPE}|${PRIVKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
 	rm -f "${list}"
 	if [[ -s ${hits} ]]; then
 		sort -u "${hits}"

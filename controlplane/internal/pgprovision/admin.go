@@ -62,6 +62,18 @@ const (
 	// session.
 	statementTimeout = "30s"
 	lockTimeout      = "10s"
+
+	// Settings pinned on every admin session (security review R-02). A
+	// tenant role owns its database and can ALTER DATABASE ... SET, and
+	// those per-database defaults apply to every session opened there,
+	// the admin's included, unless the client sends its own value: startup
+	// parameters take precedence over database and role defaults. Drop
+	// opens other tenants' databases to revoke grants, so it must not run
+	// under GUCs they chose: a read-only default would fail DROP OWNED,
+	// and a search_path naming a tenant schema would resolve unqualified
+	// names there.
+	adminDefaultTransactionReadOnly = "off"
+	adminSearchPath                 = "pg_catalog"
 )
 
 // sslModes are the libpq sslmode values pgx accepts.
@@ -181,7 +193,18 @@ func (c AdminConfig) connConfig(user string, password Password, database string)
 	return cfg, nil
 }
 
-// adminConnConfig connects as the admin role to database.
+// adminConnConfig connects as the admin role to database, with
+// default_transaction_read_only and search_path pinned as startup
+// parameters (see adminDefaultTransactionReadOnly). Ensure, Drop,
+// dropOwnedIn and DisableLogin all connect through it.
 func (c AdminConfig) adminConnConfig(database string) (*pgx.ConnConfig, error) {
-	return c.connConfig(c.User, c.Password, database)
+	cfg, err := c.connConfig(c.User, c.Password, database)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg.RuntimeParams["default_transaction_read_only"] = adminDefaultTransactionReadOnly
+	cfg.RuntimeParams["search_path"] = adminSearchPath
+
+	return cfg, nil
 }

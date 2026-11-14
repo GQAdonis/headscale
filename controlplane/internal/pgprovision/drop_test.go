@@ -187,19 +187,99 @@ func TestDrop_UnstampedDatabaseNotAttributedWithoutStampedOwnerRole(t *testing.T
 	})
 }
 
-// A database stamped for another Tenant is foreign even when the role
-// stamped for this one owns it: the role cannot be dropped while it owns
-// a kept database, so Drop refuses before dropping anything.
-func TestDrop_RoleOwningForeignStampedDatabaseRefused(t *testing.T) {
+// Security review R-01: a database owned by the role stamped for this
+// Tenant but carrying another Tenant's stamp can only have been stamped by
+// the role itself (checkOwnership never lets one Tenant's role own another
+// Tenant's database). It is dropped with the role, and the result flags
+// the forged stamp.
+func TestDrop_ForgedForeignStampOnOwnDatabaseDropped(t *testing.T) {
 	fc := ownedFakeConn()
 	fc.dbComment = OwnerComment(foreignOwnerUID)
 	p := newTestProvisioner(t, fc.dialer())
 
 	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
-	require.ErrorIs(t, err, ErrRoleOwnsRetainedDatabase)
-	require.Equal(t, DropResult{DatabaseSkippedNotOwned: true}, res)
-	require.False(t, executedDrop(fc), fc.stmts)
+	require.NoError(t, err)
+	require.Equal(t, DropResult{
+		DatabaseDropped:          true,
+		RoleDropped:              true,
+		DatabaseAttributedByRole: true,
+		DatabaseStampForged:      true,
+	}, res)
+	require.False(t, fc.dbExists)
+	require.False(t, fc.roleExists)
 	require.True(t, fc.executed(sessionUnlockSQL), "lock released")
+}
+
+// A foreign stamp on a database that the role stamped for this Tenant does
+// NOT own is still foreign: the database is kept and reported skipped, and
+// the role, which owns nothing there, is dropped.
+func TestDrop_ForeignStampedDatabaseOwnedByAnotherRoleKept(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dbComment, fc.dbOwner = OwnerComment(foreignOwnerUID), "hs_other"
+	p := newTestProvisioner(t, fc.dialer())
+
+	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseSkippedNotOwned: true, RoleDropped: true}, res)
+	require.True(t, fc.dbExists, "the foreign database is kept")
+	require.False(t, fc.executed("DROP DATABASE"))
+	require.False(t, fc.roleExists)
+}
+
+// planDrop's attribution table, as a pure function.
+func TestPlanDrop(t *testing.T) {
+	ours := OwnerComment(testOwnerUID)
+	theirs := OwnerComment(foreignOwnerUID)
+	role := roleInfo{exists: true, comment: ours}
+
+	tests := []struct {
+		name     string
+		role     roleInfo
+		db       databaseInfo
+		expected dropPlan
+	}{
+		{
+			name:     "both ours",
+			role:     role,
+			db:       databaseInfo{exists: true, owner: "hs_gamma", comment: ours},
+			expected: dropPlan{dropDatabase: true, dropRole: true},
+		},
+		{
+			name: "forged foreign stamp, owned by our role",
+			role: role,
+			db:   databaseInfo{exists: true, owner: "hs_gamma", comment: theirs},
+			expected: dropPlan{dropDatabase: true, dropRole: true,
+				result: DropResult{DatabaseAttributedByRole: true, DatabaseStampForged: true}},
+		},
+		{
+			name:     "nulled stamp, owned by our role",
+			role:     role,
+			db:       databaseInfo{exists: true, owner: "hs_gamma"},
+			expected: dropPlan{dropDatabase: true, dropRole: true, result: DropResult{DatabaseAttributedByRole: true}},
+		},
+		{
+			name:     "foreign stamp, owned by another role",
+			role:     role,
+			db:       databaseInfo{exists: true, owner: "hs_other", comment: theirs},
+			expected: dropPlan{dropRole: true, result: DropResult{DatabaseSkippedNotOwned: true}},
+		},
+		{
+			name:     "role not ours",
+			role:     roleInfo{exists: true, comment: theirs},
+			db:       databaseInfo{exists: true, owner: "hs_gamma", comment: theirs},
+			expected: dropPlan{result: DropResult{DatabaseSkippedNotOwned: true, RoleSkippedNotOwned: true}},
+		},
+		{
+			name:     "absent",
+			expected: dropPlan{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.expected, planDrop(tt.role, tt.db, "hs_gamma", testOwnerUID))
+		})
+	}
 }
 
 // dbDial is one connection opened by the provisioner.
@@ -397,6 +477,134 @@ func TestDrop_DialErrorOmitsCredentials(t *testing.T) {
 	_, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "s3cret-admin-password")
+}
+
+// Security review R-02: a dependent database whose owner made it refuse
+// connections is still visited. The admin opens it (ALLOW_CONNECTIONS
+// true), revokes the role's grants there over a separate connection, and
+// closes it again before the role is dropped; the result records it.
+func TestDrop_ClosedDependentDatabaseOpenedAndRestored(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dependentDBs = []string{"hs_bravo", "hs_delta"}
+	fc.closedDBs = []string{"hs_bravo"}
+
+	var dials []dbDial
+
+	p := newTestProvisioner(t, nil)
+	p.dial = recordingDialer(fc, p.admin.DBName, &dials)
+
+	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+	require.NoError(t, err)
+	require.Equal(t, DropResult{DatabaseDropped: true, RoleDropped: true, ReconnectedDatabases: []string{"hs_bravo"}}, res)
+
+	require.Equal(t, []string{
+		"SET", "LOCK", "DB?", "ROLE?",
+		"TERMINATE", "DROP DATABASE",
+		"ALTER ROLE", "TERMINATE", "DEPS?",
+		"ALTER DATABASE", "CONNECT", "DROP OWNED", "CLOSE", "ALTER DATABASE",
+		"CONNECT", "DROP OWNED", "CLOSE",
+		"DROP OWNED", "DROP ROLE",
+		"UNLOCK",
+	}, dropKinds(fc.stmts))
+
+	require.True(t, fc.executed(`ALTER DATABASE "hs_bravo" ALLOW_CONNECTIONS true`), fc.execs)
+	require.True(t, fc.executed(`ALTER DATABASE "hs_bravo" ALLOW_CONNECTIONS false`), fc.execs)
+	require.False(t, fc.executed(`ALTER DATABASE "hs_delta"`), "an open database is not touched")
+}
+
+// The restore runs even when DROP OWNED in the opened database fails, on a
+// context that is not the (cancelled) reconcile context; the error names
+// the database and the role is kept.
+func TestDrop_ClosedDependentDatabaseRestoredOnFailure(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dependentDBs = []string{"hs_bravo"}
+	fc.closedDBs = []string{"hs_bravo"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		dials      []dbDial
+		restoreErr error
+	)
+
+	p := newTestProvisioner(t, nil)
+	p.dial = func(dctx context.Context, cfg *pgx.ConnConfig) (conn, error) {
+		if cfg.Database == "hs_bravo" {
+			cancel() // the reconcile is cancelled while the database is open
+
+			return nil, errors.New("connection refused")
+		}
+
+		return recordingDialer(fc, p.admin.DBName, &dials)(dctx, cfg)
+	}
+
+	restoring := &restoreObserver{fakeConn: fc, err: &restoreErr}
+	inner := p.dial
+	p.dial = func(dctx context.Context, cfg *pgx.ConnConfig) (conn, error) {
+		c, err := inner(dctx, cfg)
+		if err != nil || cfg.Database != p.admin.DBName {
+			return c, err
+		}
+
+		return restoring, nil
+	}
+
+	res, err := p.Drop(ctx, "hs_gamma", testOwnerUID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `"hs_bravo"`)
+	require.Equal(t, []string{"hs_bravo"}, res.ReconnectedDatabases)
+	require.False(t, res.RoleDropped)
+	require.True(t, fc.roleExists)
+	require.True(t, fc.executed(`ALTER DATABASE "hs_bravo" ALLOW_CONNECTIONS false`), "restored despite the failure")
+	require.NoError(t, restoreErr, "the restore ran on a live context")
+}
+
+// A restore that fails is reported, naming the database.
+func TestDrop_ClosedDependentDatabaseRestoreFailureReported(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dependentDBs = []string{"hs_bravo"}
+	fc.closedDBs = []string{"hs_bravo"}
+	fc.execErrs = map[string]error{`ALTER DATABASE "hs_bravo" ALLOW_CONNECTIONS false`: errors.New("injected")}
+
+	var dials []dbDial
+
+	p := newTestProvisioner(t, nil)
+	p.dial = recordingDialer(fc, p.admin.DBName, &dials)
+
+	res, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `restore ALLOW_CONNECTIONS false on database "hs_bravo"`)
+	require.False(t, res.RoleDropped, "the role is not dropped while a database may be left open")
+}
+
+// template0 is never opened for connections.
+func TestDrop_DependencyInTemplate0Refused(t *testing.T) {
+	fc := ownedFakeConn()
+	fc.dependentDBs = []string{"template0"}
+	fc.closedDBs = []string{"template0"}
+	p := newTestProvisioner(t, fc.dialer())
+
+	_, err := p.Drop(context.Background(), "hs_gamma", testOwnerUID)
+	require.ErrorContains(t, err, `"template0"`)
+	require.False(t, fc.executed("ALTER DATABASE"))
+	require.True(t, fc.roleExists)
+}
+
+// restoreObserver records the context state of the ALLOW_CONNECTIONS false
+// restore on the admin connection.
+type restoreObserver struct {
+	*fakeConn
+
+	err *error
+}
+
+func (r *restoreObserver) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.HasSuffix(sql, "ALLOW_CONNECTIONS false") {
+		*r.err = ctx.Err()
+	}
+
+	return r.fakeConn.Exec(ctx, sql, args...)
 }
 
 func countKind(kinds []string, kind string) int {

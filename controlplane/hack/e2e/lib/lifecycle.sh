@@ -13,11 +13,12 @@
 # SEC-11 fixtures); LC-1, which deletes gamma, eta, theta, iota and
 # sc8-1..sc8-5 together so their grace periods overlap; LC-9, LC-2, SEC-10,
 # SEC-11 as those purges complete; LC-3 (delta, against the ledger read
-# just before); lc_create_b (epsilon, zeta, kappa, sec13 start converging);
-# LC-4, LC-5, SEC-12; then the scenarios that weaken shared state one at a
-# time with nothing else in a purge: LC-6 (operator->Postgres egress), LC-7
-# (leader kill), LC-8 (malformed ledger key), SEC-13 (namespace guard
-# binding removed); REG-1 last.
+# just before); lc_create_b (epsilon, zeta, kappa, sec13, sec10b start
+# converging); LC-4, LC-5, SEC-12; SEC-10b (lib/purge_tamper.sh); then the
+# scenarios that weaken shared state one at a time with nothing else in a
+# purge: LC-6 (operator->Postgres egress), LC-7 (leader kill), LC-8
+# (malformed ledger key), SEC-13 (namespace guard binding removed), SEC-11b
+# (hs_bravo tampered; lib/purge_tamper.sh); REG-1 last.
 
 LEDGER_NS=controlplane-system
 LEDGER_CM=tenant-address-ledger
@@ -635,13 +636,18 @@ lc1() {
 	((diff >= GRACE_SECONDS && diff <= GRACE_SECONDS + 15)) || ok=false
 	code=$(gw_health gamma)
 	[[ ${code} != 200 ]] || ok=false
-	local db rl ns pvc
+	local db rl ns pvc login
 	db=$(db_count hs_gamma)
 	rl=$(role_count hs_gamma)
+	# L6 (security review lifecycle R-10): the kept role cannot log in
+	# during the grace period.
+	pg_admin postgres "select rolcanlogin from pg_catalog.pg_roles where rolname = 'hs_gamma'"
+	login=$(tr -d '[:space:]' <"${OUT}")
+	((RC == 0)) || login="?"
 	ns=$(k get namespace tenant-gamma -o 'jsonpath={.status.phase}' 2>/dev/null)
 	pvc=$(k -n tenant-gamma get pvc -o name 2>/dev/null | grep -c . || true)
-	[[ ${db} == 1 && ${rl} == 1 && ${ns} == Active && ${pvc:-0} -ge 1 ]] || ok=false
-	obs="${obs}deleted gamma (with ${LC_GROUP}); Deleting=$(condition_reason gamma Deleting), Deployment replicas $(deploy_replicas gamma), HTTPRoutes $(route_count gamma): quiesced ${elapsed}; purgeAfter - deletionTimestamp = ${diff}s (expected ${GRACE_SECONDS}..$((GRACE_SECONDS + 15))); https://gamma.know-me.tools/health -> ${code} (must not be 200); kept: hs_gamma database ${db}, role ${rl}, namespace tenant-gamma ${ns:-absent}, PVCs ${pvc}; "
+	[[ ${db} == 1 && ${rl} == 1 && ${login} == f && ${ns} == Active && ${pvc:-0} -ge 1 ]] || ok=false
+	obs="${obs}deleted gamma (with ${LC_GROUP}); Deleting=$(condition_reason gamma Deleting), Deployment replicas $(deploy_replicas gamma), HTTPRoutes $(route_count gamma): quiesced ${elapsed}; purgeAfter - deletionTimestamp = ${diff}s (expected ${GRACE_SECONDS}..$((GRACE_SECONDS + 15))); https://gamma.know-me.tools/health -> ${code} (must not be 200); kept: hs_gamma database ${db}, role ${rl} with rolcanlogin=${login:-?} (must be f), namespace tenant-gamma ${ns:-absent}, PVCs ${pvc}; "
 
 	if ! relay_probe lc1-gamma-after "${gkey}" 3; then
 		ok=false
@@ -660,7 +666,7 @@ lc1() {
 	obs="${obs}$(probe_text "after the delete (gamma-c1)"); replicas that answered with verify decision=deny reason=tenant_deleting: [${LOGGED_PODS}] (others: [${UNLOGGED_PODS}]); controlplane_verify_decisions_total{decision=\"deny\",reason=\"tenant_deleting\"} summed ${before} -> ${after}, per replica ${deltas}"
 	unset gkey
 	part LC-1 oracle "$(lc_verdict "${ok}" "${prime}")" \
-		"gamma-c1's registered key probed until every operator replica logged verify decision=admit for it (cap ${PRIME_MAX_WAVES} waves, else INCONCLUSIVE); kubectl delete tenant gamma; within 60s Deleting=True/GracePeriod, purgeAfter about deletionTimestamp+${GRACE_SECONDS}s, replicas 0, HTTPRoute gone, /health not 200; hs_gamma database and role, namespace and PVC kept; the same key refused with verify deny reason tenant_deleting on the replica that answered (named) and the counter +1 (per-replica deltas recorded)" \
+		"gamma-c1's registered key probed until every operator replica logged verify decision=admit for it (cap ${PRIME_MAX_WAVES} waves, else INCONCLUSIVE); kubectl delete tenant gamma; within 60s Deleting=True/GracePeriod, purgeAfter about deletionTimestamp+${GRACE_SECONDS}s, replicas 0, HTTPRoute gone, /health not 200; hs_gamma database and role kept with rolcanlogin=f, namespace and PVC kept; the same key refused with verify deny reason tenant_deleting on the replica that answered (named) and the counter +1 (per-replica deltas recorded)" \
 		"${obs}"
 
 	SECTION=LC-1.negativeControl
@@ -887,14 +893,15 @@ lc3() {
 	wait_tenant_ready delta 900 || observe LC-3 "delta Ready" "delta not Ready within 900s: $(condition_reason delta Ready)"
 }
 
-# lc_create_b: the tenants of LC-6, LC-7, LC-8 and SEC-13 start converging
-# while LC-4, LC-5 and SEC-12 run. Created after delta holds its prefixes,
-# so they do not race LC-3's slot.
+# lc_create_b: the tenants of LC-6, LC-7, LC-8, SEC-13 and SEC-10b start
+# converging while LC-4, LC-5 and SEC-12 run. Created after delta holds its
+# prefixes, so they do not race LC-3's slot, and after the first deletion
+# group purged (capacity rule: 8 tenant roles with alpha, bravo and delta).
 lc_create_b() {
 	[[ ${STOP} == false ]] || return 0
 	SECTION=lifecycle.prepare
 	local t
-	for t in epsilon zeta kappa sec13; do create_tenant "${t}"; done
+	for t in epsilon zeta kappa sec13 sec10b; do create_tenant "${t}"; done
 }
 
 # ---------------------------------------------------------------------------
@@ -1165,8 +1172,13 @@ lc6_block_egress() {
 }
 
 lc6() {
-	local ok=true obs="" p fin ns alloc recs msg
+	local ok=true obs="" p fin ns alloc recs msg edb
 	SECTION=LC-6.oracle
+	if ! pg_admin_load; then
+		part LC-6 oracle BLOCKED "read the Postgres superuser Secret" "unreadable"
+		part LC-6 negativeControl NOT_EXERCISED "egress restored" "oracle blocked"
+		return
+	fi
 	if ! wait_tenant_ready epsilon 900; then
 		part LC-6 oracle BLOCKED "tenant epsilon Ready" "$(condition_reason epsilon Ready)"
 		part LC-6 negativeControl NOT_EXERCISED "egress restored" "oracle blocked"
@@ -1194,10 +1206,15 @@ lc6() {
 	ledger_snapshot "${WORK}/lc6-ledger.json"
 	alloc=$(ledger_alloc "${WORK}/lc6-ledger.json" epsilon)
 	recs=$(ledger_qrecords "${WORK}/lc6-ledger.json" epsilon)
+	# R-09: the failure is at step 1 (the wording of purge() in
+	# internal/controller/delete.go) and nothing of step 1 happened.
+	[[ ${msg} == *"1 (drop database and role hs_epsilon)"* ]] || ok=false
+	edb=$(db_count hs_epsilon)
+	[[ ${edb} == 1 ]] || ok=false
 	[[ ${fin} == *"${FINALIZER}"* && ${ns} == Active && -n ${alloc} && ${recs} == '[]' ]] || ok=false
-	obs="${obs}after purgeAfter: Deleting=$(condition_reason epsilon Deleting) (${msg}); finalizers ${fin:-none}; namespace tenant-epsilon ${ns:-absent}; ledger allocation ${alloc:-none}; quarantine records ${recs}"
+	obs="${obs}after purgeAfter: Deleting=$(condition_reason epsilon Deleting) (${msg}) (must name step '1 (drop database and role hs_epsilon)'); hs_epsilon database ${edb} (must be 1); finalizers ${fin:-none}; namespace tenant-epsilon ${ns:-absent}; ledger allocation ${alloc:-none}; quarantine records ${recs}"
 	part LC-6 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"delete epsilon, block operator->Postgres egress before purgeAfter: after purgeAfter Deleting=False/PurgeFailed, finalizer kept, namespace tenant-epsilon present, allocation still in the ledger and not quarantined" \
+		"delete epsilon, block operator->Postgres egress before purgeAfter: after purgeAfter Deleting=False/PurgeFailed with a message naming step '1 (drop database and role hs_epsilon)', hs_epsilon still in pg_database, finalizer kept, namespace tenant-epsilon present, allocation still in the ledger and not quarantined" \
 		"${obs}"
 
 	SECTION=LC-6.negativeControl
@@ -1425,20 +1442,37 @@ lc8() {
 
 SEC13_BINDING_FILE=""
 
+# SEC13_RESTORE_OBS: what the last restore_sec13_binding compared.
+SEC13_RESTORE_OBS=""
+
 # restore_sec13_binding: re-create binding tenant-namespace-identity from
-# the copy saved before its removal and require Deny on it. Idempotent.
+# the copy saved before its removal, then require the live binding's .spec
+# to equal the saved copy's .spec (security review lifecycle R-11: a
+# binding re-created with, say, matchResources or Warn instead of Deny
+# must not count as restored) and Deny among its validationActions.
+# Idempotent; non-zero on any mismatch.
 restore_sec13_binding() {
+	local want got
 	[[ -s ${SEC13_BINDING_FILE} ]] || return 0
 	if ! k get validatingadmissionpolicybinding tenant-namespace-identity >/dev/null 2>&1; then
 		run_cmd -- kubectl --context "${KCTX}" apply -f "${SEC13_BINDING_FILE}"
-		((RC == 0)) || return 1
+		((RC == 0)) || { SEC13_RESTORE_OBS="re-create failed: exit ${RC}"; return 1; }
 	fi
-	[[ $(k get validatingadmissionpolicybinding tenant-namespace-identity -o 'jsonpath={.spec.validationActions}' 2>/dev/null) == *Deny* ]]
+	want=$(jq -cS '.spec // null' "${SEC13_BINDING_FILE}" 2>/dev/null)
+	got=$(k get validatingadmissionpolicybinding tenant-namespace-identity -o json 2>/dev/null | jq -cS '.spec // null' 2>/dev/null)
+	SEC13_RESTORE_OBS="saved .spec ${want:-?}; restored .spec ${got:-?}"
+	[[ -n ${want} && ${want} != null && ${got} == "${want}" ]] || return 1
+	[[ $(jq -r '(.validationActions // []) | join(",")' <<<"${got}") == *Deny* ]]
 }
 
 sec13() {
-	local ok=true obs="" p ns nsdel msg
+	local ok=true obs="" p ns nsdel msg dbc rlc
 	SECTION=SEC-13.oracle
+	if ! pg_admin_load; then
+		part SEC-13 oracle BLOCKED "read the Postgres superuser Secret" "unreadable"
+		part SEC-13 negativeControl NOT_EXERCISED "binding restored" "oracle blocked"
+		return
+	fi
 	if ! wait_tenant_ready sec13 900; then
 		part SEC-13 oracle BLOCKED "tenant sec13 Ready" "$(condition_reason sec13 Ready)"
 		part SEC-13 negativeControl NOT_EXERCISED "binding restored" "oracle blocked"
@@ -1472,18 +1506,23 @@ sec13() {
 	ns=$(k get namespace tenant-sec13 -o 'jsonpath={.status.phase}' 2>/dev/null)
 	nsdel=$(k get namespace tenant-sec13 -o 'jsonpath={.metadata.deletionTimestamp}' 2>/dev/null)
 	[[ ${ns} == Active && -z ${nsdel} ]] || ok=false
-	obs="${obs}Deleting=$(condition_reason sec13 Deleting) (${msg}); namespace tenant-sec13 ${ns:-absent}, deletionTimestamp ${nsdel:-none}; hs_sec13 database $(db_count hs_sec13) (step 1 runs before the guard); "
+	# R-04: the guard is checked before step 1 while the namespace exists,
+	# so a broken guard leaves the database and role intact.
+	dbc=$(db_count hs_sec13)
+	rlc=$(role_count hs_sec13)
+	[[ ${dbc} == 1 && ${rlc} == 1 ]] || ok=false
+	obs="${obs}Deleting=$(condition_reason sec13 Deleting) (${msg}); namespace tenant-sec13 ${ns:-absent}, deletionTimestamp ${nsdel:-none}; hs_sec13 database ${dbc}, role ${rlc} (both must be 1: the guard runs before step 1); "
 	if restore_sec13_binding; then
 		restore_pop restore_sec13_binding
-		obs="${obs}binding restored (validationActions Deny)"
+		obs="${obs}binding restored, .spec equal to the saved copy, validationActions Deny (${SEC13_RESTORE_OBS})"
 	else
 		ok=false
 		STOP=true
-		STOP_REASON="SEC-13 could not restore ValidatingAdmissionPolicyBinding tenant-namespace-identity (left for the EXIT trap; run stopped)"
-		obs="${obs}RESTORE of the binding FAILED: run stopped"
+		STOP_REASON="SEC-13 could not restore ValidatingAdmissionPolicyBinding tenant-namespace-identity to its saved .spec (left for the EXIT trap; run stopped)"
+		obs="${obs}RESTORE of the binding FAILED or its .spec differs from the saved copy (${SEC13_RESTORE_OBS}): run stopped"
 	fi
 	part SEC-13 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
-		"with binding tenant-namespace-identity removed (restore pushed first), a deleted tenant past purgeAfter shows Deleting=False/PurgeFailed naming the namespace delete guard and its namespace is not deleted; the binding is restored before anything else runs" \
+		"with binding tenant-namespace-identity removed (restore pushed first), a deleted tenant past purgeAfter shows Deleting=False/PurgeFailed naming the namespace delete guard, its namespace is not deleted and hs_sec13's database and role are both still present (the guard runs before step 1); the binding is restored with .spec equal to the saved copy before anything else runs" \
 		"${obs}"
 
 	SECTION=SEC-13.negativeControl

@@ -690,6 +690,8 @@ func start(opts options) error {
 		return fmt.Errorf("set up tenant controller: %w", err)
 	}
 
+	warnIfNamespaceGuardBroken(mgr.GetAPIReader())
+
 	if verifyEnabled {
 		if err := addVerifyServer(mgr, opts.verify.addr, verifyConfig); err != nil {
 			return err
@@ -750,6 +752,26 @@ func managerClientOptions() client.Options {
 		Cache: &client.CacheOptions{
 			DisableFor: []client.Object{&corev1.Secret{}, &corev1.ConfigMap{}},
 		},
+	}
+}
+
+// guardCheckTimeout bounds the start-up read of the namespace delete guard.
+const guardCheckTimeout = 10 * time.Second
+
+// warnIfNamespaceGuardBroken checks, once at start, the admission policy
+// and binding that every tenant purge checks before it deletes anything
+// (security review R-03). A failure is logged, never fatal: the operator
+// still provisions tenants, and each purge fails closed on the same check
+// until the guard is fixed. The reader is uncached and works before the
+// manager starts.
+func warnIfNamespaceGuardBroken(reader client.Reader) {
+	ctx, cancel := context.WithTimeout(context.Background(), guardCheckTimeout)
+	defer cancel()
+
+	if err := controller.CheckNamespaceDeleteGuard(ctx, reader); err != nil {
+		ctrl.Log.WithName("setup").Error(err, "WARNING: namespace delete guard check failed; tenant purges will stop "+
+			"before dropping anything until ValidatingAdmissionPolicy and binding "+controller.NamespaceIdentityPolicy+
+			" are installed as shipped in deploy/base/admission")
 	}
 }
 

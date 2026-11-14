@@ -178,10 +178,19 @@ const (
 const AnnotationTenantUID = "tenancy.know-me.tools/tenant-uid"
 
 // AnnotationPurgeAfter carries, on a deleted Tenant, the RFC 3339 time after
-// which its resources are purged. It is written once, when the deleted
-// Tenant is first quiesced (quiesce time + --deletion-grace-period), and is
-// never recomputed, so an operator restart neither extends nor shortens the
-// grace period. status.purgeAfter mirrors it.
+// which its resources are purged. The operator writes it on every deletion
+// reconcile, with D the deletion timestamp and G --deletion-grace-period:
+//
+//   - At the first quiesce (status.purgeAfter not yet set) any value already
+//     present is ignored, and it becomes max(D + G, first quiesce + G).
+//   - After that it is max(D + G, status.purgeAfter, its own current value):
+//     setting it later extends the grace period, and the extension is kept;
+//     setting it earlier, or to a value that does not parse, is overwritten.
+//
+// The grace period is therefore never shortened, by an edit or by an
+// operator restart; a longer --deletion-grace-period extends one in flight.
+// The value is rounded up to whole seconds. status.purgeAfter records the
+// same time.
 const AnnotationPurgeAfter = "tenancy.know-me.tools/purge-after"
 
 // TenantSpec is the desired state of a Tenant.
@@ -259,8 +268,10 @@ type TenantStatus struct {
 	PreAuthKeySecret string `json:"preAuthKeySecret,omitempty"`
 
 	// PurgeAfter is, for a deleted Tenant, the time after which its
-	// resources are purged. It mirrors annotation
-	// tenancy.know-me.tools/purge-after.
+	// resources are purged. It is written by the operator only, and holds
+	// the same time as annotation tenancy.know-me.tools/purge-after (see
+	// AnnotationPurgeAfter for how that time is computed; it never moves
+	// earlier).
 	// +optional
 	PurgeAfter *metav1.Time `json:"purgeAfter,omitempty"`
 

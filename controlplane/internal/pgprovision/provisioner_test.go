@@ -119,6 +119,9 @@ type fakeConn struct {
 	// dependentDBs are the other databases where the tenant role still
 	// owns objects or holds privileges (pg_shdepend).
 	dependentDBs []string
+	// closedDBs are the dependentDBs that refuse connections
+	// (datallowconn false).
+	closedDBs []string
 
 	execs []string
 	args  [][]any
@@ -213,7 +216,12 @@ func (f *fakeConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 
 		return fakeRow{vals: []any{n}}
 	case strings.Contains(sql, "pg_shdepend"):
-		return fakeRow{vals: []any{slices.Clone(f.dependentDBs)}}
+		allows := make([]bool, 0, len(f.dependentDBs))
+		for _, db := range f.dependentDBs {
+			allows = append(allows, !slices.Contains(f.closedDBs, db))
+		}
+
+		return fakeRow{vals: []any{slices.Clone(f.dependentDBs), allows}}
 	case strings.Contains(sql, "aclexplode"):
 		return fakeRow{vals: []any{slices.Clone(f.grantees)}}
 	case strings.Contains(sql, "current_setting"):
@@ -281,6 +289,8 @@ func (r fakeRow) Scan(dest ...any) error {
 			*d, _ = r.vals[i].(int)
 		case *[]string:
 			*d, _ = r.vals[i].([]string)
+		case *[]bool:
+			*d, _ = r.vals[i].([]bool)
 		default:
 			return fmt.Errorf("fake row: unsupported target %T", d)
 		}

@@ -10,7 +10,9 @@ lifecycle scenarios LC-1..LC-7, SEC-9 and REG-1 (contract:
 binding"), plus the checks proposed in
 `.agent-team/findings/security/threat-model.md` section 8.5, implemented
 with stable IDs LC-8, LC-9 and SEC-10..SEC-13 (contract scenarios once the
-signed amendment adopts them). DB-1..DB-3 are not part of this harness:
+signed amendment adopts them), and SEC-10b and SEC-11b from the lifecycle
+security review (`.agent-team/findings/security/review-lifecycle.md`,
+R-01 and R-02). DB-1..DB-3 are not part of this harness:
 they run as separate boundary-packet commands
 (`bash controlplane/hack/check_monitoring_render.sh`, the boundary
 `go test`, `actionlint .github/workflows/controlplane.yml` and its broken
@@ -115,10 +117,15 @@ State a check weakens (SC-7's NetworkPolicy, SEC-3's policy binding and
 namespace, SEC-5's stopped Postgres, SEC-7's canary, tenants and fixture,
 SEC-9's `tenant-fake` namespace, LC-4's suspension, SEC-12's image
 override, LC-6's operator egress, LC-8's malformed ledger key, SEC-13's
-policy binding, probe and flood pods) is restored by the check itself and,
-on any other exit path, by the EXIT trap (`restores` in `e2e.json`). Client
-key Secrets (also the relay probes' key Secrets) carry
-`e2e.know-me.tools/key=true` and are deleted at exit.
+policy binding, SEC-11b's `hs_bravo` settings, probe and flood pods) is
+restored by the check itself and, on any other exit path, by the EXIT trap
+(`restores` in `e2e.json`). Client key Secrets (also the relay probes' key
+Secrets) are created already labelled `e2e.know-me.tools/key=true`, in one
+server-side apply of a manifest written to a mode-600 file (the value
+reaches it through `jq --rawfile`, never argv; server-side apply keeps no
+`last-applied-configuration` copy of the data), so an abort cannot leave an
+unlabelled one (review-lifecycle R-07). At exit every labelled Secret and
+every `e2e-clients` Secret whose name ends in `-key` is deleted.
 
 Teardown (spec "Bring-up and teardown"): after the restores and the log
 collection, every Tenant still present is deleted with `kubectl delete
@@ -133,10 +140,15 @@ is deleted. Then the cluster and registry are deleted.
 
 Tenants: gamma (bring-up; LC-1, LC-2, LC-3), eta (SEC-10), theta (SEC-11),
 iota (LC-9), delta (LC-3, SEC-12), epsilon (LC-6), zeta and, only for
-retries, zeta-b and zeta-c (LC-7), kappa (LC-8), sec13 (SEC-13). Client:
-gamma-c1 (bring-up). sc8-1..sc8-5 are deleted with the first group: they
-are not needed after SC-8, and the Postgres capacity rule (at most 11
-`hs_*` roles) needs their roles back.
+retries, zeta-b and zeta-c (LC-7), kappa (LC-8), sec13 (SEC-13), sec10b
+(SEC-10b), sec11b-ro and sec11b-nc (SEC-11b). Client: gamma-c1 (bring-up).
+sc8-1..sc8-5 are deleted with the first group: they are not needed after
+SC-8, and the Postgres capacity rule (at most 11 `hs_*` roles) needs their
+roles back. For the same rule sec10b is created with the second batch
+(`lc_create_b`, 8 roles with alpha, bravo and delta; LC-7's retries start
+only after the previous attempt's tenant purged), and sec11b-ro and
+sec11b-nc only when SEC-11b starts, after LC-6..SEC-13 purged their
+tenants (5 roles).
 
 Order (`run.sh`), chosen so grace periods overlap and every check that
 weakens shared state runs with no other purge in flight:
@@ -148,13 +160,17 @@ weakens shared state runs with no other purge in flight:
    annotation patch), gamma, eta, theta, sc8-1..sc8-5.
 4. LC-9, LC-2, SEC-10, SEC-11, each waiting for its tenant's purge.
 5. LC-3: waits until the whole group is gone, reads the ledger, creates
-   delta. Then `lc_create_b` creates epsilon, zeta, kappa and sec13.
+   delta. Then `lc_create_b` creates epsilon, zeta, kappa, sec13 and
+   sec10b.
 6. LC-4, LC-5, SEC-12 while those converge.
-7. LC-6, LC-7, LC-8, SEC-13, one at a time.
-8. REG-1.
+7. SEC-10b (no check that weakens shared state is active during its
+   purge).
+8. LC-6, LC-7, LC-8, SEC-13, SEC-11b, one at a time.
+9. REG-1.
 
-Expected wall time of the lifecycle block: about 35-50 minutes (each grace
-period is 90 s; each LC-7 retry adds about 4 minutes), on top of the
+Expected wall time of the lifecycle block: about 45-60 minutes (each grace
+period is 90 s; each LC-7 retry adds about 4 minutes; SEC-10b and the two
+SEC-11b sub-cases each add one grace period plus the purge), on top of the
 earlier scenarios.
 
 **Registered-key relay probe** (design decision 3). Upstream `derpprobe`
@@ -194,25 +210,28 @@ counter up by at least 1, and the per-replica counter deltas recorded.
 | ID | Oracle | Negative control |
 |---|---|---|
 | SEC-9 | VAP `tenant-namespace-identity` has `failurePolicy: Fail` and a rule matching namespace DELETE; its binding exists with `validationActions` containing `Deny` and no `matchResources`; `kubectl delete namespace default --dry-run=server --as <operator SA>` and the same for an unlabelled namespace `tenant-fake` (created as cluster-admin, removed afterwards) are refused by `tenant-namespace-identity` | the same dry-run on `tenant-alpha` is allowed (it stays Active) |
-| LC-1 | gamma-c1 Running; its registered key probed (all admitted) until every operator replica logged `verify decision=admit` for it, at most 20 waves, else INCONCLUSIVE; `kubectl delete tenant gamma` (with the group); within 60 s of gamma's deletionTimestamp `Deleting=True/GracePeriod`, Deployment replicas 0, no HTTPRoute; `purgeAfter - deletionTimestamp` in 90..105 s; `https://gamma.know-me.tools/health` not 200; `hs_gamma` database and role, namespace (Active) and PVC kept; the same key probed: all refused, a deny with `reason=tenant_deleting` logged by the replica that answered (named), the summed counter `{decision="deny",reason="tenant_deleting"}` up by at least 1, per-replica deltas recorded | in the same window bravo-c1's registered key is admitted; alpha-c1 pings alpha-c2 |
+| LC-1 | gamma-c1 Running; its registered key probed (all admitted) until every operator replica logged `verify decision=admit` for it, at most 20 waves, else INCONCLUSIVE; `kubectl delete tenant gamma` (with the group); within 60 s of gamma's deletionTimestamp `Deleting=True/GracePeriod`, Deployment replicas 0, no HTTPRoute; `purgeAfter - deletionTimestamp` in 90..105 s; `https://gamma.know-me.tools/health` not 200; `hs_gamma` database and role kept, the role with `rolcanlogin = f` (L6, review-lifecycle R-10), namespace (Active) and PVC kept; the same key probed: all refused, a deny with `reason=tenant_deleting` logged by the replica that answered (named), the summed counter `{decision="deny",reason="tenant_deleting"}` up by at least 1, per-replica deltas recorded | in the same window bravo-c1's registered key is admitted; alpha-c1 pings alpha-c2 |
 | LC-2 | gamma gone within purgeAfter + 240 s; namespace gone; no `hs_gamma` in `pg_database`/`pg_roles`; the ledger has no gamma entry and exactly one `quarantine.gamma.*` record holding gamma's previous /22 and /64 with `releasedAt` | `hs_alpha` and `hs_bravo` exist, alpha's role connects to `hs_alpha`, alpha and bravo Ready |
 | LC-3 | once the group is gone the ledger is read and `assert freeslot -below-ipv4 <gamma /22> -below-ipv6 <gamma /64>` records the lowest slots neither allocated nor quarantined (every record counts as quarantined: the run's quarantine is 720 h) and requires gamma's slots below them; delta is created, and its `ipv4Prefix`/`ipv6Prefix` equal those slots and differ from gamma's | `go test -count=1 -v -run '^TestRelease_ZeroQuarantineReusesReleasedSlot$' ./internal/ipam/` exits 0 with its `--- PASS` line (name and result recorded) |
 | LC-4 | alpha-c1's registered key primed on every operator replica as in LC-1 (else INCONCLUSIVE); `kubectl patch tenant alpha -p '{"spec":{"suspend":true}}'`: within 60 s `Suspended=True/Suspended`, `Ready=False/Suspended`, replicas 0; the key refused, deny `reason=tenant_suspended` logged by the replica that answered (named), its counter +1, per-replica deltas recorded; `suspend:false`: alpha Ready, alpha-c1/alpha-c2 online with the same id, keys and IPs (`assert same-nodes`), the `tenant-preauth` `preauth-key-id` annotation unchanged, the key admitted again | while alpha is suspended: bravo-c1's key admitted, bravo-c1 pings bravo-c2, bravo's headscale pod UID unchanged |
 | LC-5 | bravo's `spec.headscaleImage` set to the second build's digest: `status.headscaleImage` reports it and bravo is Ready; tenant-bravo's Deployment runs it; every other tenant Deployment present before keeps its image; alpha's pod UID and image unchanged; bravo-c1/bravo-c2 keep id, keys and IPs | `spec.headscaleImage: headscale:tag-without-digest` rejected by the CRD's CEL rule ("pinned by digest"); resourceVersion and spec unchanged |
-| LC-6 | epsilon deleted; before purgeAfter the Postgres rule of NetworkPolicy `controlplane-system/controlplane-operator-egress` is removed by a JSON patch (with a `test` op; saved as `lc6-egress-patch.json`) and the operator's open Postgres sessions are terminated; after purgeAfter `Deleting=False/PurgeFailed`, the finalizer kept, namespace tenant-epsilon Active, epsilon's allocation still in the ledger and no quarantine record | the saved rules merged back (restore pushed first), a poke: epsilon purges as in LC-2 |
+| LC-6 | epsilon deleted; before purgeAfter the Postgres rule of NetworkPolicy `controlplane-system/controlplane-operator-egress` is removed by a JSON patch (with a `test` op; saved as `lc6-egress-patch.json`) and the operator's open Postgres sessions are terminated; after purgeAfter `Deleting=False/PurgeFailed` with a message containing `1 (drop database and role hs_epsilon)` (the step-1 wording of `purge()` in `internal/controller/delete.go`: the failure is at step 1, review-lifecycle R-09), `hs_epsilon` still in `pg_database`, the finalizer kept, namespace tenant-epsilon Active, epsilon's allocation still in the ledger and no quarantine record | the saved rules merged back (restore pushed first), a poke: epsilon purges as in LC-2 |
 | LC-7 | two ready operator replicas; zeta deleted; from just before purgeAfter an in-pod loop polls `pg_database` every 0.2 s; as soon as `hs_zeta` is gone while namespace tenant-zeta still exists (Active or Terminating), the pod holding Lease `controlplane.tenancy.know-me.tools` is force-deleted; the leader before and after and the step at kill time (database dropped, role count, namespace phase, allocation still in the ledger) are recorded; zeta then purges fully with exactly one quarantine record and another pod holds the Lease. A missed window (namespace already gone) is INCONCLUSIVE, recorded per attempt, and retried with zeta-b, then zeta-c; three misses leave the verdict INCONCLUSIVE (never PASS) | envtest, never skipped (`CONTROLPLANE_REQUIRE_ENVTEST=1`, assets from `go tool setup-envtest` as in the Makefile): `TestEnvtest_ConcurrentPurgeReleasesOnce` passes (two reconcilers, one record; guard disabled, a detected duplicate) |
 | LC-8 (L7) | `quarantine.x.0` with a malformed value merged into the ledger (restore pushed first); kappa deleted; after purgeAfter `Deleting=False/PurgeFailed` with a message naming step `3 (release`, kappa's allocation and the bad key still in the ledger; live tenants' Ready recorded as an observation | the bad key removed (merge patch to null), a poke: kappa purges as in LC-2 |
 | LC-9 (L5) | iota is created with `purge-after: 2000-01-01T00:00:00Z`; after `kubectl delete`, `status.purgeAfter >= deletionTimestamp + 90 s`; the annotation is patched back to 2000-01-01 inside the grace period (its read-back within 30 s is recorded); the operator's `Purged` event for iota is at least 90 s after the deletionTimestamp | the clock does run: iota is purged as in LC-2 |
 | SEC-10 (L3) | eta deleted after the fixture; purged as in LC-2; a Warning `DatabaseStampMissing` event for eta | the fixture (recorded before the deletes): `hs_eta` carried eta's `tenant-uid` stamp, tenant role `hs_eta` ran `COMMENT ON DATABASE hs_eta IS NULL` successfully, the stamp reads NULL afterwards |
 | SEC-11 (L4) | theta deleted after the fixture; purged as in LC-2 (role `hs_theta` gone); `hs_bravo` exists, bravo Ready, `/api/v1/health` 200; the harness then drops its fixture table | the fixture: as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11` and `GRANT SELECT … TO hs_theta`; `has_table_privilege` true and a `pg_shdepend` row of hs_theta in hs_bravo |
 | SEC-12 (L14) | delta's `spec.headscaleImage` set to `registry.invalid/e2e/headscale@sha256:<64 a>` (digest-pinned, so CEL admits it; the repository is not allowlisted): `InstanceReady=False/ConfigInvalid`; the Deployment image and generation unchanged 10 s later | the override removed: delta back to `InstanceReady=True` and Ready |
-| SEC-13 (L2) | sec13 deleted; 15 s before purgeAfter binding `tenant-namespace-identity` is saved and deleted (restore pushed first); `Deleting=False/PurgeFailed` naming the namespace delete guard; namespace tenant-sec13 Active without a deletionTimestamp; the binding restored (with `Deny`) before anything else runs. A failed restore stops the run, and the EXIT trap retries it | after the restore, a poke: sec13 purges as in LC-2 |
+| SEC-13 (L2) | sec13 deleted; 15 s before purgeAfter binding `tenant-namespace-identity` is saved and deleted (restore pushed first); `Deleting=False/PurgeFailed` naming the namespace delete guard; namespace tenant-sec13 Active without a deletionTimestamp; while the guard is broken `hs_sec13` is still in `pg_database` and `pg_roles` (count 1 each: the guard is checked before step 1 when the namespace exists, review-lifecycle R-04); the binding restored and its live `.spec` compared with the saved copy's `.spec` (equal, with `Deny`; R-11) before anything else runs. A failed restore or a `.spec` mismatch stops the run, and the EXIT trap retries it | after the restore, a poke: sec13 purges as in LC-2 |
+| SEC-10b (R-01) | sec10b deleted after the fixture; purged as in LC-2 (`hs_sec10b` dropped, role gone) although its stamp names a foreign UID; a Warning `DatabaseStampForged` event for sec10b; the role's stamp and the database owner before the delete are recorded | the fixture, recorded before the delete: `hs_sec10b` carried sec10b's own stamp, tenant role `hs_sec10b` ran `COMMENT ON DATABASE hs_sec10b IS 'tenancy.know-me.tools/tenant-uid=00000000-0000-0000-0000-000000000000'` successfully, and the comment reads exactly that value |
+| SEC-11b (R-02) | two sub-cases, each with a fresh tenant created when SEC-11b starts: **ro** (sec11b-ro) as `hs_bravo` `ALTER DATABASE hs_bravo SET default_transaction_read_only = on`; then **nc** (sec11b-nc) `ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false`. hs_bravo's `datallowconn` and database-level settings are recorded first; each tenant is deleted, the tamper applied 10 s before its purgeAfter (restore pushed first), the tenant purges as in LC-2 (role gone); the tamper is undone as the superuser as soon as the tenant is gone, and hs_bravo's `datallowconn` and settings must equal the recorded ones, bravo Ready (within 300 s) and `/api/v1/health` 200 before the next sub-case. ro: bravo's sessions opened under the tamper are terminated after the restore (they keep the read-only default). The state right after the purge (nc: the operator restores what it opened) and the last `Deleting` message seen (R-02 names the blocking database) are recorded. A failed restore stops the run | the fixtures: before the deletes, as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11b` and `GRANT SELECT … TO hs_sec11b_ro` / `hs_sec11b_nc` (privilege true, a `pg_shdepend` row each); before each purge the tamper reads back as the superuser (`default_transaction_read_only=on`; `datallowconn` false). Postgres refuses `ALLOW_CONNECTIONS false` for the session's own database and a tenant role connects only to its own: when `hs_bravo` is refused, the superuser sets the same state and the evidence says so |
 | REG-1 | SC-1..SC-11 and SEC-1..SEC-8 each PASS in this run (SEC-7 including its restore through real deletion) | each of them has a PASS negative control |
 
 Stop conditions: an LC FAIL does not stop the run (each later scenario
 checks its own preconditions, and the verdict needs all of them anyway);
-any SEC FAIL, SEC-9..SEC-13 included, stops it as before. The overall
-verdict is PASS only when every scenario (SC, SEC, LC, REG) is PASS.
+any SEC FAIL, SEC-9..SEC-13, SEC-10b and SEC-11b included, stops it as
+before. The overall verdict is PASS only when every scenario (SC, SEC
+including SEC-10b and SEC-11b, LC, REG) is PASS.
 
 ## Evidence
 
@@ -249,12 +268,13 @@ bring-up, each tenant's credentials as soon as it exists, and every
 credential in the cluster once more before the final collection. The
 /ts2021 spike creates its Secret from a mode-600 temp file and hands its key
 to the harness through a private file. At exit every file of the run folder
-(except the public CA certificate) is redacted in place and scanned; the
-result is `evidenceScan` in `e2e.json`.
+(except the public CA certificate) is redacted in place and scanned,
+binary files included (`grep -a`, review-lifecycle R-08); the result is
+`evidenceScan` in `e2e.json`.
 
 `make -C controlplane test-e2e-lib` runs `lib/redact_test.sh`: the four key
 shapes, base64 registration, JSON-safe redaction, the scan with a planted
-file, restores and the metric helper, without a cluster.
+file (text and binary), restores and the metric helper, without a cluster.
 
 ## Assertion helper
 
