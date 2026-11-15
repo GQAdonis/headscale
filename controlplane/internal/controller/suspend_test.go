@@ -206,8 +206,8 @@ func TestNeverSuspendedTenantHasNoSuspendedCondition(t *testing.T) {
 	require.Nil(t, meta.FindStatusCondition(getTenant(t, c, "alpha").Status.Conditions, tenancyv1alpha1.ConditionSuspended))
 }
 
-// Suspend still stops the instance when a stage before the instance stage
-// fails, and resume scales it back up once that stage recovers, although
+// Suspend still stops the instance, and Ready still reports Suspended, when
+// a stage before the instance stage fails, and resume scales it back up once that stage recovers, although
 // the fallback scale-down left the Deployment's spec-hash annotation
 // unchanged.
 func TestSuspendScalesDownWhenEarlierStageFails(t *testing.T) {
@@ -230,7 +230,11 @@ func TestSuspendScalesDownWhenEarlierStageFails(t *testing.T) {
 	tenant := getTenant(t, c, "alpha")
 	requireCondition(t, tenant, tenancyv1alpha1.ConditionSuspended, metav1.ConditionTrue, tenancyv1alpha1.ReasonSuspended)
 	require.True(t, meta.IsStatusConditionFalse(tenant.Status.Conditions, tenancyv1alpha1.ConditionDatabaseReady))
-	requireCondition(t, tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonStageFailed)
+	// Spec "Suspend and resume": Ready is False/Suspended while suspended,
+	// even when another stage failed; the failed stage is named.
+	requireCondition(t, tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonSuspended)
+	require.Contains(t, meta.FindStatusCondition(tenant.Status.Conditions, tenancyv1alpha1.ConditionReady).Message,
+		tenancyv1alpha1.ConditionDatabaseReady+" is False")
 	require.Equal(t, int32(0), *getDeployment(t, c, alphaNS).Spec.Replicas, "suspend applies despite the failed stage")
 	require.Equal(t, callsBefore, f.hs.Calls(alphaNS))
 

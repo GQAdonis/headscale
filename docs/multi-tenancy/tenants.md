@@ -45,7 +45,8 @@ reason `Pending` until it succeeds.
 
 `Ready` is `True` (reason `Succeeded`) only when all seven are `True`. Otherwise it is `False` with reason `StageFailed`
 and a message that names the failed condition and its reason. While a tenant is suspended, `Ready` is `False` with reason
-`Suspended` and the stages that need a running instance are not run; see [Suspend and resume](#suspend-and-resume).
+`Suspended`, even when another stage failed (the message then also names that stage), and the stages that need a
+running instance are not run; see [Suspend and resume](#suspend-and-resume).
 `Deleting` appears only after a deletion request; see [Delete a tenant](#delete-a-tenant). The reasons the lifecycle
 adds are listed under [Conditions and reasons](#conditions-and-reasons).
 

@@ -355,14 +355,24 @@ func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha
 		}
 	}
 
-	if failed == nil {
-		if suspended {
-			r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonSuspended,
-				"spec.suspend is true: the instance is scaled to 0; clear it to resume")
+	if suspended {
+		// Ready is False/Suspended while suspended, whatever else failed;
+		// a failed stage keeps its own condition and is retried.
+		msg := "spec.suspend is true: the instance is scaled to 0; clear it to resume"
+		if failed != nil {
+			msg += fmt.Sprintf("; %s is False (%s): %s", failed.condition, res.reason, res.message)
+		}
 
+		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonSuspended, msg)
+
+		if failed == nil || res.err != nil {
 			return ctrl.Result{}, res.err
 		}
 
+		return ctrl.Result{RequeueAfter: res.requeueAfter}, nil
+	}
+
+	if failed == nil {
 		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded,
 			"all provisioning stages succeeded")
 
