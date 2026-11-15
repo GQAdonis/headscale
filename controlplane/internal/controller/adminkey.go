@@ -54,7 +54,7 @@ const (
 // orphanCleanupTimeout bounds the expiry of a minted key whose Secret write
 // failed, and the namespace write recording it. It runs on a context
 // detached from the reconcile's, which may be the reason the write failed.
-const orphanCleanupTimeout = 10 * time.Second
+var orphanCleanupTimeout = 10 * time.Second
 
 // DefaultExecTimeout bounds `headscale apikeys create` (security review
 // 6.4, N1): a hung exec stream cannot pin a reconcile worker.

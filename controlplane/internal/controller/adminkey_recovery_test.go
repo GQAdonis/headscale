@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -99,6 +100,12 @@ func (f *adminKeyFaults) interceptor() interceptor.Funcs {
 	funcs.Patch = func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 		if _, ok := obj.(*corev1.Namespace); ok && f.failNamespacePatch.Load() {
 			return errors.New("injected: namespace patch failed")
+		}
+
+		// A real API client fails once its context is done; the fake
+		// client would not.
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		return c.Patch(ctx, obj, patch, opts...)
@@ -318,4 +325,35 @@ func TestEnsureTenantRBAC_SubjectDriftRestored(t *testing.T) {
 	require.Equal(t, want, got.Subjects)
 	require.Equal(t, TenantWorkloadClusterRole, got.RoleRef.Name)
 	requireCondition(t, getTenant(t, c, "alpha"), tenancyv1alpha1.ConditionNamespaceReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded)
+}
+
+// Final-review finding: an expiry that hangs until its deadline must not
+// take the namespace record's time with it; the identifier is still
+// recorded and expired by the next reconcile.
+func TestEnsureAdminKey_HungExpiryStillRecordedOnNamespace(t *testing.T) {
+	prev := orphanCleanupTimeout
+	orphanCleanupTimeout = 300 * time.Millisecond
+
+	t.Cleanup(func() { orphanCleanupTimeout = prev })
+
+	ctx, _ := logCapture()
+	faults := &adminKeyFaults{}
+	faults.failSecretWrite.Store(true)
+	c, r, f, rec := newAdminKeyFaultReconciler(t, faults)
+	f.hs.SetHangExpire(alphaNS, true)
+	t.Cleanup(func() { f.hs.SetHangExpire(alphaNS, false) })
+
+	_, err := reconcileAlpha(ctx, t, r)
+	require.Error(t, err)
+
+	orphan := rec.minted()[0]
+	require.Equal(t, apiKeyID(orphan), orphanedKeyAnnotation(t, c), "the hung expiry must not prevent the record")
+
+	faults.failSecretWrite.Store(false)
+	f.hs.SetHangExpire(alphaNS, false)
+
+	_, err = reconcileAlpha(ctx, t, r)
+	require.NoError(t, err)
+	require.False(t, f.hs.APIKeyValid(alphaNS, orphan), "the recorded key must be expired by the next reconcile")
+	require.Empty(t, orphanedKeyAnnotation(t, c))
 }

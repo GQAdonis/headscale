@@ -56,10 +56,11 @@ func (r *TenantReconciler) discardMintedKey(ctx context.Context, namespace, key 
 
 	// The reconcile context may be what made the write fail; the cleanup
 	// gets its own bound.
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orphanCleanupTimeout)
-	defer cancel()
+	expireCtx, cancelExpire := context.WithTimeout(context.WithoutCancel(ctx), orphanCleanupTimeout)
+	expireErr := r.expireOwnKey(expireCtx, namespace, key, id)
 
-	expireErr := r.expireOwnKey(cleanupCtx, namespace, key, id)
+	cancelExpire()
+
 	if expireErr == nil {
 		log.Info("expired the admin API key minted by this reconcile because its Secret write failed",
 			"namespace", namespace, "secret", AdminKeySecretName, "keyID", id)
@@ -67,7 +68,13 @@ func (r *TenantReconciler) discardMintedKey(ctx context.Context, namespace, key 
 		return writeFailure
 	}
 
-	recordErr := r.recordOrphanedKeyID(cleanupCtx, namespace, id)
+	// The fallback gets a fresh bound: an expiry that hung until its
+	// deadline must not leave the record with an expired context.
+	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), orphanCleanupTimeout)
+	recordErr := r.recordOrphanedKeyID(recordCtx, namespace, id)
+
+	cancelRecord()
+
 	if recordErr == nil {
 		log.Info("could not expire the admin API key minted by this reconcile after its Secret write failed; "+
 			"recorded on the namespace for expiry by the next reconcile",

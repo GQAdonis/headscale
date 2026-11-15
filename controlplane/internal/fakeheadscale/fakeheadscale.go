@@ -43,6 +43,10 @@ type tenant struct {
 	databaseDown bool
 	// failExpire makes POST /api/v1/apikey/expire answer 500.
 	failExpire bool
+	// hangExpire, when non-nil, makes POST /api/v1/apikey/expire block,
+	// as a hung instance would, until the request is cancelled or the
+	// channel is closed by SetHangExpire(false).
+	hangExpire chan struct{}
 
 	calls Calls
 }
@@ -150,6 +154,23 @@ func (s *Server) SetFailExpire(namespace string, fail bool) {
 	s.tenantLocked(namespace).failExpire = fail
 }
 
+// SetHangExpire makes API key expiry block until the request is cancelled
+// (true) or answer normally again.
+func (s *Server) SetHangExpire(namespace string, hang bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t := s.tenantLocked(namespace)
+
+	switch {
+	case hang && t.hangExpire == nil:
+		t.hangExpire = make(chan struct{})
+	case !hang && t.hangExpire != nil:
+		close(t.hangExpire)
+		t.hangExpire = nil
+	}
+}
+
 // APIKeyValid reports whether key is a live (unexpired) admin key.
 func (s *Server) APIKeyValid(namespace, key string) bool {
 	s.mu.Lock()
@@ -246,6 +267,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusNotFound)
 
 		return
+	}
+
+	// A hung expiry blocks without holding the lock, so the rest of the
+	// fake keeps answering.
+	if r.Method == http.MethodPost && path == "api/v1/apikey/expire" {
+		if release := s.expireHang(namespace); release != nil {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			problem(w, http.StatusServiceUnavailable)
+
+			return
+		}
 	}
 
 	s.mu.Lock()
@@ -436,4 +472,11 @@ func (s *Server) ExpireAPIKey(namespace, key string) {
 	if _, ok := t.apiKeys[key]; ok {
 		t.apiKeys[key] = false
 	}
+}
+
+func (s *Server) expireHang(namespace string) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.tenantLocked(namespace).hangExpire
 }
