@@ -841,10 +841,12 @@ flood_running() {
 }
 
 # operator_restarts: "pod=restarts,..." for the operator pods, plus any
-# OOMKilled last state.
+# OOMKilled last state. Pods already terminating are left out: after a
+# rollout the old ReplicaSet's pod can still be listed, and its later
+# disappearance is not a restart.
 operator_restarts() {
 	k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator -o json 2>/dev/null |
-		jq -r '[.items[] | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
+		jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
 }
 
 # operator_rss_max: the largest process_resident_memory_bytes of any
