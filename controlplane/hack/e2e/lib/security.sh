@@ -840,13 +840,35 @@ flood_running() {
 	return 1
 }
 
-# operator_restarts: "pod=restarts,..." for the operator pods, plus any
-# OOMKilled last state. Pods already terminating are left out: after a
-# rollout the old ReplicaSet's pod can still be listed, and its later
-# disappearance is not a restart.
+# operator_restarts: "pod=restarts,..." for every operator pod, terminating
+# ones included, plus ":OOMKilled" when a container's last state was an
+# OOM kill. Compare two snapshots with restarts_stable.
 operator_restarts() {
 	k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator -o json 2>/dev/null |
-		jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
+		jq -r '[.items[] | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
+}
+
+# restarts_stable BEFORE AFTER: true when no operator container restarted
+# between two operator_restarts snapshots. AFTER must hold no OOMKilled, every
+# pod in both must keep its count, and a pod new in AFTER must have 0. A pod
+# only in BEFORE (an old ReplicaSet's pod gone after a rollout) is not a
+# restart.
+restarts_stable() {
+	local before=",$1," entry name count prev
+	[[ $2 == *OOMKilled* ]] && return 1
+	for entry in ${2//,/ }; do
+		name=${entry%%=*}
+		count=${entry#*=}
+		if [[ ${before} == *",${name}="* ]]; then
+			prev=${before#*",${name}="}
+			prev=${prev%%,*}
+			prev=${prev%%:*}
+			[[ ${count} == "${prev}" ]] || return 1
+		else
+			[[ ${count} == 0 ]] || return 1
+		fi
+	done
+	return 0
 }
 
 # operator_rss_max: the largest process_resident_memory_bytes of any
@@ -930,7 +952,7 @@ sec6() {
 	local p1_ov='?' p1_rl='?'
 	[[ ${d} == unknown ]] || read -r p1_ov p1_rl <<<"${d}"
 	((limit_b > 0 && samples > 0 && max > 0 && max < limit_b)) || ok=false
-	[[ ${r0} == "${r1}" && ${r1} != *OOMKilled* ]] || ok=false
+	restarts_stable "${r0}" "${r1}" || ok=false
 	[[ ${p1_rl} =~ ^[0-9]+$ ]] && ((p1_rl > 0)) || ok=false
 	[[ ${fresh} == yes && ${ping_ok} == yes && ${ping_during} == yes ]] || ok=false
 	obs="${obs}derpflood-1 summary: $(tail -n 1 "${RUN_DIR}/logs/derpflood-1.log" | head -c 300); operator RSS max ${max} bytes over ${samples} samples (limit ${limit} = ${limit_b}); restarts before [${r0}] after [${r1}]; phase 1 added overloaded ${p1_ov}, rate_limited ${p1_rl} (rate_limited must rise); alpha-sec6 -> alpha-c2 DERP ping ok: ${ping_ok}, while the flood ran: ${ping_during}: ${ping_out}; "
@@ -965,7 +987,7 @@ sec6() {
 				[[ ${d} == unknown ]] || read -r p2_ov p2_rl <<<"${d}"
 				r2b=$(operator_restarts)
 				[[ ${p2_ov} =~ ^[0-9]+$ ]] && ((p2_ov > 0)) || ok=false
-				[[ ${r2a} == "${r2b}" && ${r2b} != *OOMKilled* ]] || ok=false
+				restarts_stable "${r2a}" "${r2b}" || ok=false
 				obs="${obs}phase 2 (--verify-per-source-rate=1000, --verify-per-source-burst=1000, --verify-global-inflight=1; one pod, 2 waves): added overloaded ${p2_ov} (must rise), rate_limited ${p2_rl}; restarts [${r2a}] -> [${r2b}]; "
 			else
 				ok=false

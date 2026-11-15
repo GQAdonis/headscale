@@ -13,6 +13,8 @@ set -uo pipefail
 LIB_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=common.sh
 . "${LIB_DIR}/common.sh"
+# shellcheck source=security.sh
+. "${LIB_DIR}/security.sh"
 
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/e2e-lib-test.XXXXXX")
 trap 'rm -rf "${TEST_ROOT}"' EXIT
@@ -175,6 +177,25 @@ expect_eq "failed restore recorded" "${RESTORE_FAILED}" true
 # --- observations are recorded redacted ------------------------------------
 observe T-2 "note" "saw ${secret}"
 expect_absent "observe redacts" "$(cat "${RUN_DIR}/scenarios/T-2.observations.jsonl")" "${secret}"
+
+# --- combine_verdict: spec "Control misbehaves" -----------------------------
+for c in PASS:PASS:PASS PASS:FAIL:FAIL PASS:BLOCKED:FAIL PASS:INCONCLUSIVE:FAIL \
+	PASS::FAIL PASS:bogus:FAIL FAIL:PASS:FAIL BLOCKED:FAIL:FAIL BLOCKED:PASS:BLOCKED \
+	INCONCLUSIVE:PASS:INCONCLUSIVE INCONCLUSIVE:BLOCKED:BLOCKED NOT_EXERCISED:NOT_EXERCISED:NOT_EXERCISED; do
+	IFS=: read -r o n want <<<"${c}"
+	expect_eq "combine_verdict ${o}/${n}" "$(combine_verdict "${o}" "${n}")" "${want}"
+done
+
+# --- restarts_stable compares restart snapshots per pod ---------------------
+rs() { if restarts_stable "$1" "$2"; then echo yes; else echo no; fi; }
+expect_eq "restarts unchanged" "$(rs "a=0,b=1" "a=0,b=1")" yes
+expect_eq "old pod gone after rollout" "$(rs "a=0,old=0" "a=0")" yes
+expect_eq "new pod with no restarts" "$(rs "a=0" "a=0,new=0")" yes
+expect_eq "restart counted" "$(rs "a=0,b=1" "a=0,b=2")" no
+expect_eq "terminating pod restarted" "$(rs "old=0,a=0" "a=0,old=1")" no
+expect_eq "new pod already restarted" "$(rs "a=0" "a=0,new=1")" no
+expect_eq "OOMKilled after" "$(rs "a=0" "a=0:OOMKilled")" no
+expect_eq "prefix names not confused" "$(rs "ab=3" "a=0,ab=3")" yes
 
 printf 'redact_test: %d passed, %d failed\n' "${PASSED}" "${FAILED}"
 ((FAILED == 0))

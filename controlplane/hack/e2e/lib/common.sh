@@ -217,13 +217,14 @@ delete_tenant() {
 	poll "${timeout}" 5 tenant_absent "$1"
 }
 
-# tenant_absent NAME: true only when the API server says the Tenant does
-# not exist (NotFound); any other get failure (API, auth, network) is not
-# taken as absence.
+# tenant_absent NAME: true only when the API server answers that the Tenant
+# does not exist. With --ignore-not-found kubectl exits 0 with no output for
+# NotFound and non-zero for any other failure (API, auth, network), which is
+# not taken as absence.
 tenant_absent() {
 	local out
-	out=$(k get tenant "$1" -o name 2>&1) && return 1
-	grep -q "NotFound" <<<"${out}"
+	out=$(k get tenant "$1" --ignore-not-found -o name 2>/dev/null) || return 1
+	[[ -z ${out} ]]
 }
 
 # k ARGS...: kubectl against the e2e cluster.
@@ -303,6 +304,27 @@ observe() {
 		'{name: $n, observed: $o, recordedAt: $at}' >>"${RUN_DIR}/scenarios/$1.observations.jsonl"
 }
 
+# combine_verdict ORACLE CONTROL: the scenario verdict. PASS only when both
+# parts are PASS. Spec "Control misbehaves": an oracle PASS with any other
+# control result (FAIL, BLOCKED, INCONCLUSIVE, empty or unknown) is FAIL.
+# Otherwise FAIL beats BLOCKED beats INCONCLUSIVE (LC-7: the leader kill
+# missed the purge window on every attempt), and anything else is
+# NOT_EXERCISED.
+combine_verdict() {
+	local ov=$1 cv=$2
+	if [[ ${ov} == PASS ]]; then
+		[[ ${cv} == PASS ]] && echo PASS || echo FAIL
+	elif [[ ${ov} == FAIL || ${cv} == FAIL ]]; then
+		echo FAIL
+	elif [[ ${ov} == BLOCKED || ${cv} == BLOCKED ]]; then
+		echo BLOCKED
+	elif [[ ${ov} == INCONCLUSIVE || ${cv} == INCONCLUSIVE ]]; then
+		echo INCONCLUSIVE
+	else
+		echo NOT_EXERCISED
+	fi
+}
+
 part_verdict() {
 	local f="${RUN_DIR}/scenarios/$1.$2.json"
 	if [[ -f $f ]]; then jq -r .verdict "$f"; else echo MISSING; fi
@@ -331,23 +353,7 @@ run_scenario() {
 	if [[ ${ov} == MISSING ]]; then part "${id}" oracle BLOCKED "harness" "oracle result not recorded"; ov=BLOCKED; fi
 	if [[ ${cv} == MISSING ]]; then part "${id}" negativeControl BLOCKED "harness" "negative control result not recorded"; cv=BLOCKED; fi
 
-	# PASS only when both parts are PASS. INCONCLUSIVE (LC-7: the leader
-	# kill missed the purge window on every attempt) is never PASS.
-	if [[ ${ov} == FAIL || ${cv} == FAIL ]]; then
-		verdict=FAIL
-	elif [[ ${ov} == BLOCKED || ${cv} == BLOCKED ]]; then
-		verdict=BLOCKED
-	elif [[ ${ov} == INCONCLUSIVE || ${cv} == INCONCLUSIVE ]]; then
-		verdict=INCONCLUSIVE
-	elif [[ ${ov} == PASS && ${cv} == PASS ]]; then
-		verdict=PASS
-	elif [[ ${ov} == PASS ]]; then
-		# Spec "Control misbehaves": an oracle pass with a control that did
-		# not produce its expected result (not run, or an unknown value) fails.
-		verdict=FAIL
-	else
-		verdict=NOT_EXERCISED
-	fi
+	verdict=$(combine_verdict "${ov}" "${cv}")
 
 	jq -n --arg id "${id}" --arg name "${name}" --arg v "${verdict}" --arg started "${started}" \
 		--arg finished "$(now)" --arg reason "${reason}" \
