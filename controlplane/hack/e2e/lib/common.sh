@@ -211,15 +211,19 @@ run_with_timeout() {
 # missing Tenant succeeds.
 delete_tenant() {
 	local timeout=${2:-$((GRACE_SECONDS + 210))}
-	k get tenant "$1" >/dev/null 2>&1 || return 0
+	tenant_absent "$1" && return 0
 	run_cmd -- kubectl --context "${KCTX}" delete tenant "$1" --ignore-not-found --wait=false
 	((RC == 0)) || return 1
 	poll "${timeout}" 5 tenant_absent "$1"
 }
 
-# tenant_absent NAME: true when the Tenant no longer exists.
+# tenant_absent NAME: true only when the API server says the Tenant does
+# not exist (NotFound); any other get failure (API, auth, network) is not
+# taken as absence.
 tenant_absent() {
-	! k get tenant "$1" >/dev/null 2>&1
+	local out
+	out=$(k get tenant "$1" -o name 2>&1) && return 1
+	grep -q "NotFound" <<<"${out}"
 }
 
 # k ARGS...: kubectl against the e2e cluster.
@@ -337,6 +341,10 @@ run_scenario() {
 		verdict=INCONCLUSIVE
 	elif [[ ${ov} == PASS && ${cv} == PASS ]]; then
 		verdict=PASS
+	elif [[ ${ov} == PASS ]]; then
+		# Spec "Control misbehaves": an oracle pass with a control that did
+		# not produce its expected result (not run, or an unknown value) fails.
+		verdict=FAIL
 	else
 		verdict=NOT_EXERCISED
 	fi
