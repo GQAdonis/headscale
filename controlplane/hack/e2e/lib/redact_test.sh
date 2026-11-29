@@ -196,6 +196,32 @@ expect_eq "terminating pod restarted" "$(rs "old=0,a=0" "a=0,old=1")" no
 expect_eq "new pod already restarted" "$(rs "a=0" "a=0,new=1")" no
 expect_eq "OOMKilled after" "$(rs "a=0" "a=0:OOMKilled")" no
 expect_eq "prefix names not confused" "$(rs "ab=3" "a=0,ab=3")" yes
+expect_eq "empty after snapshot" "$(rs "a=0,b=1" "")" no
+expect_eq "empty before snapshot" "$(rs "" "a=0")" no
+expect_eq "both snapshots empty" "$(rs "" "")" no
+
+# --- operator_restarts never reports a failed sample as a snapshot ----------
+# k is stubbed: K_RC is kubectl's exit status, K_OUT what it printed.
+snap() (
+	k() {
+		printf '%s' "${K_OUT}"
+		return "${K_RC}"
+	}
+	out=$(operator_restarts)
+	printf '%s|%s' "$?" "${out}"
+)
+K_RC=0 K_OUT='{"items":[{"metadata":{"name":"b"},"status":{"containerStatuses":[{"restartCount":2,"lastState":{"terminated":{"reason":"OOMKilled"}}}]}},{"metadata":{"name":"a"},"status":{"containerStatuses":[{"restartCount":0}]}}]}'
+expect_eq "snapshot of two pods" "$(snap)" "0|a=0,b=2:OOMKilled"
+K_RC=1 K_OUT=''
+expect_eq "kubectl failed" "$(snap)" "1|"
+K_RC=1 K_OUT='{"items":[{"metadata":{"name":"a"},"status":{"containerStatuses":[{"restartCount":0}]}}]}'
+expect_eq "kubectl failed after printing" "$(snap)" "1|"
+K_RC=0 K_OUT='{"items":[]}'
+expect_eq "no operator pod listed" "$(snap)" "1|"
+K_RC=0 K_OUT='{"items":[{"metadata":'
+expect_eq "truncated kubectl output" "$(snap)" "1|"
+K_RC=0 K_OUT=''
+expect_eq "empty kubectl output" "$(snap)" "1|"
 
 printf 'redact_test: %d passed, %d failed\n' "${PASSED}" "${FAILED}"
 ((FAILED == 0))
