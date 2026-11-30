@@ -1,0 +1,86 @@
+# NetworkPolicies of controlplane-derp. Default deny, then:
+#   derper-ingress       relay clients from anywhere on 8443/tcp, 8080/tcp, 3478/udp;
+#   derper-egress-dns    cluster DNS (to resolve controlplane-verify);
+#   derper-egress-verify the operator's /verify port 8081 and nothing else.
+#
+# The SC-7 negative control ("Verify unreachable fails closed") deletes
+# derper-egress-verify and later re-applies it; see README.md. It is a
+# separate object for exactly that reason.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: controlplane-derp
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: derper-ingress
+  namespace: controlplane-derp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: derper
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 8443
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+        - port: 3478
+          protocol: UDP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: derper-egress-dns
+  namespace: controlplane-derp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: derper
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: derper-egress-verify
+  namespace: controlplane-derp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: derper
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: controlplane-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: controlplane-operator
+      ports:
+        - port: 8081
+          protocol: TCP

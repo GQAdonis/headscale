@@ -1,0 +1,30 @@
+# Downstream (client-facing) settings of the tenant listener.
+#
+# - ALPN offers http/1.1 only and HTTP/3 stays off (no spec.http3). The
+#   Tailscale control protocol is an HTTP/1.1 Upgrade (POST /ts2021,
+#   Upgrade: tailscale-control-protocol); h2 cannot switch protocols, and a
+#   shared h2/h3 listener has been seen to strip the upgrade (field report in
+#   execution.md, Task 4.1 research). The tailscale client itself sends no
+#   ALPN (controlhttp clears NextProtos), so this only stops browsers and
+#   other clients from negotiating h2 on this listener.
+# - streamIdleTimeout: an upgraded /ts2021 connection is one long-lived
+#   stream. headscale sends map keep-alives roughly every minute, well inside
+#   15m; the boundary run (SC-9, long pings) confirms it.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: tenants-https
+  namespace: envoy-gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: tenants
+      sectionName: https
+  tls:
+    alpnProtocols:
+      - http/1.1
+  timeout:
+    http:
+      idleTimeout: 1h
+      streamIdleTimeout: 15m

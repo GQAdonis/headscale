@@ -1,0 +1,36 @@
+# Upstream settings for every route attached to Gateway tenants.
+#
+# - httpUpgrade: Envoy's HTTP connection manager upgrades only the types in
+#   upgrade_configs; Envoy Gateway's default is websocket only. headscale's
+#   native clients upgrade /ts2021 with `Upgrade: tailscale-control-protocol`
+#   (POST); browser clients use a WebSocket GET. Both are listed. Listing
+#   httpUpgrade replaces the default, so websocket must stay in the list.
+# - No requestBuffer: with it, Envoy Gateway ignores the upgrade settings
+#   and upgrades hang (envoyproxy/gateway#8578). check_rendered.py fails the
+#   render if one appears.
+# - requestTimeout 0s disables Envoy's route timeout (Envoy default 15s) so an
+#   upgraded connection is bounded only by the stream idle timeout of
+#   ClientTrafficPolicy tenants-https. headscale's own handlers apply their
+#   timeouts to non-upgraded requests.
+#
+# Fallback if the boundary run shows the upgrade is not forwarded: an
+# EnvoyPatchPolicy adding upgrade_type tailscale-control-protocol to the
+# listener's HTTP connection manager (see
+# controlplane/hack/spike-ts2021/README.md). Never a different ingress
+# controller without operator approval.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: tenants-upgrade
+  namespace: envoy-gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: tenants
+  httpUpgrade:
+    - type: websocket
+    - type: tailscale-control-protocol
+  timeout:
+    http:
+      requestTimeout: 0s

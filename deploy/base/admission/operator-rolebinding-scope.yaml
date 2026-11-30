@@ -1,0 +1,63 @@
+# Operator RoleBinding scope (security review 6.4, B1).
+#
+# The operator ClusterRole may create RoleBindings and bind ClusterRole
+# controlplane-tenant-workload (RBAC cannot restrict create by namespace or
+# name). This policy pins every RoleBinding the operator ServiceAccount
+# creates or updates to:
+#   - a tenant namespace: tenant-<t> whose own tenant label is <t> (the
+#     label itself is fenced by tenant-namespace-identity);
+#   - roleRef ClusterRole controlplane-tenant-workload;
+#   - exactly one subject, its own ServiceAccount.
+# So a compromised operator cannot grant itself (or anyone) tenant workload
+# rights in kube-system, default or any non-tenant namespace.
+#
+# The operator identity is matched by username; installing it under another
+# namespace or ServiceAccount needs an overlay patching matchConditions and
+# the subject check.
+# CEL note: Gateway API and RBAC fields named "namespace" are read as
+# x.namespace. The older escaped form x.__namespace__ does not resolve on
+# current API servers (has() is always false), which silently disabled the
+# namespace checks below; envtest TestRoutePolicy_NamespaceMustMatchLabel and
+# TestEnvtest_OperatorRBACScope exercise them.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: controlplane-operator-rolebinding-scope
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["rolebindings"]
+  matchConditions:
+    - name: operator
+      expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"
+  validations:
+    - expression: >-
+        request.namespace.startsWith('tenant-') && namespaceObject != null &&
+        has(namespaceObject.metadata.labels) &&
+        'tenancy.know-me.tools/tenant' in namespaceObject.metadata.labels &&
+        request.namespace == 'tenant-' + namespaceObject.metadata.labels['tenancy.know-me.tools/tenant']
+      message: "the controlplane operator may only bind roles in tenant namespaces labelled for their own tenant"
+      reason: Forbidden
+    - expression: "object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'controlplane-tenant-workload'"
+      message: "the controlplane operator may only bind ClusterRole controlplane-tenant-workload"
+      reason: Forbidden
+    - expression: >-
+        has(object.subjects) && size(object.subjects) == 1 &&
+        object.subjects[0].kind == 'ServiceAccount' &&
+        object.subjects[0].name == 'controlplane-operator' &&
+        has(object.subjects[0].namespace) &&
+        object.subjects[0].namespace == 'controlplane-system'
+      message: "the controlplane operator may only bind its own ServiceAccount"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: controlplane-operator-rolebinding-scope
+spec:
+  policyName: controlplane-operator-rolebinding-scope
+  validationActions: ["Deny"]

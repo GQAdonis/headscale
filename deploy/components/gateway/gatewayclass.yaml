@@ -1,0 +1,9 @@
+# A GatewayClass of its own, so the tenant Gateway's settings never leak into
+# other Gateways the cluster's Envoy Gateway serves.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: headscale-tenants
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  description: Shared HTTPS Gateway for per-tenant headscale instances

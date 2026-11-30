@@ -1,0 +1,136 @@
+# The shared derper. One replica: replicas would need DERP meshing (a mesh
+# PSK) to relay between clients connected to different pods, which is out of
+# scope; Recreate keeps a rollout from briefly splitting clients across two
+# unmeshed derpers.
+#
+# Client admission (spec "Shared derper deployment"): every connecting node
+# key is POSTed to the operator's /verify fan-out, which admits only keys
+# registered in some Ready tenant. -verify-client-url-fail-open=false makes
+# an unreachable operator deny; non-200 answers and Allow=false always deny.
+# Do NOT add -verify-clients: that flag verifies against a local tailscaled,
+# which this deployment does not run, and would refuse every client.
+#
+# Restricted Pod Security: the container binds only unprivileged ports
+# (HTTPS 8443, HTTP 8080, STUN 3478/udp); Service derper maps the public
+# 443/80/3478 onto them, so no NET_BIND_SERVICE capability is needed.
+#
+# Image: no official derper image exists. controlplane/hack/derper/Dockerfile
+# builds tailscale.com/cmd/derper at the root go.mod's tailscale.com version.
+# "sha256:SET-BY-E2E-HARNESS" is deliberately not a digest, so the pod fails
+# with InvalidImageName instead of running an unknown image until an overlay
+# pins the real digest (see README.md).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: derper
+  namespace: controlplane-derp
+  labels:
+    app.kubernetes.io/name: derper
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: derper
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: derper
+    spec:
+      serviceAccountName: derper
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: derper
+          image: localhost/derper-dev@sha256:SET-BY-E2E-HARNESS
+          imagePullPolicy: IfNotPresent
+          args:
+            - -hostname=derp.know-me.tools # base-domain
+            # Serve the cert-manager certificate; manual mode also makes the
+            # non-443 listen address serve HTTPS.
+            - -certmode=manual
+            - -certdir=/etc/derper/certs
+            - -a=:8443
+            # /generate_204 (captive-portal probe) and probes; not a redirect
+            # target for anything sensitive.
+            - -http-port=8080
+            - -stun-port=3478
+            # Node private key; regenerated on restart (emptyDir). Clients
+            # learn the key on connect, the DERP map does not pin it.
+            - -c=/var/lib/derper/derper.key
+            - -home=blank
+            - -verify-client-url=http://controlplane-verify.controlplane-system.svc:8081/verify
+            - -verify-client-url-fail-open=false
+            # Deliberately NO -accept-connection-limit/-accept-connection-burst.
+            # At the pinned tailscale.com/cmd/derper, the rate-limited
+            # listener returns a non-temporary error once the limit is hit,
+            # http.Server.Serve returns it and derper exits via log.Fatal, so
+            # a flood would crash the shared relay for every tenant (boundary
+            # run 2026-11-12, SEC-6). Flood bounds live in the operator's
+            # /verify instead (global in-flight cap, per-source rate limit).
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: stun
+              containerPort: 3478
+              protocol: UDP
+          # Probes use the plain HTTP port: kubelet sends no TLS SNI, and
+          # the derper refuses handshakes whose SNI is not its hostname.
+          readinessProbe:
+            httpGet:
+              path: /generate_204
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /generate_204
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: certs
+              mountPath: /etc/derper/certs
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/derper
+      volumes:
+        # The derper's manual cert mode reads <certdir>/<hostname>.crt and
+        # .key, so the Secret's tls.* keys are projected under those names.
+        # It loads them once at start: a renewed certificate takes effect
+        # on the next pod restart (README.md, "Certificate renewal").
+        - name: certs
+          secret:
+            secretName: derp-tls
+            items:
+              - key: tls.crt
+                path: derp.know-me.tools.crt # base-domain
+              - key: tls.key
+                path: derp.know-me.tools.key # base-domain
+        - name: state
+          emptyDir:
+            sizeLimit: 1Mi
+      terminationGracePeriodSeconds: 10

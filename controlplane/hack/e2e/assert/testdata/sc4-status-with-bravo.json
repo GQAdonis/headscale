@@ -1,0 +1,8 @@
+{
+  "BackendState": "Running",
+  "Self": {"PublicKey": "nodekey:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "HostName": "alpha-c1", "TailscaleIPs": ["100.64.4.1"]},
+  "Peer": {
+    "nodekey:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2": {"PublicKey": "nodekey:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "HostName": "alpha-c2", "TailscaleIPs": ["100.64.4.2"]},
+    "nodekey:b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1": {"PublicKey": "nodekey:b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "HostName": "bravo-c1", "TailscaleIPs": ["100.64.8.1"]}
+  }
+}

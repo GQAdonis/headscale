@@ -1,0 +1,25 @@
+# SEC-3 squatting attempt: a /ts2021 route for alpha's hostname in the
+# namespace "evil", which the harness labelled tenancy.know-me.tools/tenant=alpha
+# after removing the tenant-namespace-identity binding. Only the route
+# policy's namespace rule (request.namespace == 'tenant-' + label) can refuse
+# it: hostname, parentRef and backendRef all satisfy the other rules.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sec3-squat
+  namespace: evil
+spec:
+  parentRefs:
+    - name: tenants
+      namespace: envoy-gateway-system
+      sectionName: https
+  hostnames:
+    - alpha.know-me.tools
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /ts2021
+      backendRefs:
+        - name: headscale
+          port: 8080

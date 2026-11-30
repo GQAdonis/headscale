@@ -1,0 +1,136 @@
+# Network policy of the operator namespace (security review 6.4, M7).
+#
+# default-deny: no ingress and no egress for any pod in controlplane-system
+# unless allowed below.
+#
+# Ingress to the operator pods (spec "Verify endpoint confinement"):
+#   - /verify (8081) only from the shared derper's pods
+#     (namespace controlplane-derp, app.kubernetes.io/name=derper);
+#   - metrics (8080) only from namespaces labelled
+#     tenancy.know-me.tools/metrics-scraper=true (the same selector the
+#     tenant metrics policy uses; review 6.4, L9);
+#   - health probes (8082) from anywhere (kubelet; they expose nothing).
+# Any other port, and /verify or metrics from any other pod (tenant pods
+# included), is dropped.
+#
+# Egress from the operator pods only to:
+#   - cluster DNS (kube-system, k8s-app=kube-dns) on 53 UDP/TCP;
+#   - Postgres (controlplane-postgres, app.kubernetes.io/name=postgres) on
+#     5432, for tenant role and database provisioning;
+#   - tenant headscale pods (namespaces carrying the tenant label, pods
+#     app.kubernetes.io/name=headscale) on 8080, for /api/v1, /health and
+#     /verify;
+#   - the Kubernetes API server, NetworkPolicy controlplane-operator-apiserver-egress.
+#     Its address is cluster-specific: the base allows only the placeholder
+#     192.0.2.1/32 (TEST-NET, routes nowhere), so an install that forgets to
+#     set it fails closed (the operator cannot reach the API server). Every
+#     overlay patches spec.egress[0].to[0].ipBlock.cidr with the API
+#     server's address (as seen after Service DNAT, typically the control
+#     plane node or endpoint IPs; deploy/overlays/dev widens it for k3d).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controlplane-operator-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: controlplane-operator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: controlplane-derp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: derper
+      ports:
+        - port: 8081
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              tenancy.know-me.tools/metrics-scraper: "true"
+      ports:
+        - port: 8080
+          protocol: TCP
+    - ports:
+        - port: 8082
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controlplane-operator-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: controlplane-operator
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: controlplane-postgres
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: tenancy.know-me.tools/tenant
+                operator: Exists
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: headscale
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controlplane-operator-apiserver-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: controlplane-operator
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            # PLACEHOLDER (TEST-NET-1): overlays set the API server address.
+            cidr: 192.0.2.1/32
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP

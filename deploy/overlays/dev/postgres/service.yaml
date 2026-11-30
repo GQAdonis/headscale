@@ -1,0 +1,19 @@
+# Headless governing Service of the StatefulSet. The admin Secret's host is
+# postgres.controlplane-postgres.svc.cluster.local; tenant instances receive
+# the same host in their headscale-db Secret.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: tenant-database
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP

@@ -1,0 +1,5 @@
+{"items": [
+  {"metadata": {"name": "headscale", "namespace": "tenant-alpha", "labels": {"app.kubernetes.io/name": "headscale", "tenant": "alpha", "tenancy.know-me.tools/tenant": "alpha"}}},
+  {"metadata": {"name": "headscale", "namespace": "tenant-bravo", "labels": {"app.kubernetes.io/name": "headscale", "tenant": "bravo", "tenancy.know-me.tools/tenant": "bravo"}}},
+  {"metadata": {"name": "headscale-decoy", "namespace": "e2e-harness", "labels": {"app.kubernetes.io/name": "headscale"}}}
+]}

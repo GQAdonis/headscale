@@ -1,0 +1,70 @@
+# deploy/overlays/dev: the operator (deploy/base) plus a single-instance
+# Postgres for tenant databases (decision 3a, dev only), the shared
+# tenant Gateway with a self-signed CA issuer (route-tenant-hostnames) and
+# the shared derper (shared-derp-verify-fanout; its certificate comes from
+# the same dev CA issuer).
+#
+# derper image: components/derper/deployment.yaml carries the PLACEHOLDER
+# localhost/derper-dev@sha256:SET-BY-E2E-HARNESS (not a digest, so the pod
+# fails with InvalidImageName). The e2e harness builds
+# controlplane/hack/derper/Dockerfile as localhost/derper-dev, imports it
+# into k3d and pins it in a kustomization layered on this one:
+#   images:
+#     - name: localhost/derper-dev
+#       digest: sha256:<digest>
+#
+# Cluster prerequisites, installed first at the pinned versions in
+# deploy/components/gateway/README.md: cert-manager, then Envoy Gateway
+# (which brings the Gateway API CRDs). Without their CRDs this overlay
+# does not apply.
+#
+# No Secret data is committed. After applying this overlay, run
+#   controlplane/hack/dev-secrets.sh
+# once; it generates a random admin password and creates
+#   controlplane-system/postgres-admin       (read by the operator)
+#   controlplane-postgres/postgres-superuser (read by the StatefulSet)
+# The Postgres pod waits in CreateContainerConfigError until then.
+#
+# headscale image: the configMapGenerator below sets a PLACEHOLDER that is
+# not a digest, so the operator refuses to start (by design) until it is
+# replaced with the image built from this tree, e.g. by the e2e harness
+# (change 6): build localhost/headscale-dev:e2e from the repository root,
+# push or import it into the k3d cluster mtcp-e2e and read its manifest
+# digest, then, in a kustomization layered on this one, replace the
+# generated ConfigMap (it is immutable, review 6.4 M7):
+#   configMapGenerator:
+#     - name: controlplane-operator-config
+#       namespace: controlplane-system
+#       behavior: replace
+#       literals: [headscale-image=localhost/headscale-dev@sha256:<digest>]
+#       options: {immutable: true}
+# The new content gets a new hashed name, so applying it rolls the operator.
+#
+# API server egress (review 6.4, M7): the base allows operator egress to the
+# API server only to a placeholder ipBlock (192.0.2.1/32, TEST-NET). This
+# overlay widens it to any address on 443/6443 because the k3d server
+# address is only known at cluster creation; the e2e harness (or a
+# production overlay) narrows it with a patch of NetworkPolicy
+# controlplane-operator-apiserver-egress, spec.egress[0].to[0].ipBlock.cidr.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - postgres
+components:
+  - ../../components/gateway
+  - ../../components/gateway-issuer-dev
+  - ../../components/derper
+configMapGenerator:
+  - name: controlplane-operator-config
+    namespace: controlplane-system
+    behavior: replace
+    literals:
+      # PLACEHOLDER: "sha256:SET-BY-E2E-HARNESS" is deliberately not a
+      # digest, so ValidateImage rejects it and the operator exits with a
+      # clear error instead of pulling an unknown image.
+      - headscale-image=localhost/headscale-dev@sha256:SET-BY-E2E-HARNESS
+    options:
+      immutable: true
+patches:
+  - path: operator-apiserver-egress.yaml

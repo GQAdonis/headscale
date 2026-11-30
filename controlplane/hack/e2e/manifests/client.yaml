@@ -1,0 +1,77 @@
+# One tailscale client (template; run.sh substitutes __NAME__, __TENANT__,
+# __SECRET__ and __TAILSCALE_IMAGE__). Userspace networking, DERP only
+# (TS_DEBUG_ALWAYS_USE_DERP=1, spec "Harness topology and bring-up"), the
+# dev CA trusted through SSL_CERT_FILE, state in the pod (TS_KUBE_SECRET
+# empty). The pre-auth key comes from Secret __SECRET__, which run.sh
+# creates from a private temp file and deletes after the node registered.
+# Non-root (uid 1000, review 6.4 N6): userspace networking needs no
+# privileges; state and socket live in writable emptyDir and /tmp.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: __NAME__
+  namespace: e2e-clients
+  labels:
+    app.kubernetes.io/name: e2e-tailscale
+    e2e.know-me.tools/tenant: __TENANT__
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: tailscale
+      image: __TAILSCALE_IMAGE__
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 1000
+        capabilities:
+          drop: ["ALL"]
+      env:
+        - name: TS_USERSPACE
+          value: "true"
+        - name: TS_KUBE_SECRET
+          value: ""
+        # A subdirectory tailscaled creates itself: it chmods its state
+        # dir to 0700, which a non-root process may not do on the emptyDir
+        # root (owned by root, group fsGroup), and then refuses to start
+        # ("cannot start backend when state store is unhealthy").
+        - name: TS_STATE_DIR
+          value: /var/lib/tailscale/state
+        - name: TS_SOCKET
+          value: /tmp/tailscaled.sock
+        - name: TS_HOSTNAME
+          value: __NAME__
+        - name: TS_EXTRA_ARGS
+          value: --login-server=https://__TENANT__.know-me.tools
+        - name: TS_AUTHKEY
+          valueFrom:
+            secretKeyRef:
+              name: __SECRET__
+              key: authkey
+        - name: TS_DEBUG_ALWAYS_USE_DERP
+          value: "1"
+        - name: SSL_CERT_FILE
+          value: /etc/e2e-ca/ca.crt
+      volumeMounts:
+        - name: state
+          mountPath: /var/lib/tailscale
+        - name: tmp
+          mountPath: /tmp
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+  volumes:
+    - name: state
+      emptyDir: {}
+    - name: tmp
+      emptyDir: {}
+    - name: ca
+      configMap:
+        name: e2e-ca

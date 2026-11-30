@@ -1,0 +1,63 @@
+# Postgres accepts connections on 5432 only from
+#  - the operator pod in controlplane-system, and
+#  - headscale pods in tenant namespaces.
+# Tenant pods are identified by app.kubernetes.io/name=headscale plus the
+# operator's tenant label (tenancy.know-me.tools/tenant) on both the pod and
+# its namespace; provision-tenant-headscale-instance must put both labels on
+# the pod template. Postgres itself needs no egress.
+#
+# The namespace half of the tenant selector is trustworthy only because
+# admission policy tenant-namespace-identity (deploy/base/admission) lets
+# nobody but the operator set the tenant label, and only on tenant-<name>
+# (security review 6.4, H1).
+#
+# Tenant isolation does not rest on this policy: each tenant role can only
+# CONNECT to its own database (REVOKE CONNECT ... FROM PUBLIC), and to
+# neither postgres nor template1 (review 6.4, M2). Each tenant role holds
+# CONNECTION LIMIT 8 (--tenant-db-connection-limit); this server's default
+# max_connections 100 therefore fits 11 tenants before the operator refuses
+# new ones (H3). Note that
+# tenant namespaces carry a default-deny NetworkPolicy, so the tenant
+# instance change must also add an egress allow to this Service (and DNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-operator-and-tenants
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: controlplane-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: controlplane-operator
+        - namespaceSelector:
+            matchExpressions:
+              - key: tenancy.know-me.tools/tenant
+                operator: Exists
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["headscale"]
+              - key: tenancy.know-me.tools/tenant
+                operator: Exists
+      ports:
+        - port: 5432
+          protocol: TCP

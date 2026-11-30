@@ -1,0 +1,61 @@
+# SC-7 negative control, part 2 (template; __DERPPROBE_IMAGE__): derpprobe
+# connects to derp.know-me.tools with fresh node keys that no tenant ever
+# registered, while /verify is reachable. The derper must refuse them
+# (derper log "client nodekey:... rejected: admission controller: ... not
+# allowed"; operator metric controlplane_verify_decisions_total
+# {decision="deny",reason="all_deny"} increases). derpprobe exiting 1
+# ("bad: ...") is the expected outcome; run.sh judges by the derper log
+# and the metric, not by the exit code alone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: derpprobe-map
+  namespace: e2e-harness
+data:
+  derpmap.json: |
+    {"Regions":{"900":{"RegionID":900,"RegionCode":"know-me","Nodes":[{"Name":"900a","RegionID":900,"HostName":"derp.know-me.tools","STUNPort":3478,"DERPPort":443}]}}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: derpprobe
+  namespace: e2e-harness
+  labels:
+    app.kubernetes.io/name: e2e-derpprobe
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: derpprobe
+      image: __DERPPROBE_IMAGE__
+      args:
+        - -derp-map=file:///etc/derpprobe/derpmap.json
+        - -once
+        - -spread=false
+      env:
+        - name: SSL_CERT_FILE
+          value: /etc/e2e-ca/ca.crt
+        - name: HOME
+          value: /tmp
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: map
+          mountPath: /etc/derpprobe
+          readOnly: true
+        - name: ca
+          mountPath: /etc/e2e-ca
+          readOnly: true
+  volumes:
+    - name: map
+      configMap:
+        name: derpprobe-map
+    - name: ca
+      configMap:
+        name: e2e-ca

@@ -1,0 +1,13 @@
+# LC-9 (threat model L5, section 8.5): Tenant iota is created carrying a
+# purge-after annotation far in the past, as a re-applied manifest captured
+# during an earlier grace period would. Once iota is deleted the operator
+# must ignore it: status.purgeAfter >= deletionTimestamp + the grace period
+# (template; run.sh substitutes __NAME__).
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: __NAME__
+  labels:
+    e2e.know-me.tools/lifecycle: "true"
+  annotations:
+    tenancy.know-me.tools/purge-after: "2000-01-01T00:00:00Z"

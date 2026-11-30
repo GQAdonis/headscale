@@ -1,0 +1,125 @@
+# Namespace identity fence (security review 6.4, H1 and L10).
+#
+# The tenant label (tenancy.know-me.tools/tenant) on a namespace is what the
+# shared Gateway's allowedRoutes, the route hostname policy, the Postgres
+# and metrics NetworkPolicies and the operator's adoption check trust. This
+# policy makes the label, and the tenant-uid annotation that binds the
+# namespace to one Tenant object, writable only by the operator, and only on
+# the namespace named after the tenant:
+#   1. nobody but the operator ServiceAccount may add, change or remove
+#      either value (on create or update);
+#   1b. once set, neither value may be changed or removed on update, not even
+#      by the operator (final review, deploy-base). Otherwise a compromised
+#      operator could drop the tenant label, create a LoadBalancer, NodePort,
+#      ExternalName or externalIPs Service while tenant-service-type (which
+#      selects namespaces by that label) no longer matches, and restore the
+#      label afterwards. ensureNamespace never rewrites them: it creates the
+#      namespace with both or refuses it as NamespaceConflict;
+#   2. a tenant label <t> is allowed only on namespace tenant-<t>, whoever
+#      writes it (the operator cannot be tricked into labelling tenant-bravo
+#      for alpha);
+#   3. the operator may create or update only tenant-* namespaces. Its
+#      ClusterRole keeps cluster-wide `namespaces patch` (RBAC cannot scope
+#      by name prefix), so without this it could strip pod-security labels
+#      from kube-system or default (security review 6.4, B1 residual).
+#   4. every namespace the operator creates or updates keeps Pod Security
+#      `enforce: restricted` and `enforce-version: latest`, exactly the
+#      values ensureNamespace writes (controller/stages.go namespaceLabels).
+#      The operator can patch tenant-* namespaces and write Deployments in
+#      them; without this it could relabel tenant-alpha `privileged`, run a
+#      privileged hostPath pod and read node credentials (re-review 6.6,
+#      NB1). Others' writes are not constrained here: cluster admins may
+#      still change these labels deliberately.
+#   5. the operator may DELETE only a namespace named tenant-<t> that carries
+#      tenant label <t> and a tenant-uid annotation (release-tenant-resources
+#      decision 8, SEC-9). Its ClusterRole holds cluster-wide
+#      `namespaces delete` for the tenant purge, and RBAC cannot scope that
+#      by name prefix or label. DELETE is evaluated against oldObject (object
+#      is null); rules 1-4 apply to CREATE and UPDATE only, so deletes by
+#      anyone else are not constrained here.
+# The operator is identified by its ServiceAccount username; installing it
+# under another namespace or ServiceAccount needs an overlay patching
+# variables.isOperator (and controlplane-operator-rolebinding-scope).
+#
+# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30+). failurePolicy Fail: if the policy cannot be evaluated
+# the write (or delete) is refused. The binding below has no matchResources,
+# so it covers every operation the policy matches, DELETE included.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-namespace-identity
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["namespaces"]
+  variables:
+    - name: isOperator
+      expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"
+    - name: isDelete
+      expression: "request.operation == 'DELETE'"
+    # object is null on DELETE; newT and newUID are then ''.
+    - name: newT
+      expression: >-
+        object != null && has(object.metadata.labels) && 'tenancy.know-me.tools/tenant' in object.metadata.labels
+        ? object.metadata.labels['tenancy.know-me.tools/tenant'] : ''
+    - name: oldT
+      expression: >-
+        oldObject != null && has(oldObject.metadata.labels) && 'tenancy.know-me.tools/tenant' in oldObject.metadata.labels
+        ? oldObject.metadata.labels['tenancy.know-me.tools/tenant'] : ''
+    - name: newUID
+      expression: >-
+        object != null && has(object.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in object.metadata.annotations
+        ? object.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
+    - name: oldUID
+      expression: >-
+        oldObject != null && has(oldObject.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in oldObject.metadata.annotations
+        ? oldObject.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
+  validations:
+    - expression: "variables.isDelete || variables.isOperator || (variables.newT == variables.oldT && variables.newUID == variables.oldUID)"
+      message: "only the controlplane operator may set or change the tenancy.know-me.tools/tenant label or tenant-uid annotation"
+      reason: Forbidden
+    # Rule 1b: on UPDATE an already-set label or UID is immutable for
+    # everyone, the operator included (rule 1 already fixes them for others).
+    - expression: >-
+        variables.isDelete || oldObject == null ||
+        ((variables.oldT == '' || variables.newT == variables.oldT) &&
+        (variables.oldUID == '' || variables.newUID == variables.oldUID))
+      message: "an already-set tenancy.know-me.tools/tenant label or tenant-uid annotation cannot be changed or removed"
+      reason: Forbidden
+    - expression: "variables.isDelete || variables.newT == '' || object.metadata.name == 'tenant-' + variables.newT"
+      messageExpression: "'the tenancy.know-me.tools/tenant label ' + variables.newT + ' is only allowed on namespace tenant-' + variables.newT"
+      reason: Forbidden
+    - expression: "variables.isDelete || !variables.isOperator || object.metadata.name.startsWith('tenant-')"
+      message: "the controlplane operator may only create or update tenant-* namespaces"
+      reason: Forbidden
+    # After rule 3 so a non-tenant namespace reports rule 3's message (the
+    # API server returns the first failed validation).
+    - expression: >-
+        variables.isDelete || !variables.isOperator ||
+        (has(object.metadata.labels) &&
+        'pod-security.kubernetes.io/enforce' in object.metadata.labels &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        'pod-security.kubernetes.io/enforce-version' in object.metadata.labels &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
+      message: "the controlplane operator must keep pod-security.kubernetes.io/enforce=restricted and enforce-version=latest on tenant namespaces"
+      reason: Forbidden
+    # Rule 5 (SEC-9): the operator deletes only its own tenant namespaces.
+    - expression: >-
+        !variables.isDelete || !variables.isOperator ||
+        (variables.oldT != '' && variables.oldUID != '' &&
+        oldObject.metadata.name == 'tenant-' + variables.oldT)
+      message: "the controlplane operator may only delete tenant-<name> namespaces labelled tenancy.know-me.tools/tenant=<name> with a tenant-uid annotation"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-namespace-identity
+spec:
+  policyName: tenant-namespace-identity
+  validationActions: ["Deny"]

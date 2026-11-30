@@ -1,0 +1,6 @@
+{"nodes": [
+  {"id": "1", "name": "alpha-c1", "machineKey": "mkey:m1", "nodeKey": "nodekey:a1", "ipAddresses": ["100.64.4.1", "fd7a:115c:a1e0:1::1"], "online": false},
+  {"id": "2", "name": "alpha-c2", "machineKey": "mkey:m2", "nodeKey": "nodekey:a2", "ipAddresses": ["100.64.4.2", "fd7a:115c:a1e0:1::2"], "online": false},
+  {"id": "3", "name": "alpha-c1", "machineKey": "mkey:m1", "nodeKey": "nodekey:a3", "ipAddresses": ["100.64.4.3", "fd7a:115c:a1e0:1::3"], "online": true},
+  {"id": "4", "name": "alpha-c2", "machineKey": "mkey:m2", "nodeKey": "nodekey:a4", "ipAddresses": ["100.64.4.4", "fd7a:115c:a1e0:1::4"], "online": true}
+]}

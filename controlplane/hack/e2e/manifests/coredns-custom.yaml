@@ -1,0 +1,24 @@
+# CoreDNS entries for the e2e cluster (template; run.sh substitutes
+# __GATEWAY_IP__, __DERP_IP__ and __TENANT_HOSTS__). k3s's CoreDNS imports
+# /etc/coredns/custom/*.server from ConfigMap kube-system/coredns-custom.
+#
+# One server block for zone know-me.tools with a single `hosts` block of
+# explicit entries (deploy/components/derper/README.md, "DNS"): tenant
+# hostnames -> the Gateway Service (envoy-tenants) ClusterIP,
+# derp.know-me.tools -> the derper Service ClusterIP, never the Gateway.
+# No wildcard and no fallthrough: any other name in the zone is NXDOMAIN.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  know-me.server: |
+    know-me.tools:53 {
+        errors
+        hosts {
+    __TENANT_HOSTS__
+            __DERP_IP__ derp.know-me.tools
+            ttl 30
+        }
+    }

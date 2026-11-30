@@ -1,0 +1,14 @@
+# Single-instance Postgres for dev. Not highly available, not backed up:
+# production supplies its own server through the admin Secret reference.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: controlplane-postgres
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: headscale-controlplane
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - service.yaml
+  - statefulset.yaml
+  - networkpolicy.yaml

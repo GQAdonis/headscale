@@ -197,3 +197,11 @@ nav:
           - Reverse proxy: ref/integration/reverse-proxy.md
           - Web UI: ref/integration/web-ui.md
           - Tools: ref/integration/tools.md
+  - Multi-tenancy:
+      - multi-tenancy/index.md
+      - Install: multi-tenancy/install.md
+      - Tenants: multi-tenancy/tenants.md
+      - Shared DERP: multi-tenancy/derp.md
+      - Metrics: multi-tenancy/metrics.md
+      - Limitations: multi-tenancy/limitations.md
+      - Troubleshooting: multi-tenancy/troubleshooting.md

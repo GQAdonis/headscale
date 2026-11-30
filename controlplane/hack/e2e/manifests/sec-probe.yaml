@@ -1,0 +1,47 @@
+# SEC-1 probe pod (template; run.sh substitutes __NAME__, __NAMESPACE__,
+# __APP__, __ROLE_KEY__, __ROLE_VALUE__ and __CURL_IMAGE__). It only runs
+# curl from inside a namespace whose NetworkPolicies are under test:
+#   tenant-bravo/sec1-bravo-debug       labelled like bravo's headscale pod
+#                                        (app.kubernetes.io/name=headscale,
+#                                        tenancy.know-me.tools/tenant=bravo):
+#                                        a compromised bravo instance
+#   e2e-clients/sec1-client             a device outside every tenant
+#   controlplane-derp/sec1-derper-twin  labelled like the derper (negative
+#                                        control: the policies admit it to
+#                                        the operator's :8081)
+# The readiness probe never succeeds, so the pod never joins a Service's
+# endpoints (bravo's headscale Service, the derper LoadBalancer) and the
+# operator, which execs only into Ready pods, never selects it. It satisfies
+# Pod Security "restricted" (tenant and derper namespaces enforce it).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: __NAME__
+  namespace: __NAMESPACE__
+  labels:
+    app.kubernetes.io/name: __APP__
+    __ROLE_KEY__: "__ROLE_VALUE__"
+    e2e.know-me.tools/probe: "true"
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    runAsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: __CURL_IMAGE__
+      command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"]
+      readinessProbe:
+        exec:
+          command: ["false"]
+        periodSeconds: 3600
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]

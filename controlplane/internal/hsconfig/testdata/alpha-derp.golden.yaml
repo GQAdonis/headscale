@@ -1,0 +1,13 @@
+# Shared DERP region for every tenant (decision 7a), rendered by the headscale control plane.
+regions:
+  900:
+    regionid: 900
+    regioncode: know-me
+    regionname: know-me shared DERP
+    nodes:
+      - name: 900a
+        regionid: 900
+        hostname: derp.know-me.tools
+        stunport: 3478
+        stunonly: false
+        derpport: 443

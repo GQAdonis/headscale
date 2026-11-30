@@ -1,0 +1,43 @@
+---
+# golangci-lint v2 configuration for the nested controlplane module. It sits
+# here so the repository root's `default: all` configuration (tuned for the
+# headscale core) does not apply to the operator.
+version: "2"
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - contextcheck
+    - errorlint
+    - forbidigo
+    - gocritic
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - prealloc
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+  settings:
+    forbidigo:
+      forbid:
+        - pattern: 'time\.Sleep'
+          msg: time.Sleep is forbidden; use require.EventuallyWithT in tests and backoff in code.
+  exclusions:
+    generated: strict
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+formatters:
+  enable:
+    - gofumpt
+    - gci
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/juanfont/headscale/controlplane)

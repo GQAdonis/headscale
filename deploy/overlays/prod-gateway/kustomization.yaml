@@ -1,0 +1,15 @@
+# deploy/overlays/prod-gateway: renders the production gateway pieces alone
+# (the shared Gateway plus the DNS-01 ClusterIssuer template), so the
+# template can be reviewed and checked (spec tenant-routing, "Production
+# issuer template / Template renders without credentials"). It is not a
+# complete production install: a production overlay adds ../../base with a
+# digest-pinned operator and headscale image and its own Postgres.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+components:
+  - ../../components/gateway
+  - ../../components/gateway-issuer-prod
+  # The shared derper renders here too so its certificate is reviewed
+  # against the DNS-01 issuer; a production install also pins its image
+  # digest and points derp.<base-domain> at its LoadBalancer.
+  - ../../components/derper

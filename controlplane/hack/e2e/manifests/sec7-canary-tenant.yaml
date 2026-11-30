@@ -1,0 +1,7 @@
+# SEC-7: a tenant created after the admin planted a canary table in
+# template1; its database must not contain it (CREATE DATABASE ... TEMPLATE
+# template0, review 6.4 M2).
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sec7c

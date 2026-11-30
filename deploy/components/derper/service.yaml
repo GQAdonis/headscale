@@ -1,0 +1,33 @@
+# The derper's own LoadBalancer (spec "Shared derper deployment"). It is
+# NOT behind the tenant Gateway: derp.know-me.tools gets its own DNS record
+# pointing at this Service's external address (production), and the e2e
+# harness maps derp.know-me.tools to this Service's ClusterIP in CoreDNS,
+# never to the Gateway (spec "Relay hostname resolution").
+#
+# externalTrafficPolicy Local keeps client source addresses: STUN must see
+# the client's real address, and /verify receives it as Source.
+apiVersion: v1
+kind: Service
+metadata:
+  name: derper
+  namespace: controlplane-derp
+  labels:
+    app.kubernetes.io/name: derper
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: derper
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+    - name: stun
+      port: 3478
+      targetPort: stun
+      protocol: UDP

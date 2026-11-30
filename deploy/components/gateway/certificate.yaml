@@ -1,0 +1,25 @@
+# One wildcard certificate for every tenant hostname (decision 3: no
+# per-tenant certificates). The issuer, ClusterIssuer tenant-wildcard, comes
+# from gateway-issuer-dev or gateway-issuer-prod.
+#
+# The private key lives in Secret tenant-wildcard-tls in envoy-gateway-system
+# and is shared by all tenants at the Gateway: TLS terminates in the shared,
+# operator-owned data plane (accepted risk, threat model 6.3).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tenant-wildcard
+  namespace: envoy-gateway-system
+spec:
+  secretName: tenant-wildcard-tls
+  dnsNames:
+    - "*.know-me.tools" # base-domain
+    - know-me.tools # base-domain
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: tenant-wildcard

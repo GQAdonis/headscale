@@ -1,0 +1,26 @@
+# SC-8 oracle: five Tenants in ONE `kubectl apply`, so the operator
+# allocates their prefixes concurrently.
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sc8-1
+---
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sc8-2
+---
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sc8-3
+---
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sc8-4
+---
+apiVersion: tenancy.know-me.tools/v1alpha1
+kind: Tenant
+metadata:
+  name: sc8-5

@@ -1,0 +1,43 @@
+# Binds the controller-gen ClusterRole and Role (rbac/role.yaml) to the
+# operator ServiceAccount (security review 6.4, B1).
+#
+# The ClusterRole holds no Secret, ConfigMap, Service, PVC, pod or pods/exec
+# access and only reads Deployments, NetworkPolicies and HTTPRoutes. It may
+# create namespaces and RoleBindings, and bind only ClusterRole
+# controlplane-tenant-workload (rbac/tenant-workload/role.yaml).
+#
+# controlplane-tenant-workload is deliberately NOT bound here. The operator
+# binds it with RoleBinding controlplane-operator inside each tenant-<name>
+# namespace it creates, so its namespaced writes and pods/exec (decision
+# 1a's `headscale apikeys create`) reach tenant namespaces only. Admission
+# policy controlplane-operator-rolebinding-scope (admission/) refuses any
+# other RoleBinding by the operator.
+#
+# The namespaced Role grants, in controlplane-system only, get on Secret
+# postgres-admin and get/update on ConfigMap tenant-address-ledger (plus
+# leases and events).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: controlplane-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: controlplane-operator
+subjects:
+  - kind: ServiceAccount
+    name: controlplane-operator
+    namespace: controlplane-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: controlplane-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: controlplane-operator
+subjects:
+  - kind: ServiceAccount
+    name: controlplane-operator
+    namespace: controlplane-system

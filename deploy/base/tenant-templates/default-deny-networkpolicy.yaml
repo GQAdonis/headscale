@@ -1,0 +1,20 @@
+# Reference copy of the default-deny NetworkPolicy the operator creates in
+# every tenant namespace (tenant-<name>). The operator renders it from code
+# (controlplane/internal/controller/networkpolicy.go); this file is NOT part
+# of the base kustomization, because applying it to the operator namespace
+# would cut the operator off. TestDefaultDenyTemplateMatchesReconciler fails
+# if the two drift apart.
+#
+# The operator also sets metadata.namespace and the labels
+# tenancy.know-me.tools/tenant=<name> and
+# app.kubernetes.io/managed-by=headscale-controlplane. Later changes add
+# narrowly scoped allow policies next to this one and never edit it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress

@@ -1,0 +1,45 @@
+# headscale configuration for tenant "alpha", rendered by the headscale control plane.
+# Do not edit: the operator overwrites it. Database settings and credentials come from
+# HEADSCALE_DATABASE_* environment variables (Secret headscale-db), never from this file.
+server_url: https://alpha.know-me.tools
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 0.0.0.0:9090
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.4.0/22
+  v6: fd7a:115c:a1e0:2::/64
+  allocation: sequential
+derp:
+  server:
+    enabled: false
+  urls: []
+  paths:
+    - /etc/headscale/derp.yaml
+  auto_update_enabled: false
+disable_check_updates: true
+database:
+  type: postgres
+  postgres:
+    max_open_conns: 7
+    max_idle_conns: 2
+log:
+  level: info
+  format: text
+policy:
+  mode: file
+  path: ""
+dns:
+  magic_dns: true
+  base_domain: alpha.ts.know-me.tools
+  override_local_dns: true
+  nameservers:
+    global:
+      - 1.1.1.1
+      - 1.0.0.1
+      - 2606:4700:4700::1111
+      - 2606:4700:4700::1001
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+logtail:
+  enabled: false

@@ -1,0 +1,19 @@
+# Dev only: the k3d API server address is not known when this overlay is
+# written, so operator egress to the API server is allowed to any address,
+# but only on 443 and 6443 (review 6.4, M7). Narrow it to the server's
+# address in any overlay layered on this one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controlplane-operator-apiserver-egress
+  namespace: controlplane-system
+spec:
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP

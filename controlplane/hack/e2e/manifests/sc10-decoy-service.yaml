@@ -1,0 +1,18 @@
+# SC-10 negative control: a Service that looks like a headscale instance
+# but carries no `tenant` label. The monitoring selector
+# (deploy/components/monitoring/servicemonitor.yaml) must not select it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: headscale-decoy
+  namespace: e2e-harness
+  labels:
+    app.kubernetes.io/name: headscale
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: e2e-none
+  ports:
+    - name: metrics
+      port: 9090
+      protocol: TCP

@@ -1,0 +1,95 @@
+# Admission guard (defence in depth for spec "Host isolation" and "Reserved
+# host not routed"): an HTTPRoute in a tenant namespace may claim exactly one
+# hostname, <tenant>.know-me.tools, where <tenant> is the namespace's tenant
+# label. The operator only ever writes that; this stops anyone else with
+# write access to a tenant namespace from claiming another tenant's
+# hostname, derp.know-me.tools or a wildcard. The listener's allowedRoutes
+# already ignores routes outside tenant namespaces.
+#
+# Security review 6.4, H1: the tenant label alone is not proof of identity,
+# so a route is also refused unless
+#   - its namespace is tenant-<tenant> for the namespace's own label (a
+#     namespace "evil" labelled tenant=alpha cannot route alpha's host; the
+#     label itself is fenced by deploy/base/admission/tenant-namespace-identity);
+#   - every parentRef is the shared Gateway envoy-gateway-system/tenants
+#     (an overlay using another --gateway patches this expression);
+#   - every backendRef is Service headscale in the route's own namespace,
+#     so a route cannot send a tenant's traffic (or a longer PathPrefix such
+#     as /key) anywhere else;
+#   - no rule and no backendRef carries filters (re-review 6.6, NL2): a
+#     RequestMirror filter would copy decrypted /api/v1 traffic, bearer
+#     tokens included, to any backend, and ExtensionRef or header rewrites
+#     would step around the backendRef check. The operator's route has none.
+#
+# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30+).
+# CEL note: Gateway API and RBAC fields named "namespace" are read as
+# x.namespace. The older escaped form x.__namespace__ does not resolve on
+# current API servers (has() is always false), which silently disabled the
+# namespace checks below; envtest TestRoutePolicy_NamespaceMustMatchLabel and
+# TestEnvtest_OperatorRBACScope exercise them.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-route-hostnames
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["gateway.networking.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["httproutes", "grpcroutes"]
+    namespaceSelector:
+      matchExpressions:
+        - key: tenancy.know-me.tools/tenant
+          operator: Exists
+  variables:
+    - name: baseDomain
+      expression: "'know-me.tools'" # base-domain
+    - name: tenant
+      expression: "namespaceObject.metadata.labels['tenancy.know-me.tools/tenant']"
+    - name: allowedHost
+      expression: "variables.tenant + '.' + variables.baseDomain"
+  validations:
+    - expression: >-
+        has(object.spec.hostnames) && size(object.spec.hostnames) == 1 &&
+        object.spec.hostnames[0] == variables.allowedHost
+      messageExpression: >-
+        'routes in this tenant namespace may only claim the hostname ' + variables.allowedHost
+      reason: Forbidden
+    - expression: "request.namespace == 'tenant-' + variables.tenant"
+      messageExpression: >-
+        'routes for tenant ' + variables.tenant + ' are only allowed in namespace tenant-' + variables.tenant
+      reason: Forbidden
+    - expression: >-
+        has(object.spec.parentRefs) &&
+        object.spec.parentRefs.all(p, p.name == 'tenants' &&
+          has(p.namespace) && p.namespace == 'envoy-gateway-system' &&
+          (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
+          (!has(p.kind) || p.kind == 'Gateway'))
+      message: "tenant routes may only attach to Gateway envoy-gateway-system/tenants"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.rules) ||
+        object.spec.rules.all(r, !has(r.backendRefs) ||
+          r.backendRefs.all(b, (!has(b.group) || b.group == '') &&
+            (!has(b.kind) || b.kind == 'Service') &&
+            (!has(b.namespace) || b.namespace == request.namespace) &&
+            b.name == 'headscale'))
+      message: "tenant routes may only send traffic to Service headscale in their own namespace"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.rules) ||
+        object.spec.rules.all(r, !has(r.filters) &&
+          (!has(r.backendRefs) || r.backendRefs.all(b, !has(b.filters))))
+      message: "tenant routes may not use filters (rule or backendRef)"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-route-hostnames
+spec:
+  policyName: tenant-route-hostnames
+  validationActions: ["Deny"]

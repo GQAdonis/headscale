@@ -1,0 +1,19 @@
+# deploy/components/derper: the shared DERP relay every tenant uses
+# (OpenSpec change shared-derp-verify-fanout, decision 7a). See README.md.
+#
+# Requires: cert-manager and exactly one issuer component providing
+# ClusterIssuer tenant-wildcard (../gateway-issuer-dev or
+# ../gateway-issuer-prod), and deploy/base (the operator's
+# controlplane-verify Service and its ingress NetworkPolicy).
+#
+# A component, not part of deploy/base: it needs a LoadBalancer, a public
+# DNS record and an issuer, which are per-environment.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - certificate.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
