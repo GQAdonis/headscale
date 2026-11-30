@@ -63,6 +63,20 @@ for d in "${entries[@]}"; do
 			fi
 		done
 		;;
+	ssr)
+		# The ssr cluster's Gateway, its class and its certificates belong
+		# to other releases; this overlay must never render one, nor a Secret.
+		for kind in Gateway GatewayClass EnvoyProxy Certificate ClusterIssuer Secret; do
+			if grep -q "^kind: ${kind}\$" <<<"${rendered}"; then
+				echo "${d}: must not render kind ${kind}" >&2
+				exit 1
+			fi
+		done
+		if [[ $(grep -c 'sectionName: https-headscale' <<<"${rendered}") -ne 2 ]]; then
+			echo "${d}: both traffic policies must target listener https-headscale only" >&2
+			exit 1
+		fi
+		;;
 	prod-gateway)
 		if ! grep -q 'dns01:' <<<"${rendered}"; then
 			echo "${d}: expected a DNS-01 ClusterIssuer" >&2

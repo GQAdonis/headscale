@@ -1,0 +1,32 @@
+# Operator flags for the ssr cluster. args is replaced as a whole (a
+# strategic merge cannot edit single list entries), so this list repeats the
+# base flags; the comments on each are in deploy/base/manager/deployment.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controlplane-operator
+  namespace: controlplane-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: operator
+          args:
+            - --leader-elect
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8082
+            - --verify-addr=:8081
+            - --verify-global-inflight=64
+            - --verify-per-source-rate=2
+            - --verify-per-source-burst=10
+            - --postgres-admin-secret=postgres-admin
+            - --tenant-db-connection-limit=8
+            - --service-account=controlplane-operator
+            - --base-domain=prometheusags.ai
+            - --headscale-image=$(HEADSCALE_IMAGE)
+            # The cluster's shared Gateway and the listener added by
+            # shared-gateway/listener.yaml.
+            - --gateway=envoy-gateway-system/acme-http01-gateway
+            - --gateway-listener=https-headscale
+            - --gateway-namespace=envoy-gateway-system
+            - --gateway-pod-selector=gateway.envoyproxy.io/owning-gateway-name=acme-http01-gateway,gateway.envoyproxy.io/owning-gateway-namespace=envoy-gateway-system
