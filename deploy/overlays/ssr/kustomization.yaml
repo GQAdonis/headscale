@@ -1,0 +1,113 @@
+# deploy/overlays/ssr: the production install on the `ssr` AKS cluster
+# (resource group sansaba-rg), base domain prometheusags.ai.
+#
+#   https://<tenant>.prometheusags.ai   tenant headscale, through the
+#                                       cluster's existing shared Envoy
+#                                       Gateway envoy-gateway-system/acme-http01-gateway
+#   derp.prometheusags.ai               shared derper, its own LoadBalancer
+#
+# Differences from deploy/overlays/dev:
+#
+# - No Gateway of its own. components/gateway is included for its policies
+#   only; its GatewayClass, EnvoyProxy, Gateway and Certificate are deleted
+#   below. Tenant routes attach to listener `https-headscale` of the shared
+#   Gateway, which shared-gateway/listener.yaml adds. That file is NOT a
+#   kustomize resource: the Gateway belongs to another release, so the deploy
+#   workflow adds the one listener with server-side apply under its own field
+#   manager and leaves every other listener alone.
+# - No issuer. The cluster has no DNS-01 issuer; the listener and the derper
+#   both use the existing wildcard certificate
+#   envoy-gateway-system/prometheusags-ai-wildcard-tls (renewed by hand). The
+#   deploy workflow copies it to controlplane-derp/derp-tls.
+# - The traffic policies target the one listener (sectionName), never the
+#   whole shared Gateway, so other applications keep their own settings.
+# - Postgres is ../dev/postgres on the retained postgres-immediate storage
+#   class. No backups are configured.
+#
+# Images: the references below are PLACEHOLDERS (not digests), so nothing
+# starts from this overlay alone. .github/workflows/deploy-ssr.yml builds the
+# three images, pushes them to sansabaacr.azurecr.io and applies a
+# kustomization layered on this one that pins each by digest.
+#
+# No Secret data is committed. The deploy workflow runs
+# controlplane/hack/dev-secrets.sh, which generates the Postgres admin
+# password inside the cluster on first run and reuses it afterwards.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - ../dev/postgres
+components:
+  - ../../components/gateway
+  - ../../components/derper
+images:
+  - name: headscale-controlplane
+    newName: sansabaacr.azurecr.io/headscale-controlplane/operator
+    newTag: SET-BY-DEPLOY-WORKFLOW
+  - name: localhost/derper-dev
+    newName: sansabaacr.azurecr.io/headscale-controlplane/derper
+    digest: sha256:SET-BY-DEPLOY-WORKFLOW
+configMapGenerator:
+  - name: controlplane-operator-config
+    namespace: controlplane-system
+    behavior: replace
+    literals:
+      # PLACEHOLDER, deliberately not a digest: the operator refuses to start
+      # until the deploy workflow replaces it.
+      - headscale-image=sansabaacr.azurecr.io/headscale-controlplane/headscale@sha256:SET-BY-DEPLOY-WORKFLOW
+    options:
+      immutable: true
+patches:
+  # The shared Gateway, its class, data plane and certificates already exist.
+  - path: delete-own-gateway.yaml
+  - path: operator.yaml
+  - path: derper.yaml
+  - path: operator-apiserver-egress.yaml
+  - target: {group: gateway.envoyproxy.io, kind: ClientTrafficPolicy, name: tenants-https}
+    patch: |
+      - op: replace
+        path: /spec/targetRefs
+        value:
+          - group: gateway.networking.k8s.io
+            kind: Gateway
+            name: acme-http01-gateway
+            sectionName: https-headscale
+  - target: {group: gateway.envoyproxy.io, kind: BackendTrafficPolicy, name: tenants-upgrade}
+    patch: |
+      - op: replace
+        path: /spec/targetRefs
+        value:
+          - group: gateway.networking.k8s.io
+            kind: Gateway
+            name: acme-http01-gateway
+            sectionName: https-headscale
+  # Tenant routes: base domain, and exactly the one listener of the shared
+  # Gateway. Its other listeners admit routes from every namespace, so the
+  # sectionName check is what keeps a tenant route off them.
+  - target: {group: admissionregistration.k8s.io, kind: ValidatingAdmissionPolicy, name: tenant-route-hostnames}
+    patch: |
+      - op: replace
+        path: /spec/variables/0/expression
+        value: "'prometheusags.ai'"
+      - op: replace
+        path: /spec/validations/2
+        value:
+          expression: >-
+            has(object.spec.parentRefs) &&
+            object.spec.parentRefs.all(p, p.name == 'acme-http01-gateway' &&
+              has(p.namespace) && p.namespace == 'envoy-gateway-system' &&
+              has(p.sectionName) && p.sectionName == 'https-headscale' &&
+              (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
+              (!has(p.kind) || p.kind == 'Gateway'))
+          message: "tenant routes may only attach to listener https-headscale of Gateway envoy-gateway-system/acme-http01-gateway"
+          reason: Forbidden
+  # Tenant databases live on a retained disk; volumeClaimTemplates cannot be
+  # changed after the first apply.
+  - target: {group: apps, kind: StatefulSet, name: postgres, namespace: controlplane-postgres}
+    patch: |
+      - op: add
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: postgres-immediate
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 20Gi

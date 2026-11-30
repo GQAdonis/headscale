@@ -1,0 +1,44 @@
+# One listener on the cluster's shared Gateway for every tenant hostname.
+#
+# Applied by .github/workflows/deploy-ssr.yml with
+#   kubectl apply --server-side --field-manager=headscale-controlplane
+# Gateway listeners are a map keyed by name, so this adds or updates only
+# `https-headscale`; the Gateway's other listeners belong to other releases
+# and are not in this file on purpose. Never apply it client-side.
+#
+# - *.prometheusags.ai is less specific than the per-application listeners
+#   on the same Gateway (ssr., uar., workspace-ssr. and so on), so those
+#   hostnames keep being served by their own listeners. A tenant whose name
+#   equals one of them is not reachable.
+# - Routes attach only from tenant namespaces, as in
+#   deploy/components/gateway/gateway.yaml.
+# - The certificate is the existing wildcard Secret in this namespace.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: acme-http01-gateway
+  namespace: envoy-gateway-system
+spec:
+  listeners:
+    - name: https-headscale
+      protocol: HTTPS
+      port: 443
+      hostname: "*.prometheusags.ai"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: prometheusags-ai-wildcard-tls
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              app.kubernetes.io/managed-by: headscale-controlplane
+            matchExpressions:
+              - key: tenancy.know-me.tools/tenant
+                operator: Exists

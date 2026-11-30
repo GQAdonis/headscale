@@ -1,0 +1,33 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: headscale-tenants
+$patch: delete
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: tenants
+  namespace: envoy-gateway-system
+$patch: delete
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tenants
+  namespace: envoy-gateway-system
+$patch: delete
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tenant-wildcard
+  namespace: envoy-gateway-system
+$patch: delete
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: derp
+  namespace: controlplane-derp
+$patch: delete

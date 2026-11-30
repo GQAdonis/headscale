@@ -1,0 +1,245 @@
+# Deploys the multi-tenant control plane to the `ssr` AKS cluster
+# (resource group sansaba-rg): builds the operator, headscale and derper
+# images, pushes them to sansabaacr.azurecr.io and applies
+# deploy/overlays/ssr with each image pinned by the digest just pushed.
+#
+# Fork-only, like controlplane.yml: excluded from upstream pull requests.
+#
+# Authentication mirrors the other releases on this cluster: a Service
+# Principal with a client secret, held by the `production-ssr` environment
+# (vars AZURE_SSR_CLIENT_ID, AZURE_SSR_SUBSCRIPTION_ID, AZURE_SSR_TENANT_ID;
+# secret AZURE_SSR_CLIENT_SECRET). The cluster has no AAD integration, so the
+# kubeconfig is the local admin one (`az aks get-credentials --admin`). The
+# environment is restricted to the main branch; this repository is public,
+# so nothing here runs for pull requests.
+#
+# Every run pins the three images to the commit it built. A new headscale
+# digest changes the operator's --headscale-image, which rolls every tenant
+# that does not set its own spec.headscaleImage.
+#
+# The shared Envoy Gateway envoy-gateway-system/acme-http01-gateway and the
+# wildcard certificate Secret prometheusags-ai-wildcard-tls already exist on
+# the cluster. This workflow adds one listener to that Gateway (server-side
+# apply, own field manager) and copies the certificate for the derper; it
+# changes nothing else that it did not create.
+name: deploy (ssr)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "controlplane/**"
+      - "deploy/**"
+      - "gen/client/v1/**"
+      - ".github/workflows/deploy-ssr.yml"
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-ssr
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ACR: sansabaacr.azurecr.io
+  IMAGE_PREFIX: sansabaacr.azurecr.io/headscale-controlplane
+  AKS_CLUSTER: ssr
+  AKS_RESOURCE_GROUP: sansaba-rg
+  FIELD_MANAGER: headscale-controlplane
+
+jobs:
+  build-and-push:
+    name: build and push images
+    if: github.repository == 'GQAdonis/headscale'
+    runs-on: ubuntu-latest
+    environment: production-ssr
+    outputs:
+      operator: ${{ steps.operator.outputs.digest }}
+      headscale: ${{ steps.headscale.outputs.digest }}
+      derper: ${{ steps.derper.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Azure login (Service Principal, client secret)
+        uses: azure/login@v2
+        with:
+          creds: |
+            {
+              "clientId": "${{ vars.AZURE_SSR_CLIENT_ID }}",
+              "clientSecret": "${{ secrets.AZURE_SSR_CLIENT_SECRET }}",
+              "subscriptionId": "${{ vars.AZURE_SSR_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ vars.AZURE_SSR_TENANT_ID }}"
+            }
+
+      - name: ACR login
+        run: az acr login --name "${ACR}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: build and push operator
+        id: operator
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: controlplane/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/operator:${{ github.sha }}
+          cache-from: type=gha,scope=operator
+          cache-to: type=gha,mode=max,scope=operator
+
+      # The tenant image is built from this tree: released headscale images
+      # do not serve the HTTP /api/v1 the operator calls.
+      - name: build and push headscale
+        id: headscale
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: controlplane/hack/e2e/images/headscale.Dockerfile
+          build-args: |
+            E2E_BUILD_LABEL=ssr
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/headscale:${{ github.sha }}
+          cache-from: type=gha,scope=headscale
+          cache-to: type=gha,mode=max,scope=headscale
+
+      - name: build and push derper
+        id: derper
+        uses: docker/build-push-action@v6
+        with:
+          context: controlplane/hack/derper
+          file: controlplane/hack/derper/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/derper:${{ github.sha }}
+          cache-from: type=gha,scope=derper
+          cache-to: type=gha,mode=max,scope=derper
+
+  deploy:
+    name: apply deploy/overlays/ssr
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production-ssr
+    env:
+      OPERATOR_DIGEST: ${{ needs.build-and-push.outputs.operator }}
+      HEADSCALE_DIGEST: ${{ needs.build-and-push.outputs.headscale }}
+      DERPER_DIGEST: ${{ needs.build-and-push.outputs.derper }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+
+      - name: install kustomize
+        run: |
+          GOBIN="${RUNNER_TEMP}/bin" go install sigs.k8s.io/kustomize/kustomize/v5@v5.7.1
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
+      - name: Azure login (Service Principal, client secret)
+        uses: azure/login@v2
+        with:
+          creds: |
+            {
+              "clientId": "${{ vars.AZURE_SSR_CLIENT_ID }}",
+              "clientSecret": "${{ secrets.AZURE_SSR_CLIENT_SECRET }}",
+              "subscriptionId": "${{ vars.AZURE_SSR_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ vars.AZURE_SSR_TENANT_ID }}"
+            }
+
+      - name: get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group "${AKS_RESOURCE_GROUP}" \
+            --name "${AKS_CLUSTER}" \
+            --admin \
+            --overwrite-existing
+
+      - name: render with image digests
+        run: |
+          set -euo pipefail
+          for d in "${OPERATOR_DIGEST}" "${HEADSCALE_DIGEST}" "${DERPER_DIGEST}"; do
+            if [[ ! ${d} =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "not an image digest: '${d}'" >&2
+              exit 1
+            fi
+          done
+          mkdir deploy/overlays/ssr-release
+          cat > deploy/overlays/ssr-release/kustomization.yaml <<EOF
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - ../ssr
+          images:
+            - name: ${IMAGE_PREFIX}/operator
+              digest: ${OPERATOR_DIGEST}
+            - name: ${IMAGE_PREFIX}/derper
+              digest: ${DERPER_DIGEST}
+          configMapGenerator:
+            - name: controlplane-operator-config
+              namespace: controlplane-system
+              behavior: replace
+              literals:
+                - headscale-image=${IMAGE_PREFIX}/headscale@${HEADSCALE_DIGEST}
+              options:
+                immutable: true
+          EOF
+          kustomize build deploy/overlays/ssr-release > "${RUNNER_TEMP}/ssr.yaml"
+          if grep -n 'SET-BY-DEPLOY-WORKFLOW' "${RUNNER_TEMP}/ssr.yaml"; then
+            echo "a placeholder image reference survived the render" >&2
+            exit 1
+          fi
+
+      - name: apply
+        run: |
+          kubectl apply --server-side --field-manager="${FIELD_MANAGER}" -f "${RUNNER_TEMP}/ssr.yaml"
+
+      # Generated in the cluster on the first run and reused afterwards;
+      # never stored in this repository or its secrets.
+      - name: Postgres admin secrets
+        run: controlplane/hack/dev-secrets.sh
+
+      - name: copy the wildcard certificate for the derper
+        run: |
+          set -euo pipefail
+          kubectl -n envoy-gateway-system get secret prometheusags-ai-wildcard-tls -o json |
+            jq '{apiVersion: "v1", kind: "Secret", type: .type,
+                 metadata: {name: "derp-tls", namespace: "controlplane-derp"},
+                 data: {"tls.crt": .data["tls.crt"], "tls.key": .data["tls.key"]}}' |
+            kubectl apply --server-side --field-manager="${FIELD_MANAGER}" -f - >/dev/null
+          echo "controlplane-derp/derp-tls is current"
+
+      - name: add the tenant listener to the shared Gateway
+        run: |
+          kubectl apply --server-side --field-manager="${FIELD_MANAGER}" \
+            -f deploy/overlays/ssr/shared-gateway/listener.yaml
+
+      - name: wait for rollouts
+        run: |
+          set -euo pipefail
+          kubectl -n controlplane-postgres rollout status statefulset/postgres --timeout=300s
+          kubectl -n controlplane-system rollout status deployment/controlplane-operator --timeout=300s
+          kubectl -n controlplane-derp rollout status deployment/derper --timeout=300s
+
+      - name: report addresses
+        if: always()
+        run: |
+          set -uo pipefail
+          gateway=$(kubectl -n envoy-gateway-system get gateway acme-http01-gateway \
+            -o jsonpath='{.status.addresses[0].value}' 2>/dev/null)
+          listener=$(kubectl -n envoy-gateway-system get gateway acme-http01-gateway \
+            -o jsonpath='{.status.listeners[?(@.name=="https-headscale")].conditions[?(@.type=="Programmed")].status}' 2>/dev/null)
+          derper=$(kubectl -n controlplane-derp get service derper \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)
+          {
+            echo "### ssr deploy"
+            echo
+            echo "| Name | Address |"
+            echo "|---|---|"
+            echo "| \`<tenant>.prometheusags.ai\` (shared Gateway) | ${gateway:-unknown} |"
+            echo "| \`derp.prometheusags.ai\` (derper LoadBalancer) | ${derper:-pending} |"
+            echo
+            echo "Listener https-headscale Programmed: ${listener:-unknown}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          kubectl -n controlplane-system get pods -o wide || true
+          kubectl -n controlplane-derp get pods,service -o wide || true
+          kubectl -n controlplane-postgres get pods,pvc || true
