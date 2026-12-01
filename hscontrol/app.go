@@ -1,6 +1,7 @@
 package hscontrol
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,10 +11,10 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -28,13 +29,13 @@ import (
 
 	"github.com/caddyserver/certmagic"
 	"github.com/cenkalti/backoff/v5"
-	"github.com/davecgh/go-spew/spew"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/metrics"
 	apiv1 "github.com/juanfont/headscale/hscontrol/api/v1"
 	apiv2 "github.com/juanfont/headscale/hscontrol/api/v2"
 	"github.com/juanfont/headscale/hscontrol/capver"
+	"github.com/juanfont/headscale/hscontrol/config"
 	"github.com/juanfont/headscale/hscontrol/db"
 	"github.com/juanfont/headscale/hscontrol/derp"
 	derpServer "github.com/juanfont/headscale/hscontrol/derp/server"
@@ -51,11 +52,9 @@ import (
 	"github.com/sasha-s/go-deadlock"
 	"golang.org/x/sync/errgroup"
 	"tailscale.com/envknob"
-	"tailscale.com/net/tsaddr"
+	"tailscale.com/net/memnet"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/dnstype"
 	"tailscale.com/types/key"
-	"tailscale.com/util/dnsname"
 )
 
 var (
@@ -117,23 +116,64 @@ type Headscale struct {
 var (
 	profilingEnabled = envknob.Bool("HEADSCALE_DEBUG_PROFILING_ENABLED")
 	profilingPath    = envknob.String("HEADSCALE_DEBUG_PROFILING_PATH")
-	tailsqlEnabled   = envknob.Bool("HEADSCALE_DEBUG_TAILSQL_ENABLED")
-	tailsqlStateDir  = envknob.String("HEADSCALE_DEBUG_TAILSQL_STATE_DIR")
-	tailsqlTSKey     = envknob.String("TS_AUTHKEY")
 	dumpConfig       = envknob.Bool("HEADSCALE_DEBUG_DUMP_CONFIG")
 )
 
+// NewHeadscale logs cfg's advisories, validates it and builds the server.
+// An invalid cfg is returned as Validate's error before anything is read
+// or written.
 func NewHeadscale(cfg *types.Config) (*Headscale, error) {
-	var err error
+	// First: an advisory can explain the error.
+	for _, w := range config.Warnings(cfg) {
+		log.Warn().Msg(w)
+	}
+
+	err := config.Validate(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	if profilingEnabled {
 		runtime.SetBlockProfileRate(1)
 	}
 
-	noisePrivateKey, err := readOrCreatePrivateKey(cfg.NoisePrivateKeyPath)
+	// Unreadable is a config error, not an unavailable provider: it stops
+	// startup, before anything is written, whatever
+	// only_start_if_oidc_is_available says.
+	var oidcClientSecret string
+	if cfg.OIDC.Issuer != "" {
+		oidcClientSecret, err = types.ResolveSecret("oidc.client_secret", string(cfg.OIDC.ClientSecret))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	noisePrivateKey, err := readOrCreatePrivateKey(cfg.AbsPath(cfg.Noise.PrivateKeyPath))
 	if err != nil {
 		return nil, fmt.Errorf("reading or creating Noise protocol private key: %w", err)
 	}
+
+	provider := cfg.DNSConfig.Challenge.Provider
+	if provider == nil && cfg.DNSConfig.Challenge.ProviderName() != "" {
+		provider, err = cfg.DNSConfig.Challenge.NewProvider(types.ResolveSecret)
+		if err != nil {
+			return nil, fmt.Errorf("building dns.challenge.provider: %w", err)
+		}
+	}
+
+	// Only node certificates let a client pick what is published; a record
+	// shared by headscale's own certificate alone is harmless.
+	if iso, ok := provider.(dns.Isolator); ok && cfg.DNSConfig.Certificates.Enabled {
+		err = iso.CheckIsolation()
+		if err != nil {
+			// A Go-only provider may have no name.
+			name := cmp.Or(cfg.DNSConfig.Challenge.ProviderName(), fmt.Sprintf("%T", provider))
+
+			return nil, fmt.Errorf("%w for %s: %w", dns.ErrProviderConfig, name, err)
+		}
+	}
+
+	cfg.StartDNS(provider)
 
 	s, err := state.NewState(cfg)
 	if err != nil {
@@ -149,10 +189,10 @@ func NewHeadscale(cfg *types.Config) (*Headscale, error) {
 
 	if cfg.DNSConfig.Certificates.Enabled {
 		app.challenges = dns.NewChallenges(
-			cfg.DNSChallenge.Provider,
-			cfg.DNSConfig.Certificates.Zone,
-			cfg.DNSChallenge.Resolvers,
-			cfg.DNSChallenge.PropagationTimeout,
+			provider,
+			cfg.DNSConfig.CertificateZone(),
+			cfg.DNSConfig.Challenge.ResolverAddrs(),
+			cfg.DNSConfig.Challenge.PropagationTimeout,
 		)
 	}
 
@@ -220,6 +260,7 @@ func NewHeadscale(cfg *types.Config) (*Headscale, error) {
 			&app,
 			cfg.ServerURL,
 			&cfg.OIDC,
+			oidcClientSecret,
 		)
 		if err != nil {
 			if cfg.OIDC.OnlyStartIfOIDCIsAvailable {
@@ -234,65 +275,17 @@ func NewHeadscale(cfg *types.Config) (*Headscale, error) {
 
 	app.authProvider = authProvider
 
-	if app.cfg.TailcfgDNSConfig != nil && app.cfg.TailcfgDNSConfig.Proxied { // if MagicDNS
-		// Clients route reverse lookups for the Tailscale ranges themselves
-		// (magicDNSRootDomains in tailscale.com/ipn/ipnlocal) and SaaS sends
-		// no reverse routes, so only a prefix outside those ranges needs them.
-		outside := func(p, r netip.Prefix) bool {
-			return p.Bits() < r.Bits() || !r.Contains(p.Addr())
-		}
-
-		// TODO(kradalby): revisit why this takes a list.
-		var magicDNSDomains []dnsname.FQDN
-		if cfg.PrefixV4 != nil && outside(*cfg.PrefixV4, tsaddr.CGNATRange()) {
-			magicDNSDomains = append(
-				magicDNSDomains,
-				util.GenerateIPv4DNSRootDomain(*cfg.PrefixV4)...,
-			)
-		}
-
-		if cfg.PrefixV6 != nil && outside(*cfg.PrefixV6, tsaddr.TailscaleULARange()) {
-			magicDNSDomains = append(
-				magicDNSDomains,
-				util.GenerateIPv6DNSRootDomain(*cfg.PrefixV6)...,
-			)
-		}
-
-		// we might have routes already from Split DNS
-		if app.cfg.TailcfgDNSConfig.Routes == nil {
-			app.cfg.TailcfgDNSConfig.Routes = make(map[string][]*dnstype.Resolver)
-		}
-
-		for _, d := range magicDNSDomains {
-			// Empty non-nil slice rather than nil: tailcfg.DNSConfig.Clone
-			// and dns.Config.Clone in tailscale drop map entries whose
-			// value is nil (see tailscale.com/tailcfg/tailcfg_clone.go and
-			// tailscale.com/net/dns/dns_clone.go: `if sv == nil { continue }`).
-			// Sending nil here caused the client's wgengine LinkChange:major
-			// handler to clobber /etc/resolv.conf on every tunnel-IP rebind
-			// — the handler reapplies a Clone of lastDNSConfig and the magic
-			// DNS routes vanish, taking the resolver with them for ~6 min
-			// until the next route-changing netmap. Empty slice survives
-			// Clone and carries the same "resolve locally" semantics
-			// ([tailcfg.DNSConfig.Routes] documents the empty-resolver form).
-			app.cfg.TailcfgDNSConfig.Routes[d.WithoutTrailingDot()] = []*dnstype.Resolver{}
-		}
-	}
-
-	if cfg.DERP.ServerEnabled {
-		derpServerKey, err := readOrCreatePrivateKey(cfg.DERP.ServerPrivateKeyPath)
+	if cfg.DERP.Server.Enabled {
+		derpServerKey, err := readOrCreatePrivateKey(cfg.AbsPath(cfg.DERP.Server.PrivateKeyPath))
 		if err != nil {
 			return nil, fmt.Errorf("reading or creating DERP server private key: %w", err)
 		}
 
 		if derpServerKey.Equal(*noisePrivateKey) {
-			return nil, fmt.Errorf(
-				"DERP server private key and noise private key are the same: %w",
-				err,
-			)
+			return nil, config.ErrSameKey
 		}
 
-		if cfg.DERP.ServerVerifyClients {
+		if cfg.DERP.Server.VerifyClients {
 			t := http.DefaultTransport.(*http.Transport) //nolint:forcetypeassert
 			t.RegisterProtocol(
 				derpServer.DerpVerifyScheme,
@@ -327,13 +320,13 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 
 	lastExpiryCheck := time.Unix(0, 0)
 
-	var derpTickerChan <-chan time.Time
+	var refreshes sync.WaitGroup
+	defer refreshes.Wait()
 
 	if h.cfg.DERP.AutoUpdate && h.cfg.DERP.UpdateFrequency != 0 {
-		derpTicker := time.NewTicker(h.cfg.DERP.UpdateFrequency)
-		defer derpTicker.Stop()
-
-		derpTickerChan = derpTicker.C
+		// A refresh retries for minutes when a source is unreachable; the
+		// tasks below must not wait for it.
+		refreshes.Go(func() { h.refreshDERPMap(ctx) })
 	}
 
 	var extraRecordsUpdate <-chan []tailcfg.DNSRecord
@@ -394,6 +387,13 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 				log.Info().Int("count", reaped).Msg("reaped revoked pre-auth keys")
 			}
 
+			reapedClients, err := h.state.DestroyRevokedOAuthClientsBefore(cutoff)
+			if err != nil {
+				log.Error().Err(err).Msg("reaping revoked oauth clients")
+			} else if reapedClients > 0 {
+				log.Info().Int64("count", reapedClients).Msg("reaped revoked oauth clients")
+			}
+
 		case <-accessTokenTicker.C:
 			reaped, err := h.state.DeleteExpiredAccessTokens(time.Now())
 			if err != nil {
@@ -419,35 +419,6 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 				}
 			}
 
-		case <-derpTickerChan:
-			log.Info().Msg("fetching DERPMap updates")
-
-			derpMap, err := backoff.Retry(ctx, func() (*tailcfg.DERPMap, error) { //nolint:contextcheck
-				derpMap, err := derp.GetDERPMap(h.cfg.DERP)
-				if err != nil {
-					return nil, err
-				}
-
-				if h.cfg.DERP.ServerEnabled && h.cfg.DERP.AutomaticallyAddEmbeddedDerpRegion {
-					region, err := h.DERPServer.GenerateRegion()
-					if err != nil {
-						return nil, fmt.Errorf("generating embedded DERP region: %w", err)
-					}
-
-					derpMap.Regions[region.RegionID] = &region
-				}
-
-				return derpMap, nil
-			}, backoff.WithBackOff(backoff.NewExponentialBackOff()))
-			if err != nil {
-				log.Error().Err(err).Msg("failed to build new DERPMap, retrying later")
-				continue
-			}
-
-			h.state.SetDERPMap(derpMap)
-
-			h.Change(change.DERPMap())
-
 		case records, ok := <-extraRecordsUpdate:
 			if !ok {
 				continue
@@ -461,6 +432,55 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 		case <-haHealthChan:
 			haProber.ProbeOnce(ctx, h.Change)
 		}
+	}
+}
+
+// refreshDERPMap reloads the DERP map every derp.update_frequency until
+// ctx ends.
+func (h *Headscale) refreshDERPMap(ctx context.Context) {
+	ticker := time.NewTicker(h.cfg.DERP.UpdateFrequency)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		// select picks either when both are ready; Serve waits for this
+		// goroutine, so a cancelled refresh must not start another fetch.
+		if ctx.Err() != nil {
+			return
+		}
+
+		log.Info().Msg("fetching DERPMap updates")
+
+		derpMap, err := backoff.Retry(ctx, func() (*tailcfg.DERPMap, error) {
+			derpMap, err := derp.GetDERPMap(ctx, h.cfg.DERP, h.cfg.DERPShuffleSeed())
+			if err != nil {
+				return nil, err
+			}
+
+			if h.cfg.DERP.Server.Enabled && h.cfg.DERP.Server.AutomaticallyAddEmbeddedDerpRegion {
+				region, err := h.DERPServer.GenerateRegion() //nolint:contextcheck // only a debug DNS lookup uses a context
+				if err != nil {
+					return nil, fmt.Errorf("generating embedded DERP region: %w", err)
+				}
+
+				derpMap.Regions[region.RegionID] = &region
+			}
+
+			return derpMap, nil
+		}, backoff.WithBackOff(backoff.NewExponentialBackOff()))
+		if err != nil {
+			log.Error().Err(err).Msg("failed to build new DERPMap, retrying later")
+			continue
+		}
+
+		h.state.SetDERPMap(derpMap)
+
+		h.Change(change.DERPMap())
 	}
 }
 
@@ -545,7 +565,7 @@ func (h *Headscale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 
 	r.Post("/verify", h.VerifyHandler)
 
-	if h.cfg.DERP.ServerEnabled {
+	if h.cfg.DERP.Server.Enabled {
 		r.HandleFunc("/derp", h.DERPServer.DERPHandler)
 		r.HandleFunc("/derp/probe", derpServer.DERPProbeHandler)
 		r.HandleFunc("/derp/latency-check", derpServer.DERPProbeHandler)
@@ -570,10 +590,12 @@ func (h *Headscale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 	return r
 }
 
-// Serve launches the HTTP servers that run Headscale and its API.
+// Serve launches the HTTP servers that run Headscale and its API. It shuts
+// down gracefully when ctx is cancelled or any of its components fails, and
+// returns that component's error.
 //
 //nolint:gocyclo // complex server startup function
-func (h *Headscale) Serve() error {
+func (h *Headscale) Serve(ctx context.Context) error {
 	var err error
 
 	capver.CanOldCodeBeCleanedUp()
@@ -582,7 +604,7 @@ func (h *Headscale) Serve() error {
 		if profilingPath != "" {
 			err = os.MkdirAll(profilingPath, os.ModePerm)
 			if err != nil {
-				log.Fatal().Err(err).Msg("failed to create profiling directory")
+				return fmt.Errorf("creating profiling directory: %w", err)
 			}
 
 			defer profile.Start(profile.ProfilePath(profilingPath)).Stop()
@@ -592,7 +614,12 @@ func (h *Headscale) Serve() error {
 	}
 
 	if dumpConfig {
-		spew.Dump(h.cfg)
+		out, err := config.Marshal(h.cfg, ".yaml")
+		if err != nil {
+			return fmt.Errorf("dumping config: %w", err)
+		}
+
+		_, _ = os.Stdout.Write(out)
 	}
 
 	versionInfo := types.GetVersionInfo()
@@ -601,29 +628,49 @@ func (h *Headscale) Serve() error {
 		Str("minimum_version", capver.TailscaleVersion(capver.MinSupportedCapabilityVersion)).
 		Msg("Clients with a lower minimum version will be rejected")
 
+	// The cancel stops what already started when Serve returns early.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	errorGroup, ctx := errgroup.WithContext(ctx)
+
 	h.mapBatcher = mapper.NewBatcherAndMapper(h.cfg, h.state)
 
 	h.mapBatcher.Start()
 	defer h.mapBatcher.Close()
 
-	if h.cfg.DERP.ServerEnabled {
+	// The scheduled tasks log, feed the batcher and touch the state: they end
+	// before the batcher closes and before Serve returns, on every path.
+	var tasks sync.WaitGroup
+
+	defer func() {
+		cancel()
+		tasks.Wait()
+	}()
+
+	if h.cfg.DERP.Server.Enabled {
 		// When embedded DERP is enabled we always need a STUN server
-		if h.cfg.DERP.STUNAddr == "" {
+		if h.cfg.DERP.Server.STUNAddr == "" {
 			return errSTUNAddressNotSet
 		}
 
-		go h.DERPServer.ServeSTUN()
+		stunServer, err := h.DERPServer.ListenSTUN(ctx)
+		if err != nil {
+			return err
+		}
+
+		errorGroup.Go(stunServer.Serve)
 	}
 
 	// Start on the sources that loaded; only a map with no region at all,
 	// after the embedded region and the policy's derpMap, is fatal.
-	derpMap, derpErr := derp.GetDERPMap(h.cfg.DERP)
+	derpMap, derpErr := derp.GetDERPMap(ctx, h.cfg.DERP, h.cfg.DERPShuffleSeed())
 	if derpErr != nil {
 		log.Warn().Err(derpErr).Msg("skipping DERP map sources that failed to load")
 	}
 
-	if h.cfg.DERP.ServerEnabled && h.cfg.DERP.AutomaticallyAddEmbeddedDerpRegion {
-		region, err := h.DERPServer.GenerateRegion()
+	if h.cfg.DERP.Server.Enabled && h.cfg.DERP.Server.AutomaticallyAddEmbeddedDerpRegion {
+		region, err := h.DERPServer.GenerateRegion() //nolint:contextcheck // only a debug DNS lookup uses a context
 		if err != nil {
 			return fmt.Errorf("generating embedded DERP region: %w", err)
 		}
@@ -656,7 +703,11 @@ func (h *Headscale) Serve() error {
 
 		h.cfg.SetExtraRecords(h.extraRecordMan.Records())
 
-		go h.extraRecordMan.Run()
+		// Deferred before Close, so it waits for Run to see Close.
+		var watcher sync.WaitGroup
+		defer watcher.Wait()
+
+		watcher.Go(h.extraRecordMan.Run) //nolint:contextcheck // stopped by Close
 		defer h.extraRecordMan.Close()
 	}
 
@@ -665,18 +716,7 @@ func (h *Headscale) Serve() error {
 
 	// Start all scheduled tasks, e.g. expiring nodes, derp updates and
 	// records updates
-	scheduleCtx, scheduleCancel := context.WithCancel(context.Background())
-	defer scheduleCancel()
-
-	go h.scheduledTasks(scheduleCtx)
-
-	// Prepare group for running listeners
-	errorGroup := new(errgroup.Group)
-
-	ctx := context.Background()
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	tasks.Go(func() { h.scheduledTasks(ctx) })
 
 	//
 	//
@@ -695,13 +735,13 @@ func (h *Headscale) Serve() error {
 		return fmt.Errorf("setting up unix socket: %w", err)
 	}
 
-	socketListener, err := new(net.ListenConfig).Listen(context.Background(), "unix", h.cfg.UnixSocket)
+	socketListener, err := new(net.ListenConfig).Listen(ctx, "unix", h.cfg.UnixSocket)
 	if err != nil {
 		return fmt.Errorf("setting up socket: %w", err)
 	}
 
 	// Change socket permissions
-	if err := os.Chmod(h.cfg.UnixSocket, h.cfg.UnixSocketPermission); err != nil { //nolint:noinlineerr
+	if err := os.Chmod(h.cfg.UnixSocket, fs.FileMode(h.cfg.UnixSocketPermission)); err != nil { //nolint:noinlineerr
 		return fmt.Errorf("changing socket permission: %w", err)
 	}
 
@@ -738,7 +778,7 @@ func (h *Headscale) Serve() error {
 		ReadTimeout: types.HTTPTimeout,
 	}
 
-	errorGroup.Go(func() error { return socketServer.Serve(socketListener) })
+	errorGroup.Go(serveHTTP(socketServer, socketListener))
 
 	//
 	//
@@ -761,7 +801,7 @@ func (h *Headscale) Serve() error {
 	router := h.createRouter(humaMux, humaV2Mux)
 
 	httpServer := &http.Server{
-		Addr:        h.cfg.Addr,
+		Addr:        string(h.cfg.Addr),
 		Handler:     router,
 		ReadTimeout: types.HTTPTimeout,
 
@@ -774,21 +814,21 @@ func (h *Headscale) Serve() error {
 
 	if tlsConfig != nil {
 		httpServer.TLSConfig = tlsConfig
-		httpListener, err = tls.Listen("tcp", h.cfg.Addr, tlsConfig)
+		httpListener, err = tls.Listen("tcp", string(h.cfg.Addr), tlsConfig)
 	} else {
-		httpListener, err = new(net.ListenConfig).Listen(context.Background(), "tcp", h.cfg.Addr)
+		httpListener, err = new(net.ListenConfig).Listen(ctx, "tcp", string(h.cfg.Addr))
 	}
 
 	if err != nil {
 		return &types.ListenerBindError{
 			Listener: "main HTTP",
 			YAMLKey:  "listen_addr",
-			Addr:     h.cfg.Addr,
+			Addr:     string(h.cfg.Addr),
 			Err:      err,
 		}
 	}
 
-	errorGroup.Go(func() error { return httpServer.Serve(httpListener) })
+	errorGroup.Go(serveHTTP(httpServer, httpListener))
 
 	log.Info().
 		Msgf("listening and serving HTTP on: %s", h.cfg.Addr)
@@ -820,7 +860,7 @@ func (h *Headscale) Serve() error {
 			WriteTimeout: types.HTTPTimeout,
 		}
 
-		errorGroup.Go(func() error { return insecureTLSServer.Serve(insecureTLSListener) })
+		errorGroup.Go(serveHTTP(insecureTLSServer, insecureTLSListener))
 
 		log.Warn().
 			Str("addr", addr).
@@ -854,19 +894,19 @@ func (h *Headscale) Serve() error {
 	var debugHTTPListener net.Listener
 
 	if h.cfg.MetricsAddr != "" {
-		debugHTTPListener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", h.cfg.MetricsAddr)
+		debugHTTPListener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", string(h.cfg.MetricsAddr))
 		if err != nil {
 			return &types.ListenerBindError{
 				Listener: "metrics",
 				YAMLKey:  "metrics_listen_addr",
-				Addr:     h.cfg.MetricsAddr,
+				Addr:     string(h.cfg.MetricsAddr),
 				Err:      err,
 			}
 		}
 
 		debugHTTPServer = h.debugHTTPServer()
 
-		errorGroup.Go(func() error { return debugHTTPServer.Serve(debugHTTPListener) })
+		errorGroup.Go(serveHTTP(debugHTTPServer, debugHTTPListener))
 
 		log.Info().
 			Msgf("listening and serving debug and metrics on: %s", h.cfg.MetricsAddr)
@@ -876,17 +916,24 @@ func (h *Headscale) Serve() error {
 
 	var tailsqlCancel context.CancelFunc
 
-	if tailsqlEnabled {
-		if h.cfg.Database.Type != types.DatabaseSqlite {
-			//nolint:gocritic // exitAfterDefer: Fatal exits during initialization before servers start
-			log.Fatal().
-				Str("type", h.cfg.Database.Type).
-				Msgf("tailsql only support %q", types.DatabaseSqlite)
+	if h.cfg.TailSQL.Enabled {
+		// Embedded nodes reach control in memory: no port, and no TLS or
+		// proxy between them and the server. Noise encrypts the stream.
+		var controlNet memnet.Network
+
+		controlLn, err := controlNet.Listen("tcp", embeddedControlAddr)
+		if err != nil {
+			return fmt.Errorf("embedded control listener: %w", err)
 		}
 
-		if tailsqlTSKey == "" {
-			//nolint:gocritic // exitAfterDefer: Fatal exits during initialization before servers start
-			log.Fatal().Msg("tailsql requires TS_AUTHKEY to be set")
+		errorGroup.Go(func() error { return httpServer.Serve(controlLn) })
+
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == embeddedControlAddr {
+				return controlNet.Dial(ctx, network, addr)
+			}
+
+			return new(net.Dialer).DialContext(ctx, network, addr)
 		}
 
 		var tailsqlCtx context.Context
@@ -894,25 +941,25 @@ func (h *Headscale) Serve() error {
 		tailsqlCtx, tailsqlCancel = context.WithCancel(ctx)
 
 		errorGroup.Go(func() error {
-			return runTailSQLService(tailsqlCtx, util.TSLogfWrapper(), tailsqlStateDir, h.cfg.Database.Sqlite.Path)
+			err := runTailSQLService(tailsqlCtx, h.state, dial, "http://"+embeddedControlAddr, h.cfg.AbsPath(h.cfg.TailSQL.StateDir), h.cfg.SQLitePath())
+			if err != nil {
+				log.Error().Err(err).Msg("tailsql stopped")
+			}
+
+			return nil
 		})
 	}
 
-	// Handle common process-killing signals so we can gracefully shut down:
-	sigc := make(chan os.Signal, 1)
-	signal.Notify(sigc,
-		syscall.SIGHUP,
-		syscall.SIGINT,
-		syscall.SIGTERM,
-		syscall.SIGQUIT,
-		syscall.SIGHUP)
+	// Stop signals belong to the caller, which cancels ctx; SIGHUP reloads.
+	sighup := make(chan os.Signal, 1)
 
-	sigFunc := func(c chan os.Signal) {
-		// Wait for a SIGINT or SIGKILL:
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+
+	errorGroup.Go(func() error {
 		for {
-			sig := <-c
-			switch sig {
-			case syscall.SIGHUP:
+			select {
+			case sig := <-sighup:
 				log.Info().
 					Str("signal", sig.String()).
 					Msg("Received SIGHUP")
@@ -938,15 +985,19 @@ func (h *Headscale) Serve() error {
 					continue
 				}
 
-			default:
+			case <-ctx.Done():
 				info := func(msg string) { log.Info().Msg(msg) }
 
 				log.Info().
-					Str("signal", sig.String()).
-					Msg("Received signal to stop, shutting down gracefully")
+					Str("reason", context.Cause(ctx).Error()).
+					Msg("shutting down gracefully")
 
-				scheduleCancel()
 				h.ephemeralGC.Close()
+
+				// Before the shutdown clock starts: the servers' grace period
+				// is theirs alone.
+				info("waiting for scheduled tasks")
+				tasks.Wait()
 
 				// Gracefully shut down servers
 				shutdownCtx, cancel := context.WithTimeout(
@@ -1050,18 +1101,25 @@ func (h *Headscale) Serve() error {
 				log.Info().
 					Msg("Headscale stopped")
 
-				return
+				return nil
 			}
 		}
-	}
-
-	errorGroup.Go(func() error {
-		sigFunc(sigc)
-
-		return nil
 	})
 
 	return errorGroup.Wait()
+}
+
+// serveHTTP treats a graceful Shutdown as success so only a real failure
+// cancels the group.
+func serveHTTP(srv *http.Server, l net.Listener) func() error {
+	return func() error {
+		err := srv.Serve(l)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+
+		return err
+	}
 }
 
 // tlsBundle carries the TLS settings produced by getTLSSettings. When
@@ -1097,7 +1155,7 @@ func (h *Headscale) acmeTLSSettings(ctx context.Context) (*tlsBundle, error) {
 	logger := zlog.Zap(log.Logger).Named("acme")
 
 	issuer := certmagic.ACMEIssuer{
-		CA:           acmeCfg.URL,
+		CA:           string(acmeCfg.URL),
 		Email:        acmeCfg.Email,
 		Agreed:       true,
 		TrustedRoots: acmeTrustedRoots,
@@ -1108,22 +1166,23 @@ func (h *Headscale) acmeTLSSettings(ctx context.Context) (*tlsBundle, error) {
 
 	switch acmeCfg.ChallengeType {
 	case types.DNS01ChallengeType:
+		resolvers := h.cfg.DNSConfig.Challenge.ResolverAddrs()
 		issuer.DNS01Solver = dns01Solver{
 			DNS01Solver: &certmagic.DNS01Solver{
-				DNSProvider: h.cfg.DNSChallenge.Provider,
+				DNSProvider: h.cfg.DNSProvider(),
 				TTL:         dns.ChallengeTTL,
-				Resolvers:   h.cfg.DNSChallenge.Resolvers,
+				Resolvers:   resolvers,
 				Logger:      logger,
 			},
-			wait: dns.AwaitTXT(h.cfg.DNSChallenge.Resolvers, h.cfg.DNSChallenge.PropagationTimeout),
+			wait: dns.AwaitTXT(resolvers, h.cfg.DNSConfig.Challenge.PropagationTimeout),
 		}
 
 	case types.TLSALPN01ChallengeType:
 		// Validated on the main listener, which must be reachable on port 443.
 		issuer.DisableHTTPChallenge = true
-		issuer.ListenHost, _, _ = net.SplitHostPort(h.cfg.Addr)
+		issuer.ListenHost, _, _ = net.SplitHostPort(string(h.cfg.Addr))
 
-		issuer.AltTLSALPNPort, err = types.PortFromAddr(h.cfg.Addr)
+		issuer.AltTLSALPNPort, err = types.PortFromAddr(string(h.cfg.Addr))
 		if err != nil {
 			return nil, fmt.Errorf("parsing listen_addr: %w", err)
 		}
@@ -1131,14 +1190,14 @@ func (h *Headscale) acmeTLSSettings(ctx context.Context) (*tlsBundle, error) {
 	case types.HTTP01ChallengeType:
 		// TLS-ALPN-01 stays on, as with autocert: setups that only open
 		// port 443 have always been validated that way.
-		issuer.AltTLSALPNPort, err = types.PortFromAddr(h.cfg.Addr)
+		issuer.AltTLSALPNPort, err = types.PortFromAddr(string(h.cfg.Addr))
 		if err != nil {
 			return nil, fmt.Errorf("parsing listen_addr: %w", err)
 		}
 
-		issuer.ListenHost, _, _ = net.SplitHostPort(acmeCfg.HTTPListen)
+		issuer.ListenHost, _, _ = net.SplitHostPort(string(acmeCfg.HTTPListen))
 
-		issuer.AltHTTPPort, err = types.PortFromAddr(acmeCfg.HTTPListen)
+		issuer.AltHTTPPort, err = types.PortFromAddr(string(acmeCfg.HTTPListen))
 		if err != nil {
 			return nil, fmt.Errorf("parsing tls.acme.http_listen: %w", err)
 		}
@@ -1154,7 +1213,7 @@ func (h *Headscale) acmeTLSSettings(ctx context.Context) (*tlsBundle, error) {
 		Logger:           logger,
 	})
 	magic = certmagic.New(cache, certmagic.Config{
-		Storage: &certmagic.FileStorage{Path: acmeCfg.CacheDir},
+		Storage: &certmagic.FileStorage{Path: h.cfg.AbsPath(acmeCfg.CacheDir)},
 		Logger:  logger,
 	})
 
@@ -1175,19 +1234,19 @@ func (h *Headscale) acmeTLSSettings(ctx context.Context) (*tlsBundle, error) {
 
 	if acmeCfg.ChallengeType == types.HTTP01ChallengeType {
 		bundle.ACMEServer = &http.Server{
-			Addr:        acmeCfg.HTTPListen,
+			Addr:        string(acmeCfg.HTTPListen),
 			Handler:     acmeIssuer.HTTPChallengeHandler(http.HandlerFunc(h.redirect)),
 			ReadTimeout: types.HTTPTimeout,
 		}
 
-		bundle.ACMEListener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", acmeCfg.HTTPListen)
+		bundle.ACMEListener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", string(acmeCfg.HTTPListen))
 		if err != nil {
 			cache.Stop()
 
 			return nil, &types.ListenerBindError{
 				Listener: "ACME HTTP-01 challenge",
 				YAMLKey:  "tls.acme.http_listen",
-				Addr:     acmeCfg.HTTPListen,
+				Addr:     string(acmeCfg.HTTPListen),
 				Err:      err,
 			}
 		}
@@ -1227,11 +1286,13 @@ func (h *Headscale) getTLSSettings(ctx context.Context) (*tlsBundle, error) {
 		return &tlsBundle{}, nil
 	}
 
+	certPath, keyPath := h.cfg.AbsPath(h.cfg.TLS.CertPath), h.cfg.AbsPath(h.cfg.TLS.KeyPath)
+
 	load := func() (*tls.Certificate, error) {
-		cert, err := tls.LoadX509KeyPair(h.cfg.TLS.CertPath, h.cfg.TLS.KeyPath)
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
 			return nil, fmt.Errorf("loading TLS keypair (tls.cert_path=%q, tls.key_path=%q): %w",
-				h.cfg.TLS.CertPath, h.cfg.TLS.KeyPath, err)
+				certPath, keyPath, err)
 		}
 
 		return &cert, nil
@@ -1265,14 +1326,14 @@ func (h *Headscale) getTLSSettings(ctx context.Context) (*tlsBundle, error) {
 		now, leaf := time.Now(), cert.Leaf
 		if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 			return fmt.Errorf("%w (tls.cert_path=%q): valid from %s until %s",
-				errTLSCertificateNotValidNow, h.cfg.TLS.CertPath,
+				errTLSCertificateNotValidNow, certPath,
 				leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))
 		}
 
 		current.Store(cert)
 
 		log.Info().
-			Str("cert_path", h.cfg.TLS.CertPath).
+			Str("cert_path", certPath).
 			Str("not_after", leaf.NotAfter.Format(time.RFC3339)).
 			Msg("TLS certificate reloaded")
 
@@ -1320,7 +1381,7 @@ func readOrCreatePrivateKey(path string) (*key.MachinePrivate, error) {
 		return nil, fmt.Errorf("ensuring private key directory: %w", err)
 	}
 
-	privateKey, err := os.ReadFile(path)
+	machineKey, err := config.ReadPrivateKey(path)
 	if errors.Is(err, os.ErrNotExist) {
 		log.Info().Str("path", path).Msg("no private key file at path, creating...")
 
@@ -1344,18 +1405,9 @@ func readOrCreatePrivateKey(path string) (*key.MachinePrivate, error) {
 		}
 
 		return &machineKey, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("reading private key file: %w", err)
 	}
 
-	trimmedPrivateKey := strings.TrimSpace(string(privateKey))
-
-	var machineKey key.MachinePrivate
-	if err = machineKey.UnmarshalText([]byte(trimmedPrivateKey)); err != nil { //nolint:noinlineerr
-		return nil, fmt.Errorf("parsing private key: %w", err)
-	}
-
-	return &machineKey, nil
+	return machineKey, err
 }
 
 // Change is used to send changes to nodes.

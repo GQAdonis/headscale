@@ -215,7 +215,7 @@ func TestGenerateSecret(t *testing.T) {
 }
 
 func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient(
@@ -255,7 +255,7 @@ func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
 // authenticates under the tskey-client- alias, and that only a leading prefix
 // is recognised.
 func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient(
@@ -300,7 +300,7 @@ func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
 }
 
 func TestOAuthClientRevoke(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
@@ -312,14 +312,39 @@ func TestOAuthClientRevoke(t *testing.T) {
 
 	require.NoError(t, db.RevokeOAuthClient(client.ClientID))
 
-	// The client no longer authenticates and a repeated revoke is a clean 404.
+	// The client no longer authenticates and its tokens are gone, but it stays
+	// readable as revoked, and a repeated revoke keeps the first time, as on
+	// Tailscale (probe-G H6-H8).
 	_, err = db.AuthenticateOAuthClient(secret)
+	require.ErrorIs(t, err, ErrOAuthClientRevoked)
+
+	var tokens int64
+	require.NoError(t, db.DB.Model(&types.Credential{}).
+		Where("kind = ? AND client_id = ?", types.CredentialOAuthToken, client.ClientID).Count(&tokens).Error)
+	assert.Zero(t, tokens)
+
+	revoked, err := db.GetOAuthClientByClientID(client.ClientID)
+	require.NoError(t, err)
+	require.NotNil(t, revoked.Revoked)
+
+	require.NoError(t, db.RevokeOAuthClient(client.ClientID))
+	again, err := db.GetOAuthClientByClientID(client.ClientID)
+	require.NoError(t, err)
+	assert.Equal(t, revoked.Revoked, again.Revoked)
+
+	require.ErrorIs(t, db.RevokeOAuthClient("unknown"), ErrOAuthClientNotFound)
+
+	// The collector removes it once the retention window has passed.
+	n, err := db.DestroyRevokedOAuthClientsBefore(revoked.Revoked.Add(time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+
+	_, err = db.GetOAuthClientByClientID(client.ClientID)
 	require.Error(t, err)
-	require.ErrorIs(t, db.RevokeOAuthClient(client.ClientID), ErrOAuthClientNotFound)
 }
 
 func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
@@ -340,6 +365,12 @@ func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
 	assert.Equal(t, client.ClientID, got.ClientID)
 	assert.Equal(t, []string{"auth_keys"}, got.Scopes)
 	assert.Equal(t, []string{"tag:ci"}, got.Tags)
+
+	// The prefix must start the token, not merely appear in it.
+	for _, s := range []string{"x" + tokenStr, " " + tokenStr} {
+		_, err = db.AuthenticateAccessToken(s)
+		require.ErrorIs(t, err, ErrAccessTokenFailedToParse, "%q", s)
+	}
 
 	// An expired token is rejected even though the row still exists.
 	past := time.Now().Add(-time.Hour)
@@ -377,7 +408,7 @@ func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
 // longer exists (orphaned by a delete/revoke race) is rejected, even though the
 // token row itself is valid and unexpired.
 func TestAccessTokenRejectedWhenClientGone(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
@@ -432,7 +463,7 @@ func TestOAuthClientCreateRejectsUnknownScopes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			_, client, err := db.CreateOAuthClient(tt.scopes, []string{"tag:ci"}, "", nil)
@@ -456,7 +487,7 @@ func TestOAuthClientCreateRejectsUnknownScopes(t *testing.T) {
 // TestOAuthClientCreateReportsEveryUnknownScope asserts validation does not stop
 // at the first bad scope, so a caller can fix them all in one pass.
 func TestOAuthClientCreateReportsEveryUnknownScope(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, _, err = db.CreateOAuthClient(
@@ -512,7 +543,7 @@ func TestMintAccessTokenKeepsNewestPerClient(t *testing.T) {
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
-		db, err := newSQLiteTestDB()
+		db, err := newSQLiteTestDB(t)
 		require.NoError(t, err)
 
 		test(t, db)

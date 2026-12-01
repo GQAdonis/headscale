@@ -3,7 +3,6 @@ package mapper
 import (
 	"cmp"
 	"errors"
-	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -210,7 +209,7 @@ func (b *MapResponseBuilder) WithUserProfiles(peers views.Slice[types.NodeView])
 	b.resp.UserProfiles = generateUserProfiles(node, peers)
 
 	if node.IsTagged() {
-		fqdn, err := node.GetFQDN(b.mapper.cfg.BaseDomain)
+		fqdn, err := node.GetFQDN(b.mapper.cfg.DNSConfig.BaseDomain)
 		if err != nil {
 			b.addError(err)
 			return b
@@ -319,7 +318,7 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 		// in the viewer's netmap. The CapMap merge into tn.CapMap is
 		// overwritten by the PeerCapMap call below; only the address
 		// filtering side-effect inside TailNode survives.
-		tn, err := peer.TailNode(b.capVer, func(_ types.NodeID) []netip.Prefix {
+		tn, err := peer.TailNode(peer.CapVer(), func(_ types.NodeID) []netip.Prefix {
 			return b.mapper.state.RoutesForPeer(node, peer, matchers)
 		}, b.mapper.cfg, peerCapMaps[peer.ID()])
 		if err != nil {
@@ -328,9 +327,9 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 			// every node that can see it. Drop the offending peer, log it
 			// with the identity an operator needs to fix it, and keep
 			// building from the remaining valid peers.
-			fix := fmt.Sprintf("headscale nodes rename %d <name>", peer.ID())
+			fix := types.RenameNodeCommand(peer.ID())
 			if errors.Is(err, types.ErrExpiryOutOfRange) {
-				fix = fmt.Sprintf("headscale nodes expire --identifier %d", peer.ID())
+				fix = types.ExpireNodeCommand(peer.ID())
 			}
 
 			log.Warn().Caller().
