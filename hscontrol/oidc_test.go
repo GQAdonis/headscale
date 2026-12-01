@@ -896,8 +896,8 @@ func TestOIDCPendingCallbackCookieBinding(t *testing.T) {
 }
 
 func TestOIDCPendingCallbackPKCEFlow(t *testing.T) {
-	for _, method := range []string{"", types.PKCEMethodPlain, types.PKCEMethodS256} {
-		t.Run("method="+method, func(t *testing.T) {
+	for _, method := range []types.PKCEMethod{"", types.PKCEMethodPlain, types.PKCEMethodS256} {
+		t.Run("method="+string(method), func(t *testing.T) {
 			b := newOIDCBrowser(t)
 			a, ok := b.app.authProvider.(*AuthProviderOIDC)
 			require.True(t, ok)
@@ -962,13 +962,13 @@ func TestOIDCPendingCallbackPreservesSSHVerdict(t *testing.T) {
 	require.Equal(t, http.StatusOK, confirmed.StatusCode)
 	assert.Contains(t, string(confirmedBody), "You may return to your terminal.")
 
-	cached, ok := b.app.state.GetAuthCacheEntry(authID)
+	cached, ok := b.app.state.GetAuthCacheEntryForFollowup(authID)
 	require.True(t, ok, "completing OIDC must preserve the SSH verdict for its polling client")
 	assert.Same(t, authReq, cached)
 
 	select {
-	case verdict := <-cached.WaitForAuth():
-		assert.True(t, verdict.Accept())
+	case <-cached.WaitForAuth():
+		assert.True(t, cached.Verdict().Accept())
 	default:
 		t.Fatal("successful SSH authentication must make its verdict available")
 	}
@@ -1103,11 +1103,11 @@ func newOIDCBrowserWithPrefix(t *testing.T, prefix string) *oidcBrowser {
 		app,
 		publicURL,
 		&types.OIDCConfig{
-			Issuer:       idp.Issuer(),
-			ClientID:     idp.ClientID,
-			ClientSecret: idp.ClientSecret,
-			Scope:        []string{"openid", "profile", "email"},
+			Issuer:   types.HTTPURL(idp.Issuer()),
+			ClientID: idp.ClientID,
+			Scope:    []string{"openid", "profile", "email"},
 		},
+		idp.ClientSecret,
 	)
 	require.NoError(t, err)
 	t.Cleanup(provider.authCache.Close)
@@ -1512,6 +1512,52 @@ func TestOIDCLoginClearsUnverifiedEmail(t *testing.T) {
 	assert.Empty(t, stored.Email)
 }
 
+// Clients of a new OIDC user often log in at once; every callback must land
+// on the one user instead of failing on the unique provider identifier.
+func TestOIDCConcurrentFirstLoginCreatesOneUser(t *testing.T) {
+	app := createTestApp(t)
+	provider := &AuthProviderOIDC{h: app, cfg: &types.OIDCConfig{}}
+	claims := types.OIDCClaims{Iss: "https://idp.example.com", Sub: "racer", Username: "racer"}
+
+	const logins = 8
+
+	var (
+		start sync.WaitGroup
+		done  sync.WaitGroup
+		ids   [logins]uint
+		errs  [logins]error
+	)
+
+	start.Add(1)
+
+	for i := range logins {
+		done.Go(func() {
+			start.Wait()
+
+			c := claims
+
+			user, _, err := provider.createOrUpdateUserFromClaim(&c)
+			if user != nil {
+				ids[i] = user.ID
+			}
+
+			errs[i] = err
+		})
+	}
+
+	start.Done()
+	done.Wait()
+
+	for i := range logins {
+		require.NoError(t, errs[i], "login %d", i)
+		assert.Equal(t, ids[0], ids[i], "login %d", i)
+	}
+
+	users, err := app.state.ListAllUsers()
+	require.NoError(t, err)
+	assert.Len(t, users, 1)
+}
+
 func TestOIDCCallbackDispatchesUserIdentityChange(t *testing.T) {
 	b := newOIDCBrowser(t)
 	provider, ok := b.app.authProvider.(*AuthProviderOIDC)
@@ -1674,8 +1720,8 @@ func TestSSHCheckNeedsConfirmation(t *testing.T) {
 			require.Contains(t, string(confirmedBody), "SSH session authorized")
 
 			select {
-			case verdict := <-auth.WaitForAuth():
-				require.True(t, verdict.Accept())
+			case <-auth.WaitForAuth():
+				require.True(t, auth.Verdict().Accept())
 			default:
 				t.Fatal("confirmation must approve the SSH check")
 			}

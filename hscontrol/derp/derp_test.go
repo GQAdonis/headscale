@@ -1,6 +1,7 @@
 package derp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
 )
@@ -250,14 +253,10 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			viper.Set("dns.base_domain", tt.baseDomain)
-
-			defer viper.Reset()
-
 			resetDerpRandomForTesting()
 
 			testMap := tt.derpMap.View().AsStruct()
-			shuffleDERPMap(testMap)
+			shuffleDERPMap(testMap, tt.baseDomain)
 
 			if diff := cmp.Diff(tt.expected, testMap); diff != "" {
 				t.Errorf("Shuffled DERP map doesn't match expected (-expected +actual):\n%s", diff)
@@ -269,10 +268,6 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 // TestGetDERPMapKeepsOrderAcrossRefreshes: clients close their home relay when
 // its node order changes, so a refresh of the same input must keep the order.
 func TestGetDERPMapKeepsOrderAcrossRefreshes(t *testing.T) {
-	viper.Set("dns.base_domain", "stable.example.com")
-
-	defer viper.Reset()
-
 	resetDerpRandomForTesting()
 
 	source := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{}}
@@ -286,11 +281,11 @@ func TestGetDERPMapKeepsOrderAcrossRefreshes(t *testing.T) {
 		source.Regions[id+1] = region
 	}
 
-	first, err := GetDERPMap(types.DERPConfig{DERPMap: source})
+	first, err := GetDERPMap(t.Context(), types.DERPConfig{DERPMap: source}, "stable.example.com")
 	require.NoError(t, err)
 
 	for range 5 {
-		next, err := GetDERPMap(types.DERPConfig{DERPMap: source})
+		next, err := GetDERPMap(t.Context(), types.DERPConfig{DERPMap: source}, "stable.example.com")
 		require.NoError(t, err)
 
 		if diff := cmp.Diff(first, next); diff != "" {
@@ -346,13 +341,12 @@ func TestShuffleDERPMapEdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			shuffleDERPMap(tt.derpMap)
+			shuffleDERPMap(tt.derpMap, "")
 		})
 	}
 }
 
 func TestShuffleDERPMapWithoutBaseDomain(t *testing.T) {
-	viper.Reset()
 	resetDerpRandomForTesting()
 
 	derpMap := &tailcfg.DERPMap{
@@ -372,7 +366,7 @@ func TestShuffleDERPMapWithoutBaseDomain(t *testing.T) {
 	}
 
 	original := derpMap.View().AsStruct()
-	shuffleDERPMap(derpMap)
+	shuffleDERPMap(derpMap, "")
 
 	if len(derpMap.Regions) != 1 || len(derpMap.Regions[1].Nodes) != 4 {
 		t.Error("Shuffle corrupted DERP map structure")
@@ -485,6 +479,52 @@ homeparams:
 	require.NoError(t, err)
 }
 
+// TestLoadDERPMapFromPathNeedsARegularFile: a pipe or a directory is refused
+// before it is read, as a pipe's read would hold a refresh, and shutdown with
+// it, past any cancel. A link to a regular file still loads: operators link
+// their config files.
+func TestLoadDERPMapFromPathNeedsARegularFile(t *testing.T) {
+	dir := t.TempDir()
+
+	file := filepath.Join(dir, "derp.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"Regions": {"1": {"RegionID": 1, "Nodes": [{"Name": "1a", "RegionID": 1}]}}}`), 0o600))
+
+	link := filepath.Join(dir, "link.json")
+	require.NoError(t, os.Symlink(file, link))
+
+	fifo := filepath.Join(dir, "fifo.json")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	sub := filepath.Join(dir, "dir.json")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+
+	// Opening a pipe with no writer must not wait for one.
+	opened := make(chan error, 1)
+
+	go func() {
+		_, err := loadDERPMapFromPath(fifo)
+		opened <- err
+	}()
+
+	select {
+	case err := <-opened:
+		require.ErrorIs(t, err, errDERPMapNotFile)
+	case <-time.After(10 * time.Second):
+		t.Fatal("opening a pipe with no writer blocked")
+	}
+
+	for _, path := range []string{file, link} {
+		_, err := GetDERPMap(t.Context(), types.DERPConfig{Paths: []string{path}}, "")
+		require.NoError(t, err, path)
+	}
+
+	for _, path := range []string{fifo, sub} {
+		_, err := GetDERPMap(t.Context(), types.DERPConfig{Paths: []string{path}}, "")
+		require.ErrorIs(t, err, errDERPMapNotFile, path)
+		require.ErrorContains(t, err, path)
+	}
+}
+
 // TestLoadDERPMapFromURLValidates pins that a fetched map meets the region
 // rules a derp.paths file does.
 func TestLoadDERPMapFromURLValidates(t *testing.T) {
@@ -496,7 +536,7 @@ func TestLoadDERPMapFromURLValidates(t *testing.T) {
 	addr, err := url.Parse(srv.URL)
 	require.NoError(t, err)
 
-	_, err = loadDERPMapFromURL(*addr)
+	_, err = loadDERPMapFromURL(t.Context(), *addr)
 	require.ErrorIs(t, err, ErrRegionIDKey)
 }
 
@@ -531,16 +571,35 @@ regions:
 	brokenPath := filepath.Join(t.TempDir(), "broken.yaml")
 	require.NoError(t, os.WriteFile(brokenPath, []byte("regions: [\n"), 0o600))
 
-	dm, err := GetDERPMap(types.DERPConfig{
-		URLs:  []url.URL{*goodURL, *downURL},
+	dm, err := GetDERPMap(t.Context(), types.DERPConfig{
+		URLs:  []types.HTTPURL{types.HTTPURL(goodURL.String()), types.HTTPURL(downURL.String())},
 		Paths: []string{goodPath, brokenPath, filepath.Join(t.TempDir(), "missing.yaml")},
-	})
+	}, "")
 	require.ErrorIs(t, err, errDERPMapStatus)
 	require.ErrorContains(t, err, down.URL)
 	require.ErrorContains(t, err, brokenPath)
 	require.ErrorContains(t, err, "missing.yaml")
 	require.Contains(t, dm.Regions, tailcfg.DERPRegionID(1))
 	require.Contains(t, dm.Regions, tailcfg.DERPRegionID(2))
+}
+
+// TestGetDERPMapURLParseError: url.Parse errors quote the URL or parts of
+// it, credentials included, so the error names only the setting.
+func TestGetDERPMapURLParseError(t *testing.T) {
+	const marker = "derp-parse-password-marker" //nolint:gosec // test marker, not a real credential
+
+	for _, u := range []string{
+		"https://alice:" + marker + "@derp.example/%zz",
+		"https://alice:" + marker + "?@derp.example/map",
+		"https://alice:" + marker + "#@derp.example/map",
+		"https://alice:" + marker,
+	} {
+		t.Run(u, func(t *testing.T) {
+			_, err := GetDERPMap(t.Context(), types.DERPConfig{URLs: []types.HTTPURL{types.HTTPURL(u)}}, "")
+			require.EqualError(t, err, "derp.urls[0]: invalid URL syntax")
+			require.NotContains(t, err.Error(), marker)
+		})
+	}
 }
 
 // TestLoadDERPMapFromURLRejectsHTTPError: an error page that happens to be
@@ -555,6 +614,35 @@ func TestLoadDERPMapFromURLRejectsHTTPError(t *testing.T) {
 	addr, err := url.Parse(srv.URL)
 	require.NoError(t, err)
 
-	_, err = loadDERPMapFromURL(*addr)
+	_, err = loadDERPMapFromURL(t.Context(), *addr)
 	require.ErrorIs(t, err, errDERPMapStatus)
+}
+
+// TestGetDERPMapStopsWhenCancelled: a cancelled ctx ends the request in
+// flight and skips the sources after it, so a refresh that shutdown waits
+// for ends at once rather than after each source's timeout.
+func TestGetDERPMapStopsWhenCancelled(t *testing.T) {
+	held := make(chan struct{})
+
+	first := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(held)
+		<-r.Context().Done()
+	}))
+	defer first.Close()
+
+	var requested atomic.Int32
+
+	second := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requested.Add(1) }))
+	defer second.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	go func() {
+		<-held
+		cancel()
+	}()
+
+	_, err := GetDERPMap(ctx, types.DERPConfig{URLs: []types.HTTPURL{types.HTTPURL(first.URL), types.HTTPURL(second.URL)}}, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, requested.Load(), "a source after the cancel was read")
 }

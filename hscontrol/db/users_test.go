@@ -12,7 +12,7 @@ import (
 )
 
 func TestDestroyUserKeepsTaggedNodeEphemeral(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("tagged-ephemeral-user")
@@ -46,7 +46,7 @@ func TestDestroyUserKeepsTaggedNodeEphemeral(t *testing.T) {
 }
 
 func TestCreateAndDestroyUser(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("test")
@@ -268,7 +268,7 @@ func TestDestroyUserErrors(t *testing.T) {
 	// server can be started.
 	for _, tt := range tests {
 		t.Run(tt.name+"-sqlite", func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			tt.test(t, db)
@@ -306,7 +306,7 @@ func TestGetUserErrorPropagation(t *testing.T) {
 	for _, lookup := range lookups {
 		for _, tt := range tests {
 			t.Run(lookup.name+"/"+tt.name, func(t *testing.T) {
-				db, err := newSQLiteTestDB()
+				db, err := newSQLiteTestDB(t)
 				require.NoError(t, err)
 
 				if tt.closeDB {
@@ -328,6 +328,41 @@ func TestGetUserErrorPropagation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDuplicateUserNameIsTyped pins the root cause: a unique-index violation
+// must reach callers as a typed error on every backend, not as driver text.
+func TestDuplicateUserNameIsTyped(t *testing.T) {
+	backends := map[string]func(t *testing.T) *HSDatabase{
+		"sqlite": func(t *testing.T) *HSDatabase {
+			t.Helper()
+
+			db, err := newSQLiteTestDB(t)
+			require.NoError(t, err)
+
+			return db
+		},
+		"postgres": newPostgresTestDB,
+	}
+
+	for name, open := range backends {
+		t.Run(name+"/create", func(t *testing.T) {
+			db := open(t)
+			db.CreateUserForTest("dup")
+
+			_, err := db.CreateUser(types.User{Name: "dup"})
+			require.ErrorIs(t, err, gorm.ErrDuplicatedKey)
+		})
+
+		t.Run(name+"/rename", func(t *testing.T) {
+			db := open(t)
+			db.CreateUserForTest("dup")
+			other := db.CreateUserForTest("other")
+
+			err := db.RenameUser(types.UserID(other.ID), "dup")
+			require.ErrorIs(t, err, gorm.ErrDuplicatedKey)
+		})
 	}
 }
 
@@ -381,15 +416,14 @@ func TestRenameUser(t *testing.T) {
 				assert.Equal(t, "test2", userTest2.Name)
 
 				err := db.RenameUser(types.UserID(userTest2.ID), "test")
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "UNIQUE constraint failed")
+				require.ErrorIs(t, err, gorm.ErrDuplicatedKey)
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			tt.test(t, db)

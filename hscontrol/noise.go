@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/metrics"
 	"github.com/juanfont/headscale/hscontrol/capver"
 	"github.com/juanfont/headscale/hscontrol/dns"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
@@ -344,7 +345,7 @@ func (ns *noiseServer) C2NResponseHandler(
 
 	nv, ok := ns.headscale.state.GetNodeByID(nodeID)
 	if !ok {
-		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore))
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", nil))
 		return
 	}
 
@@ -696,7 +697,7 @@ func (ns *noiseServer) sshActionFollowUp(
 		)
 	}
 
-	auth, ok := ns.headscale.state.GetAuthCacheEntry(authID)
+	auth, ok := ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	if !ok {
 		return sessionGone("SSH check auth session missing; re-delegating")
 	}
@@ -731,11 +732,6 @@ func (ns *noiseServer) sshActionFollowUp(
 
 	superseded := auth.Park()
 
-	var (
-		verdict   types.AuthVerdict
-		verdictOK bool
-	)
-
 	select {
 	case <-ctx.Done():
 		// The client disconnected (or its request timed out) before the
@@ -752,15 +748,15 @@ func (ns *noiseServer) sshActionFollowUp(
 		// The newer request collects the verdict; this one re-delegates, as
 		// it would on a consumed verdict, without waiting for it.
 		return sessionGone("SSH check follow-up superseded; re-delegating")
-	case verdict, verdictOK = <-auth.WaitForAuth():
+	case <-auth.WaitForAuth():
 	}
 
-	ns.headscale.state.DeleteAuthCacheEntry(authID)
-
-	// FinishAuth buffers one verdict, then closes the channel. A closed
-	// receive yields the zero verdict, which Accept() reports as success,
-	// so a replayed follow-up would be approved even after a Reject.
-	if !verdictOK {
+	// A check vouches for one connection: only the follow-up that retires the
+	// session acts on its verdict, so a replay re-decides. Expiry retires the
+	// session itself and is refused to whoever waited.
+	verdict := auth.Verdict()
+	if !ns.headscale.state.DeleteAuthCacheEntry(authID) &&
+		!errors.Is(verdict.Err, state.ErrRegistrationExpired) {
 		return sessionGone("SSH check verdict already consumed; re-delegating")
 	}
 
@@ -818,35 +814,12 @@ func (ns *noiseServer) PollNetMapHandler(
 
 	nv, err := ns.getAndValidateNode(mapRequest)
 	if err != nil {
-		// The node is gone, but the client does not know that. Tailscale
-		// clients treat every non-200 on the map path the same way and retry
-		// forever with loggedIn still set; only a self node whose KeyExpiry is
-		// in the past drives them to NeedsLogin. There is no MapResponse field
-		// that says "deleted", so reuse the expiry signal headscale already
-		// sends for expired nodes.
-		// See: https://github.com/juanfont/headscale/issues/3410
-		if errors.Is(err, errNodeNotInStore) && mapRequest.Stream {
-			expired := &tailcfg.MapResponse{
-				Node: &tailcfg.Node{
-					Key: mapRequest.NodeKey,
-					// Zero means that the key does not expire. Use a fixed,
-					// ancient non-zero value so this remains expired even when
-					// the client's clock is substantially behind the server.
-					KeyExpiry: time.Unix(1, 0).UTC(),
-					Expired:   true,
-				},
-				// This frame opens the stream in place of the initial map.
-				Debug: ns.headscale.cfg.TailcfgDebug(),
-			}
-
-			err = writeMapResponse(writer, mapRequest.Compress, true, expired)
-			if err != nil {
-				log.Error().Caller().Err(err).Msg("noise map handler: failed to write expired response for deleted node")
-			}
-
-			return
-		}
-
+		// A deleted node gets a bare 404, as Tailscale's control server sends;
+		// clients since 1.106 read it as removal and go to NeedsLogin. Do not
+		// answer with a netmap: clients reset their map backoff on every netmap,
+		// so one followed by the end of the stream is retried within
+		// milliseconds, forever.
+		// See: https://github.com/juanfont/headscale/issues/3688
 		httpError(writer, err)
 
 		return
@@ -932,7 +905,7 @@ func (ns *noiseServer) SetDNSHandler(writer http.ResponseWriter, req *http.Reque
 
 	nv, ok := ns.headscale.state.GetNodeByNodeKey(setDNS.NodeKey)
 	if !ok {
-		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore))
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", nil))
 
 		return
 	}
@@ -1083,6 +1056,16 @@ func (ns *noiseServer) RegistrationHandler(
 
 		resp, err := ns.headscale.handleRegister(req.Context(), registerRequest, ns.machineKey)
 		if err != nil {
+			// The client only retries, so this is the operator's one sign of a refused node.
+			e := log.Warn().Err(err).
+				Str(zf.MachineKey, ns.machineKey.ShortString()).
+				Str(zf.NodeKey, registerRequest.NodeKey.ShortString())
+			if registerRequest.Hostinfo != nil {
+				e = e.Str(zf.Hostname, registerRequest.Hostinfo.Hostname)
+			}
+
+			e.Msg("registration refused")
+
 			if httpErr, ok := errors.AsType[HTTPError](err); ok {
 				// Keep permanent errors in HTTP 200 so controlclient surfaces RegisterResponse.Error.
 				if httpErr.Code == http.StatusServiceUnavailable {
@@ -1117,17 +1100,14 @@ func (ns *noiseServer) RegistrationHandler(
 	}
 }
 
-// errNodeNotInStore distinguishes an unknown NodeKey from a NodeKey presented
-// by the wrong machine key. Both are answered with 404, but only the former
-// means the node is gone and its client should re-authenticate.
-var errNodeNotInStore = errors.New("node not found")
-
 // getAndValidateNode retrieves the node from the in-memory NodeStore using the
 // NodeKey and validates that it matches the MachineKey from the Noise session.
+// Its 404s end a client's session: clients read a map 404 as removal from the
+// tailnet, so a node that still exists must never be answered with one.
 func (ns *noiseServer) getAndValidateNode(mapRequest tailcfg.MapRequest) (types.NodeView, error) {
 	nv, ok := ns.headscale.state.GetNodeByNodeKey(mapRequest.NodeKey)
 	if !ok {
-		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore)
+		return types.NodeView{}, NewHTTPError(http.StatusNotFound, "node not found", nil)
 	}
 
 	// Validate that the MachineKey in the Noise session matches the one associated with the NodeKey.
