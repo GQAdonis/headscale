@@ -36,6 +36,7 @@ type tenant struct {
 	apiKeys     map[string]bool
 	users       []user
 	preAuthKeys []preAuthKey
+	nodes       []node
 	nextID      int
 
 	// databaseDown makes /health answer 500 and every authenticated call
@@ -48,7 +49,8 @@ type tenant struct {
 	// channel is closed by SetHangExpire(false).
 	hangExpire chan struct{}
 
-	calls Calls
+	calls      Calls
+	adminCalls AdminCalls
 }
 
 type user struct {
@@ -338,16 +340,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "POST /api/v1/apikey/expire":
 		s.expireAPIKey(w, r, t)
 	default:
-		problem(w, http.StatusNotFound)
+		if !s.serveAdmin(w, r, t, path) {
+			problem(w, http.StatusNotFound)
+		}
 	}
 }
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, t *tenant) {
 	name := r.URL.Query().Get("name")
+	id := r.URL.Query().Get("id")
 	out := []user{}
 
 	for _, u := range t.users {
-		if name == "" || u.Name == name {
+		if (name == "" || u.Name == name) && (id == "" || u.ID == id) {
 			out = append(out, u)
 		}
 	}
