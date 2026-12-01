@@ -17,6 +17,7 @@ headscale itself is unmodified for this purpose; each tenant runs a headscale im
 
 | Page                                  | Read it to                                                                          |
 | ------------------------------------- | ----------------------------------------------------------------------------------- |
+| [User manual](manual.md)              | Learn why it exists and connect devices and endpoints across tenants, start to end  |
 | [Install](install.md)                 | Meet the prerequisites, build the images and apply the manifests                    |
 | [Tenants](tenants.md)                 | Create, suspend, upgrade and delete a tenant, read its status, fetch its keys and join a client |
 | [Shared DERP](derp.md)                | Understand the shared relay, its admission checks and its revocation bound          |
