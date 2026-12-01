@@ -6,38 +6,38 @@ they work in any client that reads `SKILL.md`, and they are packaged as plugins 
 
 ## What is here
 
-| Plugin              | For                                         | Contents                                   |
-| ------------------- | ------------------------------------------- | ------------------------------------------ |
-| `headscale-admin`   | Any headscale server, old or new            | 11 skills, 4 commands                      |
-| `headscale-tenancy` | The multi-tenant control plane on Kubernetes | 6 skills, 4 commands                       |
-| `headscale-mcp`     | Clients that use MCP tools                  | Registers the `headscale-mcp` server       |
+| Plugin              | For                                          | Contents                             |
+| ------------------- | -------------------------------------------- | ------------------------------------ |
+| `headscale-admin`   | Any headscale server, old or new             | 11 skills, 4 commands                |
+| `headscale-tenancy` | The multi-tenant control plane on Kubernetes | 6 skills, 4 commands                 |
+| `headscale-mcp`     | Clients that use MCP tools                   | Registers the `headscale-mcp` server |
 
 **`headscale-admin`**
 
-| Skill                     | Use it to                                                                    |
-| ------------------------- | ---------------------------------------------------------------------------- |
-| `headscale-connect`       | Pick the access path, detect the version, load credentials safely            |
-| `headscale-users`         | Create, list, rename and delete users                                        |
-| `headscale-nodes`         | List, register, rename, tag, expire and delete devices                       |
-| `headscale-keys`          | Mint and revoke pre-auth keys, API keys and OAuth clients                    |
-| `headscale-policy`        | Read, validate and change the access policy                                  |
-| `headscale-routes`        | Set up subnet routers and exit nodes                                         |
-| `headscale-dns`           | Configure MagicDNS, split DNS and extra records                              |
-| `headscale-derp`          | Configure and debug relays                                                   |
-| `headscale-server`        | Configure, back up and upgrade the server; OIDC and TLS                      |
-| `headscale-clients`       | Join devices on every platform and fix client problems                       |
-| `headscale-tailscale-api` | Use the Tailscale-compatible v2 API and the Terraform provider               |
+| Skill                     | Use it to                                                         |
+| ------------------------- | ----------------------------------------------------------------- |
+| `headscale-connect`       | Pick the access path, detect the version, load credentials safely |
+| `headscale-users`         | Create, list, rename and delete users                             |
+| `headscale-nodes`         | List, register, rename, tag, expire and delete devices            |
+| `headscale-keys`          | Mint and revoke pre-auth keys, API keys and OAuth clients         |
+| `headscale-policy`        | Read, validate and change the access policy                       |
+| `headscale-routes`        | Set up subnet routers and exit nodes                              |
+| `headscale-dns`           | Configure MagicDNS, split DNS and extra records                   |
+| `headscale-derp`          | Configure and debug relays                                        |
+| `headscale-server`        | Configure, back up and upgrade the server; OIDC and TLS           |
+| `headscale-clients`       | Join devices on every platform and fix client problems            |
+| `headscale-tailscale-api` | Use the Tailscale-compatible v2 API and the Terraform provider    |
 
 **`headscale-tenancy`**
 
-| Skill                  | Use it to                                                       |
-| ---------------------- | --------------------------------------------------------------- |
-| `tenant-create`        | Create a tenant and confirm it is reachable                     |
-| `tenant-lifecycle`     | Suspend, resume, upgrade and delete tenants                     |
-| `tenant-access`        | Get keys for a tenant, join devices, administer it              |
-| `tenancy-install`      | Install, deploy and configure the control plane                 |
-| `tenancy-relay`        | Operate the shared relay                                        |
-| `tenancy-troubleshoot` | Diagnose a tenant or a device that is not working               |
+| Skill                  | Use it to                                          |
+| ---------------------- | -------------------------------------------------- |
+| `tenant-create`        | Create a tenant and confirm it is reachable        |
+| `tenant-lifecycle`     | Suspend, resume, upgrade and delete tenants        |
+| `tenant-access`        | Get keys for a tenant, join devices, administer it |
+| `tenancy-install`      | Install, deploy and configure the control plane    |
+| `tenancy-relay`        | Operate the shared relay                           |
+| `tenancy-troubleshoot` | Diagnose a tenant or a device that is not working  |
 
 **Commands:** `hs-doctor`, `hs-nodes`, `hs-mint-key`, `hs-join`, `tenant-new`, `tenant-status`, `tenant-suspend`,
 `tenant-delete`.
@@ -87,25 +87,27 @@ own development.
 
 The skills work with their bundled scripts alone. The MCP server adds typed tools for the same operations.
 
-1. Get the binary: download `headscale-mcp-<os>-<arch>` from the repository's releases (tags named `mcp-v*`), check it
-   with `gh attestation verify <file> --repo GQAdonis/headscale`, rename it to `headscale-mcp` and put it on `PATH`. Or
-   build it from a checkout: `go build -o headscale-mcp ./cmd/headscale-mcp` in `controlplane/`.
+1. Get the binary. No release has been published yet, so build it from a checkout:
+   `go build -o headscale-mcp ./cmd/headscale-mcp` in `controlplane/`, then put it on `PATH`. Once a release tagged
+   `mcp-v*` exists, you can instead download `headscale-mcp-<os>-<arch>` from it, check it with
+   `gh attestation verify <file> --repo GQAdonis/headscale`, and rename it to `headscale-mcp`.
 2. Register it:
    - Claude Code: `claude plugin install headscale-mcp@headscale`
    - Codex: install the `headscale-mcp` plugin from `/plugins`
    - OpenCode: merge the `mcp` block of `opencode/opencode.example.json` into `opencode.json`
 
-It needs headscale 0.30 or later; older servers are covered by the scripts.
+It needs headscale 0.30 or later; older servers are covered by the scripts. It is built against this repository's
+`gen/client/v1`, which tracks upstream's `main`: rebuild it after an upstream sync.
 
-| Flag                            | Default | Effect                                                                                   |
-| ------------------------------- | ------- | ---------------------------------------------------------------------------------------- |
-| `--read-only`                   | off     | Register only tools that change nothing.                                                 |
-| `--allow-privileged-writes`     | off     | Also register `tenant_set_image`, `policy_set`, `node_approve_routes`, `apikey_create` and `oauth_client_create`. Each can hand broad access to whoever controls the agent. |
-| `--allowed-image-repositories`  | empty   | Where `tenant_set_image` may take an image from; empty means the tenant's current repository. |
-| `--base-domain`                 | empty   | Require a tenant's hostname to be exactly `<name>.<domain>`.                             |
-| `--headscale-url`, `--api-key-file` | none | A direct target for a headscale that is not a tenant.                                   |
-| `--insecure-http`               | off     | Allow a non-loopback `http://` direct target.                                            |
-| `--context`, `--kubeconfig`     | current | Which cluster holds the tenants.                                                         |
+| Flag                                | Default | Effect                                                                                                                                                                      |
+| ----------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--read-only`                       | off     | Register only tools that change nothing.                                                                                                                                    |
+| `--allow-privileged-writes`         | off     | Also register `tenant_set_image`, `policy_set`, `node_approve_routes`, `apikey_create` and `oauth_client_create`. Each can hand broad access to whoever controls the agent. |
+| `--allowed-image-repositories`      | empty   | Where `tenant_set_image` may take an image from; empty means the tenant's current repository.                                                                               |
+| `--base-domain`                     | empty   | Require a tenant's hostname to be exactly `<name>.<domain>`.                                                                                                                |
+| `--headscale-url`, `--api-key-file` | none    | A direct target for a headscale that is not a tenant.                                                                                                                       |
+| `--insecure-http`                   | off     | Allow a non-loopback `http://` direct target.                                                                                                                               |
+| `--context`, `--kubeconfig`         | current | Which cluster holds the tenants.                                                                                                                                            |
 
 Add flags to the `args` array of the MCP configuration (`.mcp.json` in the `headscale-mcp` plugin, or your client's
 own MCP settings).

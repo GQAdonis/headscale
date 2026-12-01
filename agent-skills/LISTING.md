@@ -85,9 +85,10 @@ Suggested repository topics: `headscale`, `tailscale`, `agent-skills`, `claude-c
 
 ## Before submitting
 
-- [ ] The branch is merged to `main`; the install commands resolve against the default branch.
+- [x] The branch is merged to `main`; the install commands resolve against the default branch (2026-12-01).
 - [ ] `agent-skills/hack/validate.py` passes.
 - [ ] `claude plugin validate .` passes and both plugins install from a clean machine.
-- [ ] A release tagged `mcp-v0.1.0` exists if the MCP plugin is listed.
+- [ ] A release tagged `mcp-v0.1.0` exists if the MCP plugin is listed. None is published yet; pushing the tag runs
+      `.github/workflows/agent-skills.yml`, which builds and attests the binaries.
 - [ ] One screenshot or short recording per plugin: creating a tenant and joining a device; listing devices and minting
       a key.

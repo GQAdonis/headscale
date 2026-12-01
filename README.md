@@ -14,6 +14,35 @@ development versions:
 - [Documentation for the development version](https://headscale.net/development/),
   which follows the `main` branch and might describe unreleased changes
 
+## About this fork
+
+This repository, `GQAdonis/headscale`, is a fork of
+[juanfont/headscale](https://github.com/juanfont/headscale). It leaves headscale's
+core unchanged and adds, beside it:
+
+| Addition                   | What it does                                                                                                                                                                                                                       | Where                                                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Multi-tenant control plane | A Kubernetes operator that runs one isolated headscale per `Tenant`: its own hostname, database, address range and keys, behind a shared gateway and a shared DERP relay. Tenants can be created, suspended, upgraded and deleted. | `controlplane/`, `deploy/`, [docs/multi-tenancy](docs/multi-tenancy/index.md) ([user manual](docs/multi-tenancy/manual.md)) |
+| AI agent skills            | 17 [Agent Skills](https://agentskills.io) for administering headscale and the control plane, packaged as Claude Code and Codex plugins and installable in OpenCode.                                                                | `agent-skills/`, [docs](docs/ref/integration/agent-skills.md)                                                               |
+| MCP server                 | `headscale-mcp`, typed MCP tools for headscale and for `Tenant` objects. Its most powerful writes are off by default.                                                                                                              | `controlplane/cmd/headscale-mcp/`                                                                                           |
+| Production deploy          | A GitHub Actions workflow that builds the images and deploys the control plane to the `ssr` AKS cluster.                                                                                                                           | `.github/workflows/deploy-ssr.yml`, `deploy/overlays/ssr/`                                                                  |
+
+Install the agent skills:
+
+```sh
+claude plugin marketplace add GQAdonis/headscale    # Claude Code
+codex plugin marketplace add GQAdonis/headscale     # Codex
+```
+
+The fork tracks upstream by merging its `main` (last merged: `93e49a03`,
+2026-11-30). Fork-only workflows are `controlplane.yml`, `deploy-ssr.yml` and
+`agent-skills.yml`; they are kept out of pull requests to upstream. A push to
+`main` that touches `controlplane/`, `deploy/`, `gen/client/v1/` or
+`deploy-ssr.yml` deploys to production and restarts tenants that do not pin
+their own headscale image.
+
+The rest of this README is upstream's.
+
 ## What is Tailscale
 
 Tailscale is [a modern VPN](https://tailscale.com/) built on top of
