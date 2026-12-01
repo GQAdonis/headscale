@@ -3,15 +3,18 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/config"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -24,9 +27,6 @@ import (
 const legacyPlaintextKey = "plaintextlegacykey0000000000000000000000000000"
 
 func TestSQLiteSameQueryInAndOutsideTransaction(t *testing.T) {
-	viper.Reset()
-	t.Cleanup(viper.Reset)
-
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`
 server_url: https://example.com
@@ -41,14 +41,11 @@ database:
   type: sqlite3
   sqlite:
     path: headscale.db
-  gorm:
-    prepare_stmt: true
 `), 0o600))
-	require.NoError(t, types.LoadConfig(configPath, true))
-
-	cfg, err := types.LoadServerConfig()
+	l, err := config.Load(configPath, true, os.Environ())
 	require.NoError(t, err)
-	hsdb, err := NewHeadscaleDatabase(cfg)
+	require.NoError(t, config.Validate(l.Config))
+	hsdb, err := NewHeadscaleDatabase(l.Config)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, hsdb.Close()) })
 
@@ -292,6 +289,12 @@ func TestSQLiteMigrationAndDataValidation(t *testing.T) {
 				assert.False(t, node5.IsTagged(), "node5 (tags='[]') should be untagged")
 				require.NotNil(t, node5.Expiry, "node5 (user-owned) expiry must be preserved")
 				assert.Equal(t, 2099, node5.Expiry.UTC().Year(), "node5 future expiry preserved")
+
+				// 202611171200-node-key-expiry-disabled: the switch is on for
+				// tagged nodes only.
+				for _, n := range nodes {
+					assert.Equal(t, n.IsTagged(), n.KeyExpiryDisabled, "%s key expiry switch", n.Hostname)
+				}
 			},
 		},
 	}
@@ -327,15 +330,10 @@ func createSQLiteFromSQLFile(sqlFilePath, dbPath string) error {
 	return err
 }
 
-// requireConstraintFailed checks if the error is a constraint failure with
-// either SQLite and PostgreSQL error messages.
+// requireConstraintFailed checks that a unique index refused the write.
 func requireConstraintFailed(t *testing.T, err error) {
 	t.Helper()
-	require.Error(t, err)
-
-	if !strings.Contains(err.Error(), "UNIQUE constraint failed:") && !strings.Contains(err.Error(), "violates unique constraint") {
-		require.Failf(t, "expected error to contain a constraint failure, got: %s", err.Error())
-	}
+	require.ErrorIs(t, err, gorm.ErrDuplicatedKey)
 }
 
 func TestConstraints(t *testing.T) {
@@ -434,7 +432,7 @@ func TestConstraints(t *testing.T) {
 			tt.run(t, db.DB.Debug())
 		})
 		t.Run(tt.name+"-sqlite", func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			if err != nil {
 				t.Fatalf("creating database: %s", err)
 			}
@@ -516,36 +514,7 @@ func TestPostgresMigrationAndDataValidation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			u := newPostgresDBForTest(t)
-
-			pgRestorePath, err := exec.LookPath("pg_restore")
-			if err != nil {
-				t.Fatal("pg_restore not found in PATH. Please install it and ensure it is accessible.")
-			}
-
-			// Construct the pg_restore command
-			cmd := exec.CommandContext(context.Background(), pgRestorePath, "--verbose", "--if-exists", "--clean", "--no-owner", "--dbname", u.String(), tt.dbPath)
-
-			// Set the output streams
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-
-			// Execute the command
-			err = cmd.Run()
-			if err != nil {
-				t.Fatalf("failed to restore postgres database: %s", err)
-			}
-
-			if len(tt.preSQL) > 0 {
-				raw, err := sql.Open("pgx", u.String())
-				require.NoError(t, err)
-
-				for _, stmt := range tt.preSQL {
-					_, err := raw.ExecContext(context.Background(), stmt)
-					require.NoError(t, err, stmt)
-				}
-
-				require.NoError(t, raw.Close())
-			}
+			restorePostgresFixture(t, u, tt.dbPath, tt.preSQL...)
 
 			db := newHeadscaleDBFromPostgresURL(t, u)
 
@@ -553,6 +522,37 @@ func TestPostgresMigrationAndDataValidation(t *testing.T) {
 				tt.wantFunc(t, db)
 			}
 		})
+	}
+}
+
+// restorePostgresFixture loads a pg_dump into u, then runs preSQL.
+func restorePostgresFixture(t *testing.T, u *url.URL, dumpPath string, preSQL ...string) {
+	t.Helper()
+
+	pgRestorePath, err := exec.LookPath("pg_restore")
+	if err != nil {
+		t.Fatal("pg_restore not found in PATH. Please install it and ensure it is accessible.")
+	}
+
+	cmd := exec.CommandContext(context.Background(), pgRestorePath, "--verbose", "--if-exists", "--clean", "--no-owner", "--dbname", u.String(), dumpPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	err = cmd.Run()
+	if err != nil {
+		t.Fatalf("failed to restore postgres database: %s", err)
+	}
+
+	if len(preSQL) > 0 {
+		raw, err := sql.Open("pgx", u.String())
+		require.NoError(t, err)
+
+		for _, stmt := range preSQL {
+			_, err := raw.ExecContext(context.Background(), stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		require.NoError(t, raw.Close())
 	}
 }
 
@@ -849,7 +849,7 @@ func TestSQLiteAllTestdataMigrations(t *testing.T) {
 // by migration (newSQLiteTestDB validates the schema with squibble) and stores
 // and reads back a credential of each kind.
 func TestCredentialTableRoundTrip(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	now := time.Now().UTC()
@@ -909,7 +909,7 @@ func requireCredentialConstraints(t *testing.T, db *gorm.DB) {
 
 func TestCredentialConstraints(t *testing.T) {
 	t.Run("fresh sqlite", func(t *testing.T) {
-		db, err := newSQLiteTestDB()
+		db, err := newSQLiteTestDB(t)
 		require.NoError(t, err)
 		requireCredentialConstraints(t, db.DB)
 	})
@@ -929,7 +929,7 @@ func TestCredentialConstraints(t *testing.T) {
 // another kind, which the shared table's foreign key permits, and asserts it
 // is not loaded as the node's pre-auth key.
 func TestNodeAuthKeyOnlyResolvesPreAuthKeys(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("kind-filter")
@@ -1123,12 +1123,53 @@ func TestOpenDBReturnsOpenError(t *testing.T) {
 			)
 
 			require.NotPanics(t, func() {
-				db, err = openDB(tt.cfg(t))
+				cfg := tt.cfg(t)
+				db, err = openDB(cfg, cfg.Sqlite.Path)
 			})
 			require.Error(t, err)
 			assert.Nil(t, db)
 		})
 	}
+}
+
+// TestSQLiteWriteAheadLog switches one database between modes, because SQLite
+// stores the journal mode in the file and turning WAL off has to undo it.
+func TestSQLiteWriteAheadLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "headscale.db")
+
+	open := func(wal bool) (string, int) {
+		t.Helper()
+
+		cfg := sqliteTestConfig(path)
+		cfg.Database.Sqlite.WriteAheadLog = wal
+
+		hsdb, err := NewHeadscaleDatabase(cfg)
+		require.NoError(t, err)
+
+		var (
+			mode        string
+			synchronous int
+		)
+
+		require.NoError(t, hsdb.DB.Raw("PRAGMA journal_mode").Scan(&mode).Error)
+		require.NoError(t, hsdb.DB.Raw("PRAGMA synchronous").Scan(&synchronous).Error)
+		require.NoError(t, hsdb.Close())
+
+		return mode, synchronous
+	}
+
+	const normal, full = 1, 2
+
+	mode, synchronous := open(true)
+	assert.Equal(t, "wal", mode)
+	assert.Equal(t, normal, synchronous)
+
+	mode, synchronous = open(false)
+	assert.Equal(t, "delete", mode)
+	assert.Equal(t, full, synchronous)
+
+	mode, _ = open(true)
+	assert.Equal(t, "wal", mode)
 }
 
 func TestLastControlAddressMigration(t *testing.T) {
@@ -1171,4 +1212,231 @@ func TestLastControlAddressMigration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, reloaded.LastControlAddress,
 		"existing nodes must receive NULL rather than an invented address")
+}
+
+// expiryBackend is one database for the tagged key expiry tests: open runs a
+// start (nil and its error when the start fails), exec runs SQL beside it.
+type expiryBackend struct {
+	open    func() (*HSDatabase, error)
+	exec    func(stmts ...string)
+	release func(stmts ...string) // load the 0.29.3 fixture, then stmts
+	// stopAt makes the next start fail at a write; drop undoes it.
+	stopAt func(when string)
+	drop   func()
+}
+
+func expiryBackends(t *testing.T, fn func(t *testing.T, b expiryBackend)) {
+	t.Helper()
+
+	t.Run("sqlite", func(t *testing.T) {
+		path := t.TempDir() + "/headscale.db"
+		exec := func(stmts ...string) {
+			raw, err := sql.Open("sqlite", path)
+			require.NoError(t, err)
+
+			defer raw.Close()
+
+			for _, stmt := range stmts {
+				_, err := raw.ExecContext(context.Background(), stmt)
+				require.NoError(t, err, stmt)
+			}
+		}
+
+		fn(t, expiryBackend{
+			open: func() (*HSDatabase, error) {
+				return NewHeadscaleDatabase(&types.Config{
+					Database: types.DatabaseConfig{Type: types.DatabaseSqlite, Sqlite: types.SqliteConfig{Path: path}},
+					Policy:   types.PolicyConfig{Mode: types.PolicyModeDB},
+				})
+			},
+			exec: exec,
+			release: func(stmts ...string) {
+				require.NoError(t, createSQLiteFromSQLFile("testdata/sqlite/headscale_0.29.3_dump.sql", path))
+				exec(stmts...)
+			},
+			stopAt: func(when string) {
+				exec(`CREATE TRIGGER stop_start ` + when + ` BEGIN SELECT RAISE(ABORT, 'stopped'); END`)
+			},
+			drop: func() { exec(`DROP TRIGGER stop_start`) },
+		})
+	})
+
+	t.Run("postgres", func(t *testing.T) {
+		u := newPostgresDBForTest(t)
+		exec := func(stmts ...string) {
+			raw, err := sql.Open("pgx", u.String())
+			require.NoError(t, err)
+
+			defer raw.Close()
+
+			for _, stmt := range stmts {
+				_, err := raw.ExecContext(context.Background(), stmt)
+				require.NoError(t, err, stmt)
+			}
+		}
+
+		fn(t, expiryBackend{
+			open: func() (*HSDatabase, error) {
+				pass, _ := u.User.Password()
+				port, _ := strconv.Atoi(u.Port())
+
+				return NewHeadscaleDatabase(&types.Config{
+					Database: types.DatabaseConfig{
+						Type: types.DatabasePostgres,
+						Postgres: types.PostgresConfig{
+							Host: u.Hostname(), User: u.User.Username(), Name: strings.TrimLeft(u.Path, "/"),
+							Pass: types.Secret(pass), Port: port, Ssl: "disable",
+						},
+					},
+					Policy: types.PolicyConfig{Mode: types.PolicyModeDB},
+				})
+			},
+			exec: exec,
+			release: func(stmts ...string) {
+				restorePostgresFixture(t, u, "testdata/postgres/headscale_0.29.3.pssql", stmts...)
+			},
+			stopAt: func(when string) {
+				when = strings.Replace(when, "WHEN", "FOR EACH ROW WHEN (", 1) + ")"
+				exec(
+					`CREATE FUNCTION stop_start() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'stopped'; END $$ LANGUAGE plpgsql`,
+					`CREATE TRIGGER stop_start `+when+` EXECUTE FUNCTION stop_start()`,
+				)
+			},
+			drop: func() { exec(`DROP FUNCTION stop_start() CASCADE`) },
+		})
+	})
+}
+
+func mustOpen(t *testing.T, b expiryBackend) *HSDatabase {
+	t.Helper()
+
+	hsdb, err := b.open()
+	require.NoError(t, err)
+
+	return hsdb
+}
+
+// stopAfterMigration lets 202611171200 commit and fails its record, as a
+// start that stops inside the migration run does.
+const stopAfterMigration = `BEFORE INSERT ON migrations WHEN NEW.id = '202611171200-node-key-expiry-disabled'`
+
+// releasedExpiryRows gives the nodes of the 0.29.3 fixtures expiries an admin
+// or a logout could set on 0.29.3 or later, after 202607241200 ran.
+func releasedExpiryRows(past, future time.Time) []string {
+	ts := func(t time.Time) string { return t.UTC().Format("'2006-01-02 15:04:05-07:00'") }
+
+	return []string{
+		// node4 is tagged in the fixture.
+		`UPDATE nodes SET expiry = ` + ts(past) + ` WHERE id = 4`,
+		`UPDATE nodes SET tags = '["tag:server"]', user_id = NULL, expiry = ` + ts(future) + ` WHERE id = 1`,
+		`UPDATE nodes SET tags = '["tag:server"]', user_id = NULL, expiry = NULL WHERE id = 2`,
+		`UPDATE nodes SET expiry = NULL WHERE id = 3`,
+		`UPDATE nodes SET expiry = ` + ts(past) + ` WHERE id = 5`,
+	}
+}
+
+// assertReleasedExpiry checks the rows of releasedExpiryRows after an upgrade:
+// each node's expiry counts as it did on the release.
+func assertReleasedExpiry(t *testing.T, hsdb *HSDatabase, future time.Time) {
+	t.Helper()
+
+	nodes, err := Read(hsdb.DB, func(rx *gorm.DB) (types.Nodes, error) { return ListNodes(rx) })
+	require.NoError(t, err)
+
+	byID := make(map[types.NodeID]*types.Node, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+
+	for _, want := range []struct {
+		id                     types.NodeID
+		tagged, switchOn       bool
+		expiredNow, expiredLtr bool
+	}{
+		{id: 4, tagged: true, expiredNow: true, expiredLtr: true},
+		{id: 1, tagged: true, expiredLtr: true},
+		{id: 2, tagged: true, switchOn: true},
+		{id: 3},
+		{id: 5, expiredNow: true, expiredLtr: true},
+	} {
+		n := byID[want.id]
+		require.NotNil(t, n, "node %d", want.id)
+		assert.Equal(t, want.tagged, n.IsTagged(), "node %d tagged", want.id)
+		assert.Equal(t, want.switchOn, n.KeyExpiryDisabled, "node %d key expiry switch", want.id)
+		assert.Equal(t, want.expiredNow, n.IsExpired(), "node %d expired now", want.id)
+		assert.Equal(t, want.expiredLtr, n.IsExpiredAt(future.Add(time.Hour)), "node %d expired after the future expiry", want.id)
+	}
+}
+
+// TestTaggedNodeKeyExpiryUpgrade upgrades a released database: a tagged
+// node's stored expiry keeps counting, one without an expiry gets key expiry
+// off, user-owned nodes keep theirs, and later starts change nothing. A start
+// stopped after the migration commits and before it is recorded runs it again
+// to the same result.
+func TestTaggedNodeKeyExpiryUpgrade(t *testing.T) {
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	future := time.Now().Add(30 * 24 * time.Hour).Truncate(time.Second)
+
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped=%v", stopped), func(t *testing.T) {
+			expiryBackends(t, func(t *testing.T, b expiryBackend) {
+				t.Helper()
+
+				b.release(releasedExpiryRows(past, future)...)
+
+				if stopped {
+					b.stopAt(stopAfterMigration)
+
+					_, err := b.open()
+					require.ErrorContains(t, err, "stopped")
+					b.drop()
+				}
+
+				for range 2 {
+					hsdb := mustOpen(t, b)
+					assertReleasedExpiry(t, hsdb, future)
+					require.NoError(t, hsdb.Close())
+				}
+			})
+		})
+	}
+}
+
+// TestTaggedNodeKeyExpiryAlreadyMigrated: a database that ran
+// 202611171200 before its tagged nodes kept a stored time is left as it is.
+func TestTaggedNodeKeyExpiryAlreadyMigrated(t *testing.T) {
+	expiryBackends(t, func(t *testing.T, b expiryBackend) {
+		t.Helper()
+
+		hsdb := mustOpen(t, b)
+		user := hsdb.CreateUserForTest("alice")
+		past := time.Now().Add(-time.Hour)
+
+		for _, n := range []struct {
+			host     string
+			switchOn bool
+		}{{"tagged-off", true}, {"tagged-on", false}} {
+			node := hsdb.CreateNodeForTest(user, n.host)
+			require.NoError(t, hsdb.DB.Model(&types.Node{}).Where("id = ?", node.ID).Updates(map[string]any{
+				"tags": `["tag:ci"]`, "user_id": nil, "expiry": past, "key_expiry_disabled": n.switchOn,
+			}).Error)
+		}
+
+		before, err := Read(hsdb.DB, func(rx *gorm.DB) (types.Nodes, error) { return ListNodes(rx) })
+		require.NoError(t, err)
+		require.NoError(t, hsdb.Close())
+
+		hsdb = mustOpen(t, b)
+		after, err := Read(hsdb.DB, func(rx *gorm.DB) (types.Nodes, error) { return ListNodes(rx) })
+		require.NoError(t, err)
+		require.NoError(t, hsdb.Close())
+
+		require.Len(t, after, len(before))
+
+		for i := range before {
+			assert.Equal(t, before[i].KeyExpiryDisabled, after[i].KeyExpiryDisabled, "%s switch", before[i].Hostname)
+			assert.True(t, before[i].Expiry.Equal(*after[i].Expiry), "%s expiry", before[i].Hostname)
+			assert.Equal(t, before[i].IsExpired(), after[i].IsExpired(), "%s expired", before[i].Hostname)
+		}
+	})
 }

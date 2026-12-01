@@ -48,6 +48,11 @@ type PolicyManager interface {
 	// TagExists reports whether the given tag is defined in the policy.
 	TagExists(tag string) bool
 
+	// UndefinedTag returns the first of tags the policy does not define.
+	// Without a policy it returns none: such a server has always taken
+	// tagged keys.
+	UndefinedTag(tags []string) (string, bool)
+
 	// TagOwnedByTags reports whether a credential holding ownerTags may apply
 	// tag: true if tag is one of ownerTags, or tag's tagOwners list one of
 	// them (one hop). Authorises the tags an OAuth access token may set on the
@@ -122,6 +127,12 @@ func NewPolicyManager(pol []byte, users []types.User, nodes views.Slice[types.No
 	}
 
 	return polMan, err
+}
+
+// ValidatePolicy reports whether a policy write of pol would be accepted
+// against users and nodes; see [policyv2.ValidatePolicy].
+func ValidatePolicy(pol []byte, users []types.User, nodes views.Slice[types.NodeView]) error {
+	return policyv2.ValidatePolicy(pol, users, nodes)
 }
 
 // PolicyManagersForTest returns all available [PolicyManager] implementations to

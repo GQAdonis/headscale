@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +28,6 @@ import (
 	"github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/dns/dnstest"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,7 +37,6 @@ import (
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
-	"tailscale.com/util/zstdframe"
 )
 
 var privateDiagnosticPaths = []string{
@@ -76,7 +73,7 @@ func TestNoiseRouter_DoesNotExposeAdministrativeEndpoints(t *testing.T) {
 
 			serverKey := key.NewMachine()
 			app := &Headscale{
-				cfg:             &types.Config{MetricsAddr: metricsAddr},
+				cfg:             &types.Config{MetricsAddr: types.ListenAddr(metricsAddr)},
 				noisePrivateKey: &serverKey,
 			}
 			server := httptest.NewServer(http.HandlerFunc(app.NoiseUpgradeHandler))
@@ -423,7 +420,7 @@ func TestPollNetMapHandler_LastControlAddress(t *testing.T) {
 
 	api := registerAPIV2(t, app)
 	attrs := getDevicePostureAttributes(t, api, view.StringID())
-	assert.Equal(t, wantUnchanged.String(), attrs.Attributes["ip:publicAddress"])
+	assert.Equal(t, map[string]any{"type": "IpAddr", "value": wantUnchanged.String()}, attrs.Attributes["ip:publicAddress"])
 	encodedAttrs, err := json.Marshal(attrs)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encodedAttrs), "198.51.100.77",
@@ -523,13 +520,13 @@ func TestSSHActionFollowUp_ReleasesConsumedSession(t *testing.T) {
 	authID, auth := f.mint(t)
 	auth.FinishAuth(types.AuthVerdict{})
 
-	_, ok := f.ns.headscale.state.GetAuthCacheEntry(authID)
+	_, ok := f.ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	require.True(t, ok, "approval must remain available until the client consumes it")
 
 	action := sshActionFromRecorder(t, f.followUp(t, authID))
 	require.True(t, action.Accept)
 
-	_, ok = f.ns.headscale.state.GetAuthCacheEntry(authID)
+	_, ok = f.ns.headscale.state.GetAuthCacheEntryForFollowup(authID)
 	require.False(t, ok, "a consumed verdict must release its admission slot")
 }
 
@@ -1186,10 +1183,10 @@ type sshVerdictFixture struct {
 	src, dst types.NodeID
 }
 
-func newSSHVerdictFixture(t *testing.T) *sshVerdictFixture {
+func newSSHVerdictFixture(t *testing.T, options ...func(*types.Config)) *sshVerdictFixture {
 	t.Helper()
 
-	app := createTestApp(t)
+	app := createTestApp(t, options...)
 	user := app.state.CreateUserForTest("ssh-verdict-user")
 	require.NoError(t, app.state.UpdatePolicyManagerUsersForTest())
 
@@ -1313,9 +1310,8 @@ func requireSSHHold(t *testing.T, action tailcfg.SSHAction) types.AuthID {
 }
 
 // TestSSHActionFollowUp_ConsumedVerdictNotReplayed guards the one-shot
-// verdict channel: after a follow-up consumed the verdict, a second follow-up
-// on the same auth_id must re-decide instead of reading the closed channel's
-// zero value, which Accept() reports as success.
+// check: after a follow-up consumed the verdict, a second follow-up on the
+// same auth_id must re-decide instead of acting on it again.
 func TestSSHActionFollowUp_ConsumedVerdictNotReplayed(t *testing.T) {
 	t.Parallel()
 
@@ -1503,6 +1499,21 @@ func TestSSHActionFollowUp_CancelRacingVerdictAtMostOnce(t *testing.T) {
 	}
 }
 
+// TestSSHActionFollowUp_ExpiryRejectsWaiter: expiry retires the session
+// itself, so the follow-up waiting on it is refused rather than re-delegated.
+func TestSSHActionFollowUp_ExpiryRejectsWaiter(t *testing.T) {
+	t.Parallel()
+
+	f := newSSHVerdictFixture(t, func(cfg *types.Config) {
+		cfg.Tuning.RegisterCacheExpiration = 2 * time.Second
+	})
+	authID, _ := f.mint(t)
+
+	action := sshActionFromRecorder(t, f.followUp(t, authID))
+	assert.True(t, action.Reject, "expiry must refuse the waiter, got %+v", action)
+	assert.Empty(t, action.HoldAndDelegate)
+}
+
 // TestSSHActionFollowUp_LostResponseRedecides: the client never saw the
 // Accept (dropped response) and retries. The retry must re-decide through a
 // fresh session, which then completes normally.
@@ -1541,57 +1552,22 @@ func newMapRequest(t *testing.T, req tailcfg.MapRequest) *http.Request {
 	return httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/machine/map", bytes.NewReader(body))
 }
 
-// decodeMapResponse reads a map response frame the way a Tailscale client
-// does: a little-endian length prefix followed by a body that is zstd-framed
-// whenever the request asked for compression.
-func decodeMapResponse(t *testing.T, compress string, body []byte) tailcfg.MapResponse {
-	t.Helper()
-
-	require.GreaterOrEqual(t, len(body), reservedResponseHeaderSize, "response too short to carry a length prefix")
-
-	size := binary.LittleEndian.Uint32(body[:reservedResponseHeaderSize])
-	payload := body[reservedResponseHeaderSize:]
-	require.Len(t, payload, int(size), "length prefix must match the body it precedes")
-
-	if compress == util.ZstdCompression {
-		decoded, err := zstdframe.AppendDecode(nil, payload)
-		require.NoError(t, err, "client decodes every frame as zstd when it asked for zstd")
-
-		payload = decoded
-	}
-
-	var resp tailcfg.MapResponse
-	require.NoError(t, json.Unmarshal(payload, &resp))
-
-	return resp
-}
-
-// TestPollNetMapHandler_DeletedNodeGetsExpiredSelf verifies that a streaming
-// map request for a node that no longer exists is answered with an expired
-// self node instead of a bare 404. A Tailscale client treats every non-200 on
-// the map path identically and retries forever with loggedIn still set; only a
-// self node whose KeyExpiry is in the past moves it to NeedsLogin.
+// TestPollNetMapHandler_DeletedNodeGetsNotFound pins parity with Tailscale's
+// control server: a deleted node's map request gets a bare 404. Clients read a
+// map 404 as "removed from the tailnet" ([controlclient.ErrNodeRemoved]) and
+// retry with a growing backoff. A 200 carrying a netmap instead resets that
+// backoff, so when the stream then ends the client re-polls within
+// milliseconds, forever.
 //
-// See: https://github.com/juanfont/headscale/issues/3410
-func TestPollNetMapHandler_DeletedNodeGetsExpiredSelf(t *testing.T) {
+// See: https://github.com/juanfont/headscale/issues/3688
+func TestPollNetMapHandler_DeletedNodeGetsNotFound(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		compress  string
-		logTail   bool
-		wantDebug *tailcfg.Debug
-	}{
-		{"", false, &tailcfg.Debug{DisableLogTail: true}},
-		{util.ZstdCompression, false, &tailcfg.Debug{DisableLogTail: true}},
-		{"", true, nil},
-		{util.ZstdCompression, true, nil},
-	} {
-		compress := tc.compress
-		t.Run(fmt.Sprintf("compress=%s/logtail=%t", compress, tc.logTail), func(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			t.Parallel()
 
 			app := createTestApp(t)
-			app.cfg.LogTail.Enabled = tc.logTail
 			user := app.state.CreateUserForTest("deleted-node-user")
 			node := putTestNodeInStore(t, app, user, "deleted-node")
 
@@ -1605,23 +1581,12 @@ func TestPollNetMapHandler_DeletedNodeGetsExpiredSelf(t *testing.T) {
 
 			rec := httptest.NewRecorder()
 			ns.PollNetMapHandler(rec, newMapRequest(t, tailcfg.MapRequest{
-				Version:  tailcfg.CurrentCapabilityVersion,
-				NodeKey:  node.NodeKey,
-				Stream:   true,
-				Compress: compress,
+				Version: tailcfg.CurrentCapabilityVersion,
+				NodeKey: node.NodeKey,
+				Stream:  stream,
 			}))
 
-			require.Equal(t, http.StatusOK, rec.Code, "body=%q", rec.Body.String())
-
-			resp := decodeMapResponse(t, compress, rec.Body.Bytes())
-			require.NotNil(t, resp.Node, "clients reject an initial map response without a node")
-			assert.Equal(t, node.NodeKey, resp.Node.Key)
-			assert.Equal(t, time.Unix(1, 0).UTC(), resp.Node.KeyExpiry,
-				"a fixed ancient KeyExpiry must remain expired despite client clock skew")
-			assert.True(t, resp.Node.Expired)
-			// This frame starts the stream, so it must carry the logtail
-			// instruction the initial map would have.
-			assert.Equal(t, tc.wantDebug, resp.Debug)
+			assert.Equal(t, http.StatusNotFound, rec.Code, "body=%q", rec.Body.String())
 		})
 	}
 }
@@ -1665,7 +1630,7 @@ func setDNSTestApp(t *testing.T) (*Headscale, *dnstest.Provider) {
 	t.Helper()
 
 	app := createTestApp(t)
-	app.cfg.BaseDomain = setDNSZone
+	app.cfg.DNSConfig.BaseDomain = setDNSZone
 	app.cfg.DNSConfig.Certificates = types.CertificatesConfig{Enabled: true, Zone: setDNSZone}
 
 	provider := &dnstest.Provider{}
