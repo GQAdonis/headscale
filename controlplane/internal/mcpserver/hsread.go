@@ -15,18 +15,19 @@ import (
 const maxDetailLen = 500
 
 // check turns a non-200 answer into an error naming op and the status,
-// plus the server's problem detail (for example why a policy is invalid).
-func check(op string, code int, problem *clientv1.ErrorModel) error {
+// plus the server's message (for example why a policy is invalid). The v1
+// API answers errors with 0.29's body, {"code", "message", "details"}.
+func check(op string, code int, problem *clientv1.Status) error {
 	if code == http.StatusOK {
 		return nil
 	}
 
 	err := headscaleapi.StatusError(op, code)
-	if problem == nil || problem.Detail == nil || *problem.Detail == "" {
+	if problem == nil || problem.Message == "" {
 		return err
 	}
 
-	detail := *problem.Detail
+	detail := problem.Message
 	if len(detail) > maxDetailLen {
 		detail = detail[:maxDetailLen] + "..."
 	}
@@ -152,7 +153,7 @@ func health(ctx context.Context, t *target, _ targetOnlyArgs) (any, error) {
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -171,7 +172,7 @@ func listUsers(ctx context.Context, t *target, params *clientv1.ListUsersParams)
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -209,7 +210,7 @@ func nodesList(ctx context.Context, t *target, in nodesListArgs) (any, error) {
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -237,7 +238,7 @@ func getNode(ctx context.Context, t *target, nodeID string) (clientv1.Node, erro
 		return clientv1.Node{}, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return clientv1.Node{}, err
 	}
 
@@ -265,7 +266,7 @@ func preAuthKeysList(ctx context.Context, t *target, _ targetOnlyArgs) (any, err
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -308,7 +309,7 @@ func apiKeysList(ctx context.Context, t *target, _ targetOnlyArgs) (any, error) 
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -332,7 +333,7 @@ func policyGet(ctx context.Context, t *target, _ targetOnlyArgs) (any, error) {
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 

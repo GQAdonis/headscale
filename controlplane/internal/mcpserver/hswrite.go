@@ -96,7 +96,7 @@ func userCreate(ctx context.Context, t *target, in userCreateArgs) (any, error) 
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -123,7 +123,7 @@ func userRename(ctx context.Context, t *target, in userRenameArgs) (any, error) 
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -171,7 +171,7 @@ func userDelete(ctx context.Context, t *target, in userDeleteArgs) (any, error) 
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -194,11 +194,11 @@ func nodeRename(ctx context.Context, t *target, in nodeRenameArgs) (any, error) 
 		return nil, transport(op, err)
 	}
 
-	return nodeResult(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault, resp.JSON200)
+	return nodeResult(op, resp.StatusCode(), resp.JSONDefault, resp.JSON200)
 }
 
 // nodeResult finishes every call that answers with the changed node.
-func nodeResult(op string, code int, problem *clientv1.ErrorModel, body *clientv1.NodeOutputBody) (any, error) {
+func nodeResult(op string, code int, problem *clientv1.Status, body *clientv1.NodeOutputBody) (any, error) {
 	if err := check(op, code, problem); err != nil {
 		return nil, err
 	}
@@ -235,12 +235,14 @@ func nodeExpire(ctx context.Context, t *target, in nodeExpireArgs) (any, error) 
 		return nil, err
 	}
 
-	resp, err := t.api.V1().ExpireNodeWithResponse(ctx, in.NodeID, clientv1.ExpireNodeJSONRequestBody{Expiry: expiry})
+	// The body form; no query parameters, which the server would refuse
+	// alongside a body that disagrees with them.
+	resp, err := t.api.V1().ExpireNodeWithResponse(ctx, in.NodeID, nil, clientv1.ExpireNodeJSONRequestBody{Expiry: expiry})
 	if err != nil {
 		return nil, transport(op, err)
 	}
 
-	return nodeResult(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault, resp.JSON200)
+	return nodeResult(op, resp.StatusCode(), resp.JSONDefault, resp.JSON200)
 }
 
 func nodeDelete(ctx context.Context, t *target, in nodeDeleteArgs) (any, error) {
@@ -260,7 +262,7 @@ func nodeDelete(ctx context.Context, t *target, in nodeDeleteArgs) (any, error) 
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -293,7 +295,7 @@ func nodeSetTags(ctx context.Context, t *target, in nodeSetTagsArgs) (any, error
 		return nil, transport(op, err)
 	}
 
-	return nodeResult(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault, resp.JSON200)
+	return nodeResult(op, resp.StatusCode(), resp.JSONDefault, resp.JSON200)
 }
 
 func nodeApproveRoutes(ctx context.Context, t *target, in nodeApproveRoutesArgs) (any, error) {
@@ -310,5 +312,5 @@ func nodeApproveRoutes(ctx context.Context, t *target, in nodeApproveRoutesArgs)
 		return nil, transport(op, err)
 	}
 
-	return nodeResult(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault, resp.JSON200)
+	return nodeResult(op, resp.StatusCode(), resp.JSONDefault, resp.JSON200)
 }

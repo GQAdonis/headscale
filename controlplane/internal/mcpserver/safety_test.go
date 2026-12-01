@@ -288,9 +288,12 @@ func TestErrorsScrubEchoedAdminKey(t *testing.T) {
 	const key = "hskey-api-0123456789ab-supersecretvalue"
 
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/problem+json")
+		// headscale's v1 error body: {"code", "message", "details"}.
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": 400, "detail": "bad header " + r.Header.Get("Authorization")})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 3, "message": "bad header " + r.Header.Get("Authorization"), "details": []any{},
+		})
 	}))
 	t.Cleanup(echo.Close)
 

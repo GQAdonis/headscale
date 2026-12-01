@@ -39,8 +39,8 @@ scripts/hs-cli -- version                    # any version, local or in a tenant
 ```
 
 The version decides which commands exist. Read [references/versions.md](references/versions.md) before using a command
-on a server older than 0.30. Older servers serve `/api/v1` through grpc-gateway, with different error shapes and some
-different bodies; the v2 API and the MCP server need 0.30 or later. When in doubt on an old server, use the CLI.
+on a server older than 0.30. Older servers serve `/api/v1` through grpc-gateway, with some different request bodies and
+query rules; the v2 API and the MCP server need 0.30 or later. When in doubt on an old server, use the CLI.
 
 ## 3. Check access
 

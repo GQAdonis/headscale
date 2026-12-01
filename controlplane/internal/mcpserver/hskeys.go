@@ -100,7 +100,7 @@ func createPreAuthKey(ctx context.Context, t *target, in preAuthKeyCreateArgs, e
 		return clientv1.PreAuthKey{}, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return clientv1.PreAuthKey{}, err
 	}
 
@@ -123,7 +123,7 @@ func preAuthKeyExpire(ctx context.Context, t *target, in preAuthKeyExpireArgs) (
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -145,7 +145,7 @@ func apiKeyCreate(ctx context.Context, t *target, in apiKeyCreateArgs) (any, err
 
 	resp, err := t.api.V1().CreateApiKeyWithResponse(ctx, clientv1.CreateApiKeyJSONRequestBody{Expiration: &expiration})
 	if err == nil {
-		err = check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault)
+		err = check(op, resp.StatusCode(), resp.JSONDefault)
 	} else {
 		err = transport(op, err)
 	}
@@ -259,7 +259,7 @@ func apiKeyExpire(ctx context.Context, t *target, in apiKeyExpireArgs) (any, err
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -278,7 +278,7 @@ func policySet(ctx context.Context, t *target, in policyArgs) (any, error) {
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 
@@ -301,7 +301,7 @@ func policyCheck(ctx context.Context, t *target, in policyArgs) (any, error) {
 		return nil, transport(op, err)
 	}
 
-	if err := check(op, resp.StatusCode(), resp.ApplicationproblemJSONDefault); err != nil {
+	if err := check(op, resp.StatusCode(), resp.JSONDefault); err != nil {
 		return nil, err
 	}
 

@@ -259,8 +259,41 @@ func writeJSON(w http.ResponseWriter, code int, contentType string, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// problem answers an error the way headscale's v1 API does: 0.29's body
+// {"code", "message", "details"} with the matching gRPC code, and a plain-text
+// "Unauthorized" for a missing or bad API key.
 func problem(w http.ResponseWriter, code int) {
-	writeJSON(w, code, "application/problem+json", map[string]any{"title": http.StatusText(code), "status": code})
+	if code == http.StatusUnauthorized {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte("Unauthorized"))
+
+		return
+	}
+
+	writeJSON(w, code, "application/json", map[string]any{
+		"code":    grpcCode(code),
+		"message": http.StatusText(code),
+		"details": []any{},
+	})
+}
+
+// grpcCode maps an HTTP status to the gRPC code headscale reports with it.
+func grpcCode(status int) int {
+	switch status {
+	case http.StatusBadRequest:
+		return 3 // InvalidArgument
+	case http.StatusNotFound:
+		return 5 // NotFound
+	case http.StatusConflict:
+		return 6 // AlreadyExists
+	case http.StatusForbidden:
+		return 7 // PermissionDenied
+	case http.StatusServiceUnavailable:
+		return 14 // Unavailable
+	default:
+		return 13 // Internal
+	}
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
