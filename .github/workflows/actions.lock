@@ -26,6 +26,16 @@ workflows:
         - 'docker/login-action@v4.8.0'
         - 'mic92/hestia@v3.1.0'
         - 'nixos/nix-installer-action@v1.0.0'
+    '.github/workflows/controlplane.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-go@v6.5.0'
+        - 'golangci/golangci-lint-action@v8.0.0'
+    '.github/workflows/deploy-ssr.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-go@v6.5.0'
+        - 'azure/login@v2.3.1'
+        - 'docker/build-push-action@v6.19.2'
+        - 'docker/setup-buildx-action@v3.12.0'
     '.github/workflows/docs-deploy.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
@@ -140,6 +150,11 @@ dependencies:
         commit: 'sha1-3a2844b7e9c422d3c10d287c895573f7108da1b3'
         owner_id: 44036562
         repo_id: 205262760
+    'actions/setup-go@v6.5.0':
+        ref: 'v6.5.0'
+        commit: 'sha1-924ae3a1cded613372ab5595356fb5720e22ba16'
+        owner_id: 44036562
+        repo_id: 192624594
     'actions/setup-python@v7.1.0':
         ref: 'v7.1.0'
         commit: 'sha1-6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
@@ -155,16 +170,36 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
+    'azure/login@v2.3.1':
+        ref: 'v2.3.1'
+        commit: 'sha1-7184910d9eb2b1c5e48f7073824a90609bb9b6d6'
+        owner_id: 6844498
+        repo_id: 210798615
+    'docker/build-push-action@v6.19.2':
+        ref: 'v6.19.2'
+        commit: 'sha1-10e90e3645eae34f1e60eeb005ba3a3d33f178e8'
+        owner_id: 5429470
+        repo_id: 241092383
     'docker/login-action@v4.8.0':
         ref: 'v4.8.0'
         commit: 'sha1-8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         owner_id: 5429470
         repo_id: 287743349
+    'docker/setup-buildx-action@v3.12.0':
+        ref: 'v3.12.0'
+        commit: 'sha1-8d2750c68a42422c14e847fe6c8ac0403b4cbd6f'
+        owner_id: 5429470
+        repo_id: 288485773
     'dorny/paths-filter@v4.0.3':
         ref: 'v4.0.3'
         commit: 'sha1-ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
         owner_id: 1588572
         repo_id: 265601040
+    'golangci/golangci-lint-action@v8.0.0':
+        ref: 'v8.0.0'
+        commit: 'sha1-4afd733a84b1f43292c63897423277bb7f4313a9'
+        owner_id: 35628013
+        repo_id: 232539879
     'hustcer/setup-nu@920172d92eb04671776f3ba69d605d3b09351c30':
         ref: 'v3.22'
         commit: 'sha1-920172d92eb04671776f3ba69d605d3b09351c30'
