@@ -59,10 +59,10 @@ jobs:
       headscale: ${{ steps.headscale.outputs.digest }}
       derper: ${{ steps.derper.outputs.digest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
 
       - name: Azure login (Service Principal, client secret)
-        uses: azure/login@v2
+        uses: azure/login@v2.3.1
         with:
           creds: |
             {
@@ -75,11 +75,11 @@ jobs:
       - name: ACR login
         run: az acr login --name "${ACR}"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v3.12.0
 
       - name: build and push operator
         id: operator
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v6.19.2
         with:
           context: .
           file: controlplane/Dockerfile
@@ -92,7 +92,7 @@ jobs:
       # do not serve the HTTP /api/v1 the operator calls.
       - name: build and push headscale
         id: headscale
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v6.19.2
         with:
           context: .
           file: controlplane/hack/e2e/images/headscale.Dockerfile
@@ -105,7 +105,7 @@ jobs:
 
       - name: build and push derper
         id: derper
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v6.19.2
         with:
           context: controlplane/hack/derper
           file: controlplane/hack/derper/Dockerfile
@@ -124,8 +124,8 @@ jobs:
       HEADSCALE_DIGEST: ${{ needs.build-and-push.outputs.headscale }}
       DERPER_DIGEST: ${{ needs.build-and-push.outputs.derper }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
@@ -136,7 +136,7 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Azure login (Service Principal, client secret)
-        uses: azure/login@v2
+        uses: azure/login@v2.3.1
         with:
           creds: |
             {

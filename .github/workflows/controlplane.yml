@@ -39,8 +39,8 @@ jobs:
     name: build, vet, test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v6.5.0
         with:
           # The Go version comes from the module's own go.mod.
           go-version-file: controlplane/go.mod
@@ -74,12 +74,12 @@ jobs:
     name: golangci-lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
-      - uses: golangci/golangci-lint-action@v8
+      - uses: golangci/golangci-lint-action@v8.0.0
         with:
           version: v2.15.0
           working-directory: controlplane
@@ -89,8 +89,8 @@ jobs:
     name: kustomize render
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
