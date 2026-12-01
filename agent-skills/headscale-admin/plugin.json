@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "headscale-admin",
+  "version": "0.1.0",
+  "description": "Administer any headscale server from an AI agent: users, devices, keys, access policy, routes and exit nodes, DNS, relays, OIDC, upgrades, and the Tailscale-compatible API. Covers servers before 0.30 and the current release.",
+  "author": {
+    "name": "GQAdonis",
+    "url": "https://github.com/GQAdonis"
+  },
+  "homepage": "https://github.com/GQAdonis/headscale/tree/main/agent-skills",
+  "repository": "https://github.com/GQAdonis/headscale",
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "headscale",
+    "tailscale",
+    "vpn",
+    "wireguard",
+    "mesh",
+    "networking",
+    "devops"
+  ]
+}

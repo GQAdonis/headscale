@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "deploy/components/gateway/route-hostname-policy.yaml",
+      "line": 72,
+      "claim": "The route admission policy uses unescaped CEL `namespace` field selectors rather than the `__namespace__` fields required by H1, so its parentRef and backendRef namespace checks are not the specified checks and can invalidate the policy or prevent the operator's routes from being admitted.",
+      "evidence": "H1 explicitly requires `has(p.__namespace__)`, `p.__namespace__ == 'envoy-gateway-system'`, and `b.__namespace__ == request.namespace`; the new policy instead contains `has(p.namespace) && p.namespace == 'envoy-gateway-system'` and `b.namespace == request.namespace`.",
+      "suggested_fix": "Change the parentRef and backendRef accessors to `p.__namespace__` and `b.__namespace__`, retaining `request.namespace`, and validate CREATE/UPDATE cases with the cited envtest coverage."
+    },
+    {
+      "severity": "WARNING",
+      "file": "deploy/components/monitoring/servicemonitor.yaml",
+      "line": 34,
+      "claim": "The final relabel rule drops every scrape target rather than only targets with an empty tenant label because Prometheus Operator omits an empty `regex` from its generated relabel configuration and Prometheus then defaults it to `(.*)`.",
+      "evidence": "The rule uses `sourceLabels: [__meta_kubernetes_service_label_tenant]`, `regex: \"\"`, and `action: drop`; with the defaulted `(.*)` expression, both empty and non-empty tenant values match and are dropped.",
+      "suggested_fix": "Use a non-empty expression that matches only an empty value, such as `regex: \"^$\"`, or replace the rule with a `keep` rule using `regex: \".+\"`."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

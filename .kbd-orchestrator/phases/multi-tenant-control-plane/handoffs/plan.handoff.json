@@ -1,0 +1,19 @@
+{
+  "stage": "plan",
+  "completedAt": "2026-11-11T04:42:35Z",
+  "outputs": [
+    "plan.md"
+  ],
+  "nextStage": "execute",
+  "summaryForNext": "7 OpenSpec changes, 30 tasks, all validate --strict with spec deltas: add-tenant-operator-foundation → provision-tenant-database → provision-tenant-headscale-instance → (route-tenant-hostnames ∥ shared-derp-verify-fanout) → tenant-isolation-acceptance → multi-tenancy-operator-docs. First: add-tenant-operator-foundation task 1; the 4.1 Envoy /ts2021 spike may run in Round 1 and escalates on failure. Task model assignments: plan.md table (Claude Code native team agents on opus/sonnet; final diff review moonshot/k3.1-pro-highspeed via liter-llm). Contract adopted sha256 48feb4b5…, 11 scenarios. Review: 2 rounds; round-2 CRITICAL (derp DNS) + 2 WARNINGs (verify decision table, evidence freshness) addressed but not re-vetted. Prereqs: Go >=1.27.3; DNS-01 provider unnamed (template only); pre-auth/API key expiry defaults open. A phantom empty-ID change (complete, no work) exists in canonical state.",
+  "skipped": false,
+  "skipReason": null,
+  "identity": {
+    "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "phaseId": "multi-tenant-control-plane",
+    "planRevision": 1,
+    "contractDigest": "48feb4b564f304b81a8f30f4a1c8cf63fb1810d5de2da636756a55bcc7730580",
+    "contractPath": ".kbd-orchestrator/phases/multi-tenant-control-plane/adopted-contract.json"
+  }
+}

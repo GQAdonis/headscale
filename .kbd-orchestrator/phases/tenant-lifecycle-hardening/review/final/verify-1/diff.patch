@@ -1,0 +1,731 @@
+diff --git a/controlplane/internal/verify/cache.go b/controlplane/internal/verify/cache.go
+index 722dcff6..f8e969e4 100644
+--- a/controlplane/internal/verify/cache.go
++++ b/controlplane/internal/verify/cache.go
+@@ -1,6 +1,7 @@
+ package verify
+ 
+ import (
++	"container/list"
+ 	"sync"
+ 	"time"
+ )
+@@ -9,6 +10,11 @@ import (
+ // (design decision 4). Denies are never stored, so a node that registers
+ // after being denied is admitted on its next attempt.
+ //
++// Each entry records the tenant that admitted the key. The fan-out honors
++// an entry only while that tenant is still one it would ask (release
++// decision 10): a key admitted by a tenant that has since been deleted or
++// suspended is denied at once, without waiting for the entry to expire.
++//
+ // The TTL bounds reconnects only (security review 6.4, M1): a key removed
+ // from its tenant may reconnect from the cache until its entry expires, but
+ // the derper verifies a client only when it connects, so a session already
+@@ -25,7 +31,12 @@ type admitCache struct {
+ 	now        func() time.Time
+ 
+ 	mu      sync.Mutex
+-	entries map[string]time.Time // node key -> expiry
++	entries map[string]cacheEntry // node key -> entry
++}
++
++type cacheEntry struct {
++	expiry time.Time
++	tenant string
+ }
+ 
+ func newAdmitCache(ttl time.Duration, maxEntries int, now func() time.Time) *admitCache {
+@@ -33,7 +44,7 @@ func newAdmitCache(ttl time.Duration, maxEntries int, now func() time.Time) *adm
+ 		ttl:        ttl,
+ 		maxEntries: maxEntries,
+ 		now:        now,
+-		entries:    make(map[string]time.Time),
++		entries:    make(map[string]cacheEntry),
+ 	}
+ }
+ 
+@@ -42,31 +53,39 @@ func (c *admitCache) enabled() bool {
+ 	return c.ttl > 0 && c.maxEntries > 0
+ }
+ 
+-// admitted reports whether nodeKey has an unexpired admit.
+-func (c *admitCache) admitted(nodeKey string) bool {
++// admitted returns the tenant of nodeKey's unexpired admit, if any.
++func (c *admitCache) admitted(nodeKey string) (string, bool) {
+ 	if !c.enabled() {
+-		return false
++		return "", false
+ 	}
+ 
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+ 
+-	expiry, ok := c.entries[nodeKey]
++	e, ok := c.entries[nodeKey]
+ 	if !ok {
+-		return false
++		return "", false
+ 	}
+ 
+-	if !c.now().Before(expiry) {
++	if !c.now().Before(e.expiry) {
+ 		delete(c.entries, nodeKey)
+ 
+-		return false
++		return "", false
+ 	}
+ 
+-	return true
++	return e.tenant, true
+ }
+ 
+-// storeAdmit records an admit for nodeKey.
+-func (c *admitCache) storeAdmit(nodeKey string) {
++// forget drops nodeKey's entry (its tenant is no longer eligible).
++func (c *admitCache) forget(nodeKey string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	delete(c.entries, nodeKey)
++}
++
++// storeAdmit records an admit of nodeKey by tenant.
++func (c *admitCache) storeAdmit(nodeKey, tenant string) {
+ 	if !c.enabled() {
+ 		return
+ 	}
+@@ -77,8 +96,8 @@ func (c *admitCache) storeAdmit(nodeKey string) {
+ 	now := c.now()
+ 
+ 	if _, exists := c.entries[nodeKey]; !exists && len(c.entries) >= c.maxEntries {
+-		for k, expiry := range c.entries {
+-			if !now.Before(expiry) {
++		for k, e := range c.entries {
++			if !now.Before(e.expiry) {
+ 				delete(c.entries, k)
+ 			}
+ 		}
+@@ -88,7 +107,7 @@ func (c *admitCache) storeAdmit(nodeKey string) {
+ 		}
+ 	}
+ 
+-	c.entries[nodeKey] = now.Add(c.ttl)
++	c.entries[nodeKey] = cacheEntry{expiry: now.Add(c.ttl), tenant: tenant}
+ }
+ 
+ // len is the number of stored entries, expired ones included.
+@@ -98,3 +117,77 @@ func (c *admitCache) len() int {
+ 
+ 	return len(c.entries)
+ }
++
++// DefaultAttributionSize bounds the record of each node key's last
++// admitting tenant.
++const DefaultAttributionSize = 10000
++
++// attribution remembers, per node key, the tenant that last admitted it,
++// so a deny can name a deleting or suspended tenant (reason
++// tenant_deleting or tenant_suspended) instead of a generic reason. It is
++// never consulted to admit. It holds admitted keys only, so unknown keys
++// cannot fill it, and it is bounded: the least recently admitted key is
++// evicted first. It has no TTL: a stale entry only changes a deny's label.
++type attribution struct {
++	maxEntries int
++
++	mu    sync.Mutex
++	order *list.List               // front = most recently admitted; values are node keys
++	byKey map[string]*list.Element // node key -> element
++	owner map[string]string        // node key -> tenant
++}
++
++func newAttribution(maxEntries int) *attribution {
++	return &attribution{
++		maxEntries: maxEntries,
++		order:      list.New(),
++		byKey:      make(map[string]*list.Element),
++		owner:      make(map[string]string),
++	}
++}
++
++// record notes that tenant admitted nodeKey.
++func (a *attribution) record(nodeKey, tenant string) {
++	if a.maxEntries < 1 {
++		return
++	}
++
++	a.mu.Lock()
++	defer a.mu.Unlock()
++
++	if el, ok := a.byKey[nodeKey]; ok {
++		a.order.MoveToFront(el)
++		a.owner[nodeKey] = tenant
++
++		return
++	}
++
++	for a.order.Len() >= a.maxEntries {
++		oldest := a.order.Back()
++		key, _ := oldest.Value.(string)
++		a.order.Remove(oldest)
++		delete(a.byKey, key)
++		delete(a.owner, key)
++	}
++
++	a.byKey[nodeKey] = a.order.PushFront(nodeKey)
++	a.owner[nodeKey] = tenant
++}
++
++// lastAdmitter returns the tenant that last admitted nodeKey, if recorded.
++func (a *attribution) lastAdmitter(nodeKey string) (string, bool) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++
++	tenant, ok := a.owner[nodeKey]
++
++	return tenant, ok
++}
++
++// len is the number of recorded keys.
++func (a *attribution) len() int {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++
++	return a.order.Len()
++}
+diff --git a/controlplane/internal/verify/fanout.go b/controlplane/internal/verify/fanout.go
+index a5a8a960..408687a8 100644
+--- a/controlplane/internal/verify/fanout.go
++++ b/controlplane/internal/verify/fanout.go
+@@ -9,7 +9,6 @@ import (
+ 	"math/rand/v2"
+ 	"net"
+ 	"net/http"
+-	"slices"
+ 	"sync"
+ 	"time"
+ 
+@@ -50,17 +49,29 @@ const (
+ 	DefaultPerSourceBurst = 10
+ )
+ 
+-// Target is one Ready tenant's headscale /verify endpoint.
++// Target is one tenant known to the fan-out: a Ready tenant's headscale
++// /verify endpoint, or (Skip set) a tenant that must not be asked.
+ type Target struct {
+-	// Tenant is the tenant name (logs only).
++	// Tenant is the tenant name (logs, metrics and deny attribution).
+ 	Tenant string
+ 	// URL is the full verify URL, http://headscale.tenant-<name>.svc:8080/verify.
+ 	URL string
++	// Skip, when set, marks a deleting or suspended tenant (release design
++	// decision 10). It is never asked, its cached admits are not honored,
++	// and its value (ReasonTenantDeleting or ReasonTenantSuspended) is the
++	// deny reason for a key it last admitted.
++	Skip string
+ }
+ 
+-// TenantLister lists the Ready tenants to ask.
++// TenantLister lists the tenants to ask: every eligible Ready tenant, plus
++// deleting or suspended tenants marked with Skip.
+ type TenantLister interface {
+ 	ReadyTenants(ctx context.Context) ([]Target, error)
++	// TenantEligible reports whether the one named tenant would be asked
++	// now (it exists, is Ready, and is neither deleting nor suspended).
++	// The cached-admit path uses it instead of listing every tenant
++	// (threat model L10). An error means eligibility is unknown.
++	TenantEligible(ctx context.Context, tenant string) (bool, error)
+ }
+ 
+ // Config bounds the fan-out.
+@@ -83,7 +94,8 @@ type Config struct {
+ 	GlobalInflight int
+ 	// PerSourceRate and PerSourceBurst rate-limit decisions per client
+ 	// address; over the limit a request is denied without a fan-out
+-	// (reason rate_limited). Cached admits are not limited.
++	// (reason rate_limited). Cached admits are limited too: the limiter
++	// runs before the cache is consulted (threat model L10).
+ 	PerSourceRate  float64
+ 	PerSourceBurst int
+ }
+@@ -149,6 +161,7 @@ type Fanout struct {
+ 	client   *http.Client
+ 	cfg      Config
+ 	cache    *admitCache
++	attrib   *attribution
+ 	limiter  *sourceLimiter
+ 	inflight chan struct{}
+ 	metrics  *Metrics
+@@ -202,6 +215,7 @@ func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics
+ 		client:   httpClient,
+ 		cfg:      cfg,
+ 		cache:    newAdmitCache(cfg.CacheTTL, cfg.CacheSize, time.Now),
++		attrib:   newAttribution(DefaultAttributionSize),
+ 		limiter:  newSourceLimiter(cfg.PerSourceRate, cfg.PerSourceBurst, DefaultMaxSources),
+ 		inflight: make(chan struct{}, cfg.GlobalInflight),
+ 		metrics:  metrics,
+@@ -212,6 +226,7 @@ func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics
+ }
+ 
+ func shuffleTargets(targets []Target) {
++	//nolint:gosec // G404: spreads load across tenants; the order is not a secret.
+ 	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+ }
+ 
+@@ -222,12 +237,21 @@ func shuffleTargets(targets []Target) {
+ //	every tenant explicitly denies      -> deny
+ //	no Ready tenant                     -> deny
+ //
+-// An unexpired cached admit short-circuits the fan-out. Denies are never
++// Only eligible tenants are asked: a tenant with a deletion timestamp or
++// spec.suspend is skipped (release design decision 10). When no eligible
++// tenant admits and the key's last admitting tenant is a skipped one, the
++// deny reason is tenant_deleting or tenant_suspended.
++//
++// A client over its per-Source rate is denied first (rate_limited), before
++// the cache is consulted, so cached hits cannot be used to bypass the limit
++// (threat model L10). An unexpired cached admit then short-circuits the
++// fan-out while the tenant that admitted it is still eligible and Ready
++// (checked for that one tenant, not by listing every tenant); otherwise the
++// entry is dropped and the request is decided afresh. Denies are never
+ // cached (spec "Admit-only caching": a newly registered node is admitted on
+-// its next attempt). Before any fan-out, a client over its per-Source rate
+-// is denied (rate_limited) and, when GlobalInflight fan-outs are already
+-// running, the request is denied at once (overloaded); both are denies the
+-// derper retries on reconnect.
++// its next attempt). When GlobalInflight fan-outs are already running, the
++// request is denied at once (overloaded); both denies are retried by the
++// derper on reconnect.
+ func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
+ 	start := f.now()
+ 
+@@ -235,13 +259,23 @@ func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
+ 
+ 	f.metrics.Decisions.WithLabelValues(decisionLabel(d.Allow), d.Reason).Inc()
+ 
+-	if d.Reason == ReasonFailClosed {
++	// A failure still counts as fail-closed when the deny was attributed
++	// to a deleting or suspended tenant.
++	if d.FailReason != "" {
+ 		f.metrics.FailClosed.WithLabelValues(d.FailReason).Inc()
+ 	}
+ 
+ 	f.metrics.Duration.Observe(f.now().Sub(start).Seconds())
+ 
+-	f.log.V(1).Info("verify decision",
++	// Denies for deleting or suspended tenants are logged at info level so
++	// the lifecycle is observable (scenarios LC-1 and the suspend
++	// scenarios); they are bounded by the per-Source rate limit.
++	logger := f.log.V(1)
++	if d.Reason == ReasonTenantDeleting || d.Reason == ReasonTenantSuspended {
++		logger = f.log
++	}
++
++	logger.Info("verify decision",
+ 		"nodeKey", KeyPrefix(req.NodeKey),
+ 		"decision", decisionLabel(d.Allow),
+ 		"reason", d.Reason,
+@@ -250,15 +284,75 @@ func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
+ 	return d
+ }
+ 
+-func (f *Fanout) decide(ctx context.Context, req Request) Decision {
+-	if f.cache.admitted(req.NodeKey) {
+-		return Decision{Allow: true, Reason: ReasonCache}
++// splitTargets separates the tenants to ask from the skipped ones (tenant
++// name -> skip reason).
++func splitTargets(all []Target) ([]Target, map[string]string) {
++	eligible := make([]Target, 0, len(all))
++	skipped := map[string]string{}
++
++	for _, t := range all {
++		if t.Skip != "" {
++			skipped[t.Tenant] = t.Skip
++
++			continue
++		}
++
++		eligible = append(eligible, t)
+ 	}
+ 
++	return eligible, skipped
++}
++
++// cachedAdmit reports whether nodeKey has a cached admit whose tenant is
++// still asked. Only that one tenant is looked up (an indexed read of the
++// informer cache, no list or copy of every Tenant). An entry from a tenant
++// that is no longer eligible (or no longer exists, or whose eligibility
++// cannot be read) is dropped, so the request falls through to the fan-out,
++// which fails closed when tenants cannot be listed.
++func (f *Fanout) cachedAdmit(ctx context.Context, nodeKey string) bool {
++	tenant, ok := f.cache.admitted(nodeKey)
++	if !ok {
++		return false
++	}
++
++	eligible, err := f.lister.TenantEligible(ctx, tenant)
++	if err == nil && eligible {
++		return true
++	}
++
++	f.cache.forget(nodeKey)
++
++	return false
++}
++
++// attribute turns a deny into tenant_deleting or tenant_suspended when the
++// key's last admitting tenant is skipped. The attribution never admits.
++func (f *Fanout) attribute(d Decision, nodeKey string, skipped map[string]string) Decision {
++	if d.Allow || len(skipped) == 0 {
++		return d
++	}
++
++	tenant, ok := f.attrib.lastAdmitter(nodeKey)
++	if !ok {
++		return d
++	}
++
++	if reason, isSkipped := skipped[tenant]; isSkipped {
++		d.Reason = reason
++	}
++
++	return d
++}
++
++func (f *Fanout) decide(ctx context.Context, req Request) Decision {
+ 	if !f.limiter.allow(req.Source, f.now()) {
+ 		return Decision{Reason: ReasonRateLimited}
+ 	}
+ 
++	if f.cachedAdmit(ctx, req.NodeKey) {
++		return Decision{Allow: true, Reason: ReasonCache}
++	}
++
+ 	select {
+ 	case f.inflight <- struct{}{}:
+ 		defer func() { <-f.inflight }()
+@@ -269,32 +363,36 @@ func (f *Fanout) decide(ctx context.Context, req Request) Decision {
+ 	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
+ 	defer cancel()
+ 
+-	targets, err := f.lister.ReadyTenants(ctx)
++	all, err := f.lister.ReadyTenants(ctx)
+ 	if err != nil {
+ 		f.log.Error(err, "list Ready tenants for /verify; denying (fail closed)")
+ 
+ 		return Decision{Reason: ReasonFailClosed, FailReason: OutcomeTenantList}
+ 	}
+ 
++	// splitTargets copies, so shuffling never reorders the lister's slice.
++	targets, skipped := splitTargets(all)
+ 	if len(targets) == 0 {
+-		return Decision{Reason: ReasonNoTenants}
++		return f.attribute(Decision{Reason: ReasonNoTenants}, req.NodeKey, skipped)
+ 	}
+ 
+-	targets = slices.Clone(targets)
+ 	f.shuffle(targets)
+ 
+-	d := f.fanOut(ctx, req, targets)
++	d, admitter := f.fanOut(ctx, req, targets)
+ 	if d.Allow {
+-		f.cache.storeAdmit(req.NodeKey)
++		f.cache.storeAdmit(req.NodeKey, admitter)
++		f.attrib.record(req.NodeKey, admitter)
++
++		return d
+ 	}
+ 
+-	return d
++	return f.attribute(d, req.NodeKey, skipped)
+ }
+ 
+ // fanOut calls targets with at most cfg.Concurrency calls in flight and
+-// returns as soon as the outcome is decided. Every goroutine it starts has
+-// exited when it returns.
+-func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Decision {
++// returns as soon as the outcome is decided, with the admitting tenant on
++// an admit. Every goroutine it starts has exited when it returns.
++func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) (Decision, string) {
+ 	ctx, cancel := context.WithCancel(ctx)
+ 
+ 	var wg sync.WaitGroup
+@@ -329,7 +427,17 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
+ 				defer wg.Done()
+ 				defer func() { <-slots }()
+ 
+-				results <- tenantResult{tenant: t.Tenant, outcome: f.call(ctx, t, body)}
++				outcome := f.call(ctx, t, body)
++
++				// Counted here, once per dispatched call, not where the
++				// result is collected (W-17): a decision that returns early
++				// (first admit, overall deadline) never collects the
++				// remaining results, but those calls were still made. The
++				// deferred wg.Wait in fanOut makes every count land before
++				// Decide returns.
++				f.metrics.TenantCalls.WithLabelValues(outcome).Inc()
++
++				results <- tenantResult{tenant: t.Tenant, outcome: outcome}
+ 			}(t)
+ 		}
+ 	}()
+@@ -342,21 +450,21 @@ func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Deci
+ // before the remaining tenants are charged as timeouts: an admit that
+ // arrived before the deadline wins even when select would otherwise pick
+ // ctx.Done (Go chooses pseudo-randomly between ready cases).
+-func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenantResult, total int) Decision {
++func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenantResult, total int) (Decision, string) {
+ 	tally := resultTally{failures: map[string]int{}}
+ 
+ 	for tally.received < total {
+ 		select {
+ 		case res := <-results:
+ 			if f.tallyResult(&tally, res, req) {
+-				return Decision{Allow: true, Reason: ReasonTenantAdmit}
++				return Decision{Allow: true, Reason: ReasonTenantAdmit}, res.tenant
+ 			}
+ 		case <-ctx.Done():
+ 			// The overall deadline (or the derper hanging up) ends the
+ 			// decision. Take what has already arrived, then count tenants
+ 			// that have not answered as timeouts.
+-			if f.drainBuffered(&tally, results, req, total) {
+-				return Decision{Allow: true, Reason: ReasonTenantAdmit}
++			if admitter, ok := f.drainBuffered(&tally, results, req, total); ok {
++				return Decision{Allow: true, Reason: ReasonTenantAdmit}, admitter
+ 			}
+ 
+ 			tally.failures[OutcomeTimeout] += total - tally.received
+@@ -365,10 +473,10 @@ func (f *Fanout) collect(ctx context.Context, req Request, results <-chan tenant
+ 	}
+ 
+ 	if len(tally.failures) > 0 {
+-		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(tally.failures)}
++		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(tally.failures)}, ""
+ 	}
+ 
+-	return Decision{Reason: ReasonAllDeny}
++	return Decision{Reason: ReasonAllDeny}, ""
+ }
+ 
+ // resultTally accumulates the answers received so far.
+@@ -378,28 +486,26 @@ type resultTally struct {
+ }
+ 
+ // drainBuffered takes every result already buffered in results without
+-// blocking; it reports whether one of them admits.
+-func (f *Fanout) drainBuffered(tally *resultTally, results <-chan tenantResult, req Request, total int) bool {
++// blocking; it returns the admitting tenant if one of them admits.
++func (f *Fanout) drainBuffered(tally *resultTally, results <-chan tenantResult, req Request, total int) (string, bool) {
+ 	for tally.received < total {
+ 		select {
+ 		case res := <-results:
+ 			if f.tallyResult(tally, res, req) {
+-				return true
++				return res.tenant, true
+ 			}
+ 		default:
+-			return false
++			return "", false
+ 		}
+ 	}
+ 
+-	return false
++	return "", false
+ }
+ 
+ // tallyResult records one answer; it reports whether the answer admits.
+ func (f *Fanout) tallyResult(tally *resultTally, res tenantResult, req Request) bool {
+ 	tally.received++
+ 
+-	f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()
+-
+ 	switch res.outcome {
+ 	case OutcomeAdmit:
+ 		f.recordAdmit(res.tenant, req)
+@@ -456,7 +562,7 @@ func (f *Fanout) call(ctx context.Context, t Target, body []byte) string {
+ 	if err != nil {
+ 		return f.transportOutcome(t, err)
+ 	}
+-	defer resp.Body.Close()
++	defer func() { _ = resp.Body.Close() }()
+ 
+ 	if resp.StatusCode != http.StatusOK {
+ 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))
+@@ -494,7 +600,13 @@ func (f *Fanout) transportOutcome(t Target, err error) string {
+ 	outcome := OutcomeError
+ 
+ 	var netErr net.Error
+-	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
++
++	switch {
++	case errors.Is(err, context.Canceled):
++		// Cancelled by the decision (an early admit) or by the derper
++		// hanging up; not a tenant failure.
++		outcome = OutcomeCancelled
++	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+ 		outcome = OutcomeTimeout
+ 	}
+ 
+diff --git a/controlplane/internal/verify/lister.go b/controlplane/internal/verify/lister.go
+index 4b4cba4f..e3ba531f 100644
+--- a/controlplane/internal/verify/lister.go
++++ b/controlplane/internal/verify/lister.go
+@@ -6,6 +6,7 @@ import (
+ 	"slices"
+ 	"strings"
+ 
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ 	"k8s.io/apimachinery/pkg/api/meta"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 
+@@ -15,9 +16,8 @@ import (
+ 	"github.com/juanfont/headscale/controlplane/internal/workload"
+ )
+ 
+-// KubeTenantLister lists Ready tenants from a controller-runtime reader
+-// (the manager's informer cache in the operator, so no API call per
+-// request).
++// KubeTenantLister lists tenants from a controller-runtime reader (the
++// manager's informer cache in the operator, so no API call per request).
+ type KubeTenantLister struct {
+ 	Reader client.Reader
+ }
+@@ -30,9 +30,29 @@ func TargetURL(tenant string) string {
+ 		workload.ServiceName, naming.Derive(tenant).Namespace, hsconfig.HTTPPort, Path)
+ }
+ 
+-// ReadyTenants returns one target per tenant whose Ready condition is True,
+-// sorted by name. Names that fail validation are skipped (they cannot exist
+-// past admission, but the name becomes part of a URL).
++// Ineligibility returns the deny reason for a tenant the fan-out must not
++// ask, or "" for an eligible one (design decision 10). It reads the fields
++// directly, never the Deleting or Suspended conditions, so a tenant stops
++// being asked the moment its deletion timestamp or spec.suspend is
++// visible, without waiting for a status write. Deletion takes precedence
++// over suspension (decision 11).
++func Ineligibility(t *tenancyv1alpha1.Tenant) string {
++	switch {
++	case !t.DeletionTimestamp.IsZero():
++		return ReasonTenantDeleting
++	case t.Spec.Suspend:
++		return ReasonTenantSuspended
++	}
++
++	return ""
++}
++
++// ReadyTenants returns, sorted by name, one target per eligible tenant
++// whose Ready condition is True, plus one target with Skip set per
++// deleting or suspended tenant (whatever its Ready condition): those are
++// never asked and only attribute denies. Names that fail validation are
++// left out (they cannot exist past admission, but the name becomes part of
++// a URL).
+ func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
+ 	var list tenancyv1alpha1.TenantList
+ 	if err := l.Reader.List(ctx, &list); err != nil {
+@@ -43,11 +63,17 @@ func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
+ 
+ 	for i := range list.Items {
+ 		t := &list.Items[i]
+-		if !meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady) {
++		if naming.Validate(t.Name) != nil {
+ 			continue
+ 		}
+ 
+-		if naming.Validate(t.Name) != nil {
++		if skip := Ineligibility(t); skip != "" {
++			targets = append(targets, Target{Tenant: t.Name, Skip: skip})
++
++			continue
++		}
++
++		if !meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady) {
+ 			continue
+ 		}
+ 
+@@ -58,3 +84,27 @@ func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
+ 
+ 	return targets, nil
+ }
++
++// TenantEligible reports whether tenant would be asked now: a valid name,
++// a Tenant that exists, is neither deleting nor suspended, and is Ready.
++// It reads the one object by name (from the informer cache in the
++// operator: an indexed lookup that copies one Tenant, not the whole
++// list). A missing Tenant is not eligible; any other read error is
++// returned, and the caller treats it as not eligible (fail closed).
++func (l KubeTenantLister) TenantEligible(ctx context.Context, tenant string) (bool, error) {
++	if naming.Validate(tenant) != nil {
++		return false, nil //nolint:nilerr // an invalid name names no Tenant: not eligible.
++	}
++
++	var t tenancyv1alpha1.Tenant
++
++	err := l.Reader.Get(ctx, client.ObjectKey{Name: tenant}, &t)
++	switch {
++	case apierrors.IsNotFound(err):
++		return false, nil
++	case err != nil:
++		return false, fmt.Errorf("get tenant %s: %w", tenant, err)
++	}
++
++	return Ineligibility(&t) == "" && meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady), nil
++}
+diff --git a/controlplane/internal/verify/metrics.go b/controlplane/internal/verify/metrics.go
+index fb48330e..6e5eddc4 100644
+--- a/controlplane/internal/verify/metrics.go
++++ b/controlplane/internal/verify/metrics.go
+@@ -29,6 +29,13 @@ const (
+ 	// ReasonOverloaded: GlobalInflight fan-outs were already running;
+ 	// denied at once without queueing.
+ 	ReasonOverloaded = "overloaded"
++	// ReasonTenantDeleting: no eligible tenant admitted, and the node key
++	// was last admitted by a tenant that is now being deleted (design
++	// decision 10).
++	ReasonTenantDeleting = "tenant_deleting"
++	// ReasonTenantSuspended: no eligible tenant admitted, and the node key
++	// was last admitted by a tenant that is now suspended.
++	ReasonTenantSuspended = "tenant_suspended"
+ )
+ 
+ // Tenant call outcomes; the failure kinds double as fail-closed reasons.
+@@ -38,6 +45,10 @@ const (
+ 	OutcomeTimeout = "timeout"
+ 	OutcomeStatus  = "status"
+ 	OutcomeError   = "error"
++	// OutcomeCancelled is a call cancelled before it answered because the
++	// decision was already reached (an early admit) or the derper hung up.
++	// It is a tenant-call outcome only, never a fail-closed reason.
++	OutcomeCancelled = "cancelled"
+ 	// OutcomeTenantList is a fail-closed reason only: Ready tenants could
+ 	// not be listed.
+ 	OutcomeTenantList = "tenant_list"
+@@ -47,7 +58,12 @@ const (
+ // enums, except the tenant label of TenantAdmits, which is bounded by the
+ // number of Tenants. Node keys are never labels.
+ type Metrics struct {
+-	// Decisions counts answers sent to the derper.
++	// Decisions counts answers sent to the derper. A deny for a key whose
++	// last admitting tenant is deleting or suspended carries reason
++	// tenant_deleting or tenant_suspended instead of all_deny, no_tenants
++	// or fail_closed (a fail-closed cause still counts in FailClosed).
++	//
++	// sum(rate(controlplane_verify_decisions_total{decision="deny",reason=~"tenant_deleting|tenant_suspended"}[5m]))
+ 	//
+ 	// sum by (decision, reason) (rate(controlplane_verify_decisions_total[5m]))
+ 	Decisions *prometheus.CounterVec
+@@ -56,7 +72,13 @@ type Metrics struct {
+ 	//
+ 	// Alert: rate(controlplane_verify_fail_closed_total[5m]) > 0 for 10m
+ 	FailClosed *prometheus.CounterVec
+-	// TenantCalls counts individual tenant /verify calls by outcome.
++	// TenantCalls counts individual tenant /verify calls by outcome, one
++	// per call dispatched, including calls cancelled because the decision
++	// was reached early (outcome cancelled) or cut off by the overall
++	// deadline (W-17). Tenants never dispatched before the decision are not
++	// calls and are not counted.
++	//
++	// sum by (outcome) (rate(controlplane_verify_tenant_calls_total[5m]))
+ 	TenantCalls *prometheus.CounterVec
+ 	// TenantAdmits counts admits by the tenant that admitted (security
+ 	// review 6.4, M5). Any Ready tenant's admit wins (accepted risk A2), so

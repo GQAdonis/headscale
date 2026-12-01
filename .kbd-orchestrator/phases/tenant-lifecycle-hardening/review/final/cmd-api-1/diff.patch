@@ -1,0 +1,791 @@
+diff --git a/controlplane/Makefile b/controlplane/Makefile
+index 2aabbc55..9cf3d982 100644
+--- a/controlplane/Makefile
++++ b/controlplane/Makefile
+@@ -1,7 +1,7 @@
+ # Control plane module tasks. Run from controlplane/.
+ #
+ # Root `go build ./...` / `go test ./...` never descend into this nested
+-# module; these targets (and ci/controlplane.yml) are the only checks that
++# module; these targets (and .github/workflows/controlplane.yml) are the only checks that
+ # cover it.
+ 
+ SHELL := /usr/bin/env bash
+@@ -31,9 +31,18 @@ manifests: ## Generate the Tenant CRD, the operator ClusterRole/Role and the per
+ 	$(CONTROLLER_GEN) rbac:roleName=controlplane-operator paths=./internal/controller/... output:rbac:artifacts:config=$(DEPLOY_DIR)/base/rbac
+ 	$(CONTROLLER_GEN) rbac:roleName=controlplane-tenant-workload paths=./internal/tenantrbac/... output:rbac:artifacts:config=$(DEPLOY_DIR)/base/rbac/tenant-workload
+ 
++# Every path controller-gen writes to (generate and manifests above).
++GENERATED_PATHS := ./api $(DEPLOY_DIR)/base/crd $(DEPLOY_DIR)/base/rbac
++
+ .PHONY: verify-generated
+-verify-generated: generate manifests ## Fail if generated files are stale.
+-	git diff --exit-code -- . $(DEPLOY_DIR)/base/crd $(DEPLOY_DIR)/base/rbac
++verify-generated: generate manifests ## Fail if generated files are stale or new generated files are untracked (W-05).
++	git diff --exit-code -- . $(GENERATED_PATHS)
++	@changed=$$(git status --porcelain --untracked-files=all -- $(GENERATED_PATHS)); \
++	if [ -n "$$changed" ]; then \
++		echo "verify-generated: generated output is not committed (untracked or modified):"; \
++		echo "$$changed"; \
++		exit 1; \
++	fi
+ 
+ ##@ Checks
+ 
+@@ -77,5 +86,9 @@ import-guard: ## Constraint controlplane-isolated-from-core: only gen/client/v1
+ deploy-render: ## kustomize build every entry point under deploy/ and check for Secret data.
+ 	./hack/check-deploy.sh $(DEPLOY_DIR)
+ 
++.PHONY: monitoring-render
++monitoring-render: ## DB-1: ServiceMonitor relabel check on overlays/dev-monitoring, plus its negative control.
++	./hack/check_monitoring_render.sh
++
+ .PHONY: ci
+-ci: verify-generated vet build import-guard test test-postgres test-race lint deploy-render
++ci: verify-generated vet build import-guard test test-postgres test-race lint deploy-render monitoring-render
+diff --git a/controlplane/README.md b/controlplane/README.md
+new file mode 100644
+index 00000000..141c6ed2
+--- /dev/null
++++ b/controlplane/README.md
+@@ -0,0 +1,48 @@
++# controlplane
++
++The multi-tenant control plane: a Kubernetes operator that provisions,
++routes and manages one headscale instance per `Tenant`. It is a nested Go
++module (`github.com/juanfont/headscale/controlplane`) that talks to tenant
++headscale instances only through the HTTP `/api/v1` client in
++`gen/client/v1`; it never imports `hscontrol`.
++
++Deployment manifests live in `../deploy` (see `../deploy/base/README.md`).
++
++## Building
++
++The operator is built **only by its Dockerfile**:
++
++```sh
++# from the repository root (go.mod replaces the core module with ../)
++docker build -f controlplane/Dockerfile -t headscale-controlplane:dev .
++```
++
++The root `flake.nix` has no package for the operator, and the root
++`flakehashes.json` vendor hash does not cover `controlplane/go.mod`;
++`nix build` builds headscale only. This is a recorded operator decision
++(D-04, 2026-11-14), not an omission: keep it this way unless that decision
++is revisited, in which case a nix package and its own vendor hash must be
++added together.
++
++For local work, `make build` writes `bin/operator` with the Go toolchain
++pinned in `go.mod`.
++
++## Checks
++
++Run from this directory. The root `go build ./...` and `go test ./...`
++never descend into this module, so these targets are the only checks that
++cover it:
++
++| Target | What it runs |
++| --- | --- |
++| `make verify-generated` | regenerates DeepCopy, CRD and RBAC output and fails on any diff or untracked generated file |
++| `make vet build test` | `go vet`, the operator build, unit and envtest tests |
++| `make test-postgres` | provisioner integration tests against a real Postgres (Docker required) |
++| `make test-race` | the test suite under the race detector |
++| `make lint` | `golangci-lint` (v2) |
++| `make deploy-render` | `kustomize build` of every `deploy/` entry point plus policy checks |
++| `make monitoring-render` | `hack/check_monitoring_render.sh`: the ServiceMonitor relabel check and its negative control |
++
++CI runs the same checks in `.github/workflows/controlplane.yml`, path
++filtered to `controlplane/**` and `deploy/**`. That workflow is kept out of
++upstream headscale pull requests.
+diff --git a/controlplane/api/v1alpha1/groupversion_info.go b/controlplane/api/v1alpha1/groupversion_info.go
+index f03f19ff..e647697d 100644
+--- a/controlplane/api/v1alpha1/groupversion_info.go
++++ b/controlplane/api/v1alpha1/groupversion_info.go
+@@ -7,8 +7,9 @@
+ package v1alpha1
+ 
+ import (
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/apimachinery/pkg/runtime/schema"
+-	"sigs.k8s.io/controller-runtime/pkg/scheme"
+ )
+ 
+ var (
+@@ -16,8 +17,18 @@ var (
+ 	GroupVersion = schema.GroupVersion{Group: "tenancy.know-me.tools", Version: "v1alpha1"}
+ 
+ 	// SchemeBuilder adds the types of this package to a runtime.Scheme.
+-	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
++	SchemeBuilder = runtime.NewSchemeBuilder(addKnownTypes)
+ 
+ 	// AddToScheme adds the types in this group-version to the given scheme.
+ 	AddToScheme = SchemeBuilder.AddToScheme
+ )
++
++// addKnownTypes registers Tenant and TenantList, and the meta types every
++// group-version carries, as controller-runtime's deprecated scheme.Builder
++// did.
++func addKnownTypes(s *runtime.Scheme) error {
++	s.AddKnownTypes(GroupVersion, &Tenant{}, &TenantList{})
++	metav1.AddToGroupVersion(s, GroupVersion)
++
++	return nil
++}
+diff --git a/controlplane/api/v1alpha1/tenant_types.go b/controlplane/api/v1alpha1/tenant_types.go
+index 26a0c602..94ffc610 100644
+--- a/controlplane/api/v1alpha1/tenant_types.go
++++ b/controlplane/api/v1alpha1/tenant_types.go
+@@ -34,9 +34,14 @@ const (
+ 	// namespace routes <name>.<base-domain> to the tenant Service and that
+ 	// the shared Gateway has accepted it with all references resolved.
+ 	ConditionRouteReady = "RouteReady"
+-	// ConditionDeleting is set when deletion has been requested. It is always
+-	// False in this release, with reason DeletionNotSupported.
++	// ConditionDeleting is set when deletion has been requested. Its reasons
++	// are GracePeriod (quiesced, data kept until status.purgeAfter), Purging
++	// and PurgeFailed.
+ 	ConditionDeleting = "Deleting"
++	// ConditionSuspended reports whether the tenant is suspended
++	// (spec.suspend). While it is True, Ready is False with reason
++	// Suspended.
++	ConditionSuspended = "Suspended"
+ )
+ 
+ // Condition reasons. Reasons are CamelCase machine-readable values.
+@@ -58,6 +63,31 @@ const (
+ 	ReasonRBACConflict = "RBACConflict"
+ )
+ 
++// Lifecycle reasons: deletion (on Deleting), suspension (on Ready and
++// Suspended) and per-tenant upgrade (on InstanceReady).
++const (
++	// ReasonGracePeriod means the deleted tenant is quiesced and its data is
++	// kept until status.purgeAfter.
++	ReasonGracePeriod = "GracePeriod"
++	// ReasonPurging means the grace period has ended and the tenant's
++	// database, namespace and address prefixes are being released.
++	ReasonPurging = "Purging"
++	// ReasonPurgeFailed means a purge step failed; it is retried and the
++	// finalizer stays until every step has completed.
++	ReasonPurgeFailed = "PurgeFailed"
++	// ReasonSuspended means spec.suspend is true: the instance is scaled to
++	// zero, /verify denies the tenant's nodes, and all data and the route are
++	// kept.
++	ReasonSuspended = "Suspended"
++	// ReasonResumed is the Suspended=False reason after spec.suspend is
++	// cleared on a Tenant that had been suspended.
++	ReasonResumed = "Resumed"
++	// ReasonUpgrading means the instance Deployment is rolling out a new
++	// headscale image; status.headscaleImage keeps the previous image until
++	// the rollout completes.
++	ReasonUpgrading = "Upgrading"
++)
++
+ // Reasons reported on the DatabaseReady condition.
+ //
+ //nolint:gosec // G101: condition reasons, not credentials.
+@@ -121,8 +151,9 @@ const (
+ 	ReasonRouteNotAccepted = "RouteNotAccepted"
+ )
+ 
+-// DeletionGuardFinalizer holds every Tenant: deletion is unsupported in this
+-// release, so the operator never removes it.
++// DeletionGuardFinalizer holds every Tenant until its resources are released:
++// on deletion the operator quiesces the tenant, waits out the grace period,
++// purges its database, role, namespace and prefixes, and only then removes it.
+ const DeletionGuardFinalizer = "tenancy.know-me.tools/deletion-guard"
+ 
+ // Labels the operator puts on objects it creates for a tenant.
+@@ -146,13 +177,44 @@ const (
+ // namespace.
+ const AnnotationTenantUID = "tenancy.know-me.tools/tenant-uid"
+ 
++// AnnotationPurgeAfter carries, on a deleted Tenant, the RFC 3339 time after
++// which its resources are purged. The operator writes it on every deletion
++// reconcile, with D the deletion timestamp and G --deletion-grace-period:
++//
++//   - At the first quiesce (status.purgeAfter not yet set) any value already
++//     present is ignored, and it becomes max(D + G, first quiesce + G).
++//   - After that it is max(D + G, status.purgeAfter, its own current value):
++//     setting it later extends the grace period, and the extension is kept;
++//     setting it earlier, or to a value that does not parse, is overwritten.
++//
++// The grace period is therefore never shortened, by an edit or by an
++// operator restart; a longer --deletion-grace-period extends one in flight.
++// The value is rounded up to whole seconds. status.purgeAfter records the
++// same time.
++const AnnotationPurgeAfter = "tenancy.know-me.tools/purge-after"
++
+ // TenantSpec is the desired state of a Tenant.
+ //
+ // The tenant name (metadata.name) is the tenant's identity: every derived
+ // identifier (namespace, database, hostname, MagicDNS domain) is computed
+-// from it. The spec has no fields yet; later changes add optional fields
+-// without breaking existing objects.
+-type TenantSpec struct{}
++// from it. Every spec field is optional, so an empty spec is valid.
++type TenantSpec struct {
++	// Suspend scales the tenant's headscale instance to zero and makes the
++	// shared relay deny its nodes, keeping its data and route. Ignored once
++	// the Tenant is being deleted. Absent and false are the same.
++	// +kubebuilder:default=false
++	// +optional
++	Suspend bool `json:"suspend,omitempty"`
++
++	// HeadscaleImage overrides the operator's --headscale-image for this
++	// tenant. It must be pinned by digest: <repo>[:tag]@sha256:<64 lowercase
++	// hex>. Whether the image exists is not checked at admission. Empty
++	// means the operator default.
++	// +kubebuilder:validation:MaxLength=512
++	// +kubebuilder:validation:XValidation:rule=`self.matches('^[^@\\s]+(:[^@\\s/]+)?@sha256:[a-f0-9]{64}$')`,message="headscaleImage must be pinned by digest: <repo>[:tag]@sha256:<64 lowercase hex>"
++	// +optional
++	HeadscaleImage string `json:"headscaleImage,omitempty"`
++}
+ 
+ // TenantStatus is the observed state of a Tenant.
+ type TenantStatus struct {
+@@ -204,6 +266,19 @@ type TenantStatus struct {
+ 	// never the key.
+ 	// +optional
+ 	PreAuthKeySecret string `json:"preAuthKeySecret,omitempty"`
++
++	// PurgeAfter is, for a deleted Tenant, the time after which its
++	// resources are purged. It is written by the operator only, and holds
++	// the same time as annotation tenancy.know-me.tools/purge-after (see
++	// AnnotationPurgeAfter for how that time is computed; it never moves
++	// earlier).
++	// +optional
++	PurgeAfter *metav1.Time `json:"purgeAfter,omitempty"`
++
++	// HeadscaleImage is the image the tenant's instance has fully rolled
++	// out. It changes only after a rollout completes.
++	// +optional
++	HeadscaleImage string `json:"headscaleImage,omitempty"`
+ }
+ 
+ // Tenant is one isolated headscale tailnet served by its own headscale
+@@ -226,6 +301,7 @@ type Tenant struct {
+ 	metav1.TypeMeta   `json:",inline"`
+ 	metav1.ObjectMeta `json:"metadata,omitempty"`
+ 
++	// +kubebuilder:default={}
+ 	// +optional
+ 	Spec TenantSpec `json:"spec,omitempty"`
+ 	// +optional
+@@ -240,7 +316,3 @@ type TenantList struct {
+ 	metav1.ListMeta `json:"metadata,omitempty"`
+ 	Items           []Tenant `json:"items"`
+ }
+-
+-func init() {
+-	SchemeBuilder.Register(&Tenant{}, &TenantList{})
+-}
+diff --git a/controlplane/cmd/operator/main.go b/controlplane/cmd/operator/main.go
+index 07c3dc42..9a23f54f 100644
+--- a/controlplane/cmd/operator/main.go
++++ b/controlplane/cmd/operator/main.go
+@@ -9,17 +9,20 @@
+ package main
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"flag"
+ 	"fmt"
++	"math"
++	"net"
++	"net/http"
+ 	"os"
+ 	"regexp"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+-	appsv1 "k8s.io/api/apps/v1"
+ 	corev1 "k8s.io/api/core/v1"
+-	networkingv1 "k8s.io/api/networking/v1"
+ 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ 	"k8s.io/apimachinery/pkg/api/resource"
+ 	"k8s.io/apimachinery/pkg/labels"
+@@ -68,6 +71,52 @@ type options struct {
+ 	tenantDBConnectionLimit int
+ 	instance                instanceOptions
+ 	verify                  verifyOptions
++	lifecycle               lifecycleOptions
++}
++
++// lifecycleOptions are the tenant lifecycle flags. Both take headscale's
++// duration syntax, as --api-key-expiration does (so 7d and 168h are equal).
++type lifecycleOptions struct {
++	deletionGracePeriod string
++	prefixQuarantine    string
++}
++
++// Lifecycle flag defaults (operator decisions 2026-11-14).
++const (
++	defaultDeletionGracePeriod = "168h"
++	defaultPrefixQuarantine    = "720h"
++)
++
++func bindLifecycleFlags(fs *flag.FlagSet, o *lifecycleOptions) {
++	fs.StringVar(&o.deletionGracePeriod, "deletion-grace-period", defaultDeletionGracePeriod,
++		"How long a deleted Tenant is kept quiesced (instance scaled to zero, data kept) before its database, "+
++			"namespace and address prefixes are purged, in headscale's duration syntax (e.g. 7d, 168h); must be greater than zero.")
++	fs.StringVar(&o.prefixQuarantine, "prefix-quarantine", defaultPrefixQuarantine,
++		"How long a purged tenant's address prefixes stay unavailable for reallocation, in headscale's duration syntax "+
++			"(e.g. 30d, 720h); 0 makes them reusable at once.")
++}
++
++// config validates the lifecycle flags; every error names its flag.
++func (o lifecycleOptions) config() (controller.LifecycleConfig, error) {
++	grace, err := parseHeadscaleDuration(o.deletionGracePeriod)
++	if err != nil {
++		return controller.LifecycleConfig{}, fmt.Errorf("--deletion-grace-period: %w", err)
++	}
++
++	if grace <= 0 {
++		return controller.LifecycleConfig{}, fmt.Errorf("--deletion-grace-period %q must be greater than zero", o.deletionGracePeriod)
++	}
++
++	quarantine, err := parseHeadscaleDuration(o.prefixQuarantine)
++	if err != nil {
++		return controller.LifecycleConfig{}, fmt.Errorf("--prefix-quarantine: %w", err)
++	}
++
++	if quarantine < 0 {
++		return controller.LifecycleConfig{}, fmt.Errorf("--prefix-quarantine %q must not be negative", o.prefixQuarantine)
++	}
++
++	return controller.LifecycleConfig{DeletionGracePeriod: grace, PrefixQuarantine: quarantine}, nil
+ }
+ 
+ // verifyOptions configure the DERP client verification fan-out
+@@ -136,6 +185,7 @@ func (o verifyOptions) config() (cfg verify.Config, enabled bool, err error) {
+ type instanceOptions struct {
+ 	baseDomain           string
+ 	image                string
++	allowedRepositories  string
+ 	apiKeyExpiration     string
+ 	preAuthKeyExpiration time.Duration
+ 	logLevel             string
+@@ -168,6 +218,10 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
+ 	fs.StringVar(&o.image, "headscale-image", "",
+ 		"Required. headscale image for tenant instances, pinned by digest (<repo>[:tag]@sha256:<64 hex>). "+
+ 			"There is no default: released images up to 0.29.x do not serve the HTTP /api/v1 this operator calls.")
++	fs.StringVar(&o.allowedRepositories, "allowed-image-repositories", "",
++		"Comma-separated image repositories (or prefixes ending in \"/\") a Tenant's spec.headscaleImage may come from. "+
++			"Empty means the repository of --headscale-image (everything before \"@\", minus any :tag). "+
++			"--headscale-image itself is always allowed.")
+ 	fs.StringVar(&o.apiKeyExpiration, "api-key-expiration", controller.DefaultAPIKeyExpiration,
+ 		"Lifetime of minted admin API keys, in headscale's duration syntax (e.g. 90d, 720h).")
+ 	fs.DurationVar(&o.preAuthKeyExpiration, "preauth-key-expiration", controller.DefaultPreAuthKeyExpiration,
+@@ -181,7 +235,7 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
+ 		"Namespace of the Gateway data-plane (Envoy proxy) pods admitted to tenant instances on port 8080. "+
+ 			"Envoy Gateway runs them in its own namespace, whatever the Gateway's namespace.")
+ 	fs.StringVar(&o.gatewayPodSelector, "gateway-pod-selector", defaultGatewayPodSelector,
+-		"Label selector (k=v,…) of the Gateway's Envoy proxy pods; empty admits every pod in --gateway-namespace.")
++		"Label selector (k=v,…) of the Gateway's Envoy proxy pods in --gateway-namespace; must not be empty.")
+ 	fs.StringVar(&o.gatewayRef, "gateway", workload.DefaultGatewayNamespace+"/"+workload.DefaultGatewayName,
+ 		"Shared Gateway (<namespace>/<name>) tenant HTTPRoutes attach to.")
+ 	fs.StringVar(&o.gatewayListener, "gateway-listener", workload.DefaultGatewayListener,
+@@ -216,6 +270,82 @@ var defaultGatewayPodSelector = labels.SelectorFromSet(
+ // accepts (Prometheus model durations).
+ var headscaleDuration = regexp.MustCompile(`^([0-9]+(ms|s|m|h|d|w|y))+$`)
+ 
++// headscaleDurationTerm is one <number><unit> term of a headscaleDuration.
++var headscaleDurationTerm = regexp.MustCompile(`([0-9]+)(ms|s|m|h|d|w|y)`)
++
++// validateAPIKeyExpiration requires a headscaleDuration greater than zero
++// (final review W-04): every unit is positive, so the duration is positive
++// exactly when some term's number is. "0d" or "0h0m" would mint keys that
++// are expired on creation.
++func validateAPIKeyExpiration(value string) error {
++	if !headscaleDuration.MatchString(value) {
++		return fmt.Errorf("--api-key-expiration %q is not a duration like 90d", value)
++	}
++
++	for _, term := range headscaleDurationTerm.FindAllStringSubmatch(value, -1) {
++		n, err := strconv.ParseUint(term[1], 10, 64)
++		if err != nil {
++			return fmt.Errorf("--api-key-expiration %q: %w", value, err)
++		}
++
++		if n > 0 {
++			return nil
++		}
++	}
++
++	return fmt.Errorf("--api-key-expiration %q must be greater than zero", value)
++}
++
++// headscaleDurationUnits maps the units of headscaleDuration to their
++// length; d, w and y are 24h, 7d and 365d, as in Prometheus model durations.
++var headscaleDurationUnits = map[string]time.Duration{
++	"ms": time.Millisecond,
++	"s":  time.Second,
++	"m":  time.Minute,
++	"h":  time.Hour,
++	"d":  24 * time.Hour,
++	"w":  7 * 24 * time.Hour,
++	"y":  365 * 24 * time.Hour,
++}
++
++// parseHeadscaleDuration parses a headscaleDuration with an optional
++// leading minus sign; a bare "0" is zero, as in Prometheus model durations.
++// The sign is accepted so that a negative value is refused by the caller's
++// range check, with a message naming the flag, rather than as a syntax
++// error.
++func parseHeadscaleDuration(value string) (time.Duration, error) {
++	body, negative := strings.CutPrefix(value, "-")
++	if body == "0" {
++		return 0, nil
++	}
++
++	if !headscaleDuration.MatchString(body) {
++		return 0, fmt.Errorf("%q is not a duration like 7d or 168h", value)
++	}
++
++	var total time.Duration
++
++	for _, term := range headscaleDurationTerm.FindAllStringSubmatch(body, -1) {
++		n, err := strconv.ParseInt(term[1], 10, 64)
++		if err != nil {
++			return 0, fmt.Errorf("%q: %w", value, err)
++		}
++
++		unit := headscaleDurationUnits[term[2]]
++		if n > (math.MaxInt64-int64(total))/int64(unit) {
++			return 0, fmt.Errorf("%q is out of range", value)
++		}
++
++		total += time.Duration(n) * unit
++	}
++
++	if negative {
++		total = -total
++	}
++
++	return total, nil
++}
++
+ func selector(flagName, value string) (map[string]string, error) {
+ 	set, err := labels.ConvertSelectorToLabelsMap(value)
+ 	if err != nil {
+@@ -262,8 +392,13 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
+ 		return controller.InstanceConfig{}, fmt.Errorf("--headscale-image: %w", err)
+ 	}
+ 
+-	if !headscaleDuration.MatchString(o.apiKeyExpiration) {
+-		return controller.InstanceConfig{}, fmt.Errorf("--api-key-expiration %q is not a duration like 90d", o.apiKeyExpiration)
++	allowed, err := parseAllowedImageRepositories(o.allowedRepositories, o.image)
++	if err != nil {
++		return controller.InstanceConfig{}, err
++	}
++
++	if err := validateAPIKeyExpiration(o.apiKeyExpiration); err != nil {
++		return controller.InstanceConfig{}, err
+ 	}
+ 
+ 	if o.preAuthKeyExpiration <= 0 {
+@@ -297,18 +432,42 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
+ 	}
+ 
+ 	return controller.InstanceConfig{
+-		BaseDomain:           o.baseDomain,
+-		Image:                o.image,
+-		Network:              network,
+-		DERP:                 derp,
+-		LogLevel:             o.logLevel,
+-		StorageSize:          size,
+-		StorageClassName:     o.storageClass,
+-		APIKeyExpiration:     o.apiKeyExpiration,
+-		PreAuthKeyExpiration: o.preAuthKeyExpiration,
++		BaseDomain:               o.baseDomain,
++		Image:                    o.image,
++		AllowedImageRepositories: allowed,
++		Network:                  network,
++		DERP:                     derp,
++		LogLevel:                 o.logLevel,
++		StorageSize:              size,
++		StorageClassName:         o.storageClass,
++		APIKeyExpiration:         o.apiKeyExpiration,
++		PreAuthKeyExpiration:     o.preAuthKeyExpiration,
+ 	}, nil
+ }
+ 
++// parseAllowedImageRepositories parses --allowed-image-repositories. An
++// empty value means the repository of the default image (threat model
++// L14); an explicit value must list only valid repositories or prefixes.
++func parseAllowedImageRepositories(value, defaultImage string) ([]string, error) {
++	if strings.TrimSpace(value) == "" {
++		return []string{workload.ImageRepository(defaultImage)}, nil
++	}
++
++	parts := strings.Split(value, ",")
++	allowed := make([]string, 0, len(parts))
++
++	for _, part := range parts {
++		prefix := strings.TrimSpace(part)
++		if err := workload.ValidateRepositoryPrefix(prefix); err != nil {
++			return nil, fmt.Errorf("--allowed-image-repositories: %w", err)
++		}
++
++		allowed = append(allowed, prefix)
++	}
++
++	return allowed, nil
++}
++
+ func (o instanceOptions) networkConfig(operatorNamespace string) (workload.NetworkConfig, error) {
+ 	cfg := workload.DefaultNetworkConfig(operatorNamespace)
+ 
+@@ -372,6 +531,7 @@ func run() error {
+ 			"New tenant roles are refused while (tenant roles + 1) x this limit exceeds max_connections - superuser_reserved_connections - 5.")
+ 	bindInstanceFlags(flag.CommandLine, &opts.instance)
+ 	bindVerifyFlags(flag.CommandLine, &opts.verify)
++	bindLifecycleFlags(flag.CommandLine, &opts.lifecycle)
+ 
+ 	zapOpts := zap.Options{}
+ 	zapOpts.BindFlags(flag.CommandLine)
+@@ -460,6 +620,11 @@ func start(opts options) error {
+ 		return err
+ 	}
+ 
++	lifecycle, err := opts.lifecycle.config()
++	if err != nil {
++		return err
++	}
++
+ 	restConfig := ctrl.GetConfigOrDie()
+ 
+ 	watchRoutes, err := gatewayAPIInstalled(restConfig)
+@@ -467,19 +632,9 @@ func start(opts options) error {
+ 		return err
+ 	}
+ 
+-	// Only objects the operator labels are cached; the reconciler reads
+-	// namespaces and NetworkPolicies it may not own through the API reader.
+-	managed := labels.SelectorFromSet(labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue})
+-
+-	byObject := map[client.Object]cache.ByObject{
+-		&corev1.Namespace{}:           {Label: managed},
+-		&networkingv1.NetworkPolicy{}: {Label: managed},
+-		&appsv1.Deployment{}:          {Label: managed},
+-	}
+-	if watchRoutes {
+-		byObject[&gatewayv1.HTTPRoute{}] = cache.ByObject{Label: managed}
+-	} else {
+-		ctrl.Log.WithName("setup").Info("Gateway API not installed; HTTPRoutes are not watched and RouteReady reports GatewayAPIUnavailable",
++	if !watchRoutes {
++		ctrl.Log.WithName("setup").Info("Gateway API not installed; RouteReady reports GatewayAPIUnavailable "+
++			"and HTTPRoutes are watched once the API is discovered",
+ 			"groupVersion", gatewayv1.GroupVersion.String())
+ 	}
+ 
+@@ -491,14 +646,16 @@ func start(opts options) error {
+ 		LeaderElectionID:              leaderElectionID,
+ 		LeaderElectionNamespace:       opts.namespace,
+ 		LeaderElectionReleaseOnCancel: true,
+-		Cache:                         cache.Options{ByObject: byObject},
++		Cache:                         managerCacheOptions(),
++		Client:                        managerClientOptions(),
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("create manager: %w", err)
+ 	}
+ 
+ 	allocator, err := ipam.NewAllocator(mgr.GetAPIReader(), mgr.GetClient(),
+-		types.NamespacedName{Namespace: opts.namespace, Name: opts.ledgerName})
++		types.NamespacedName{Namespace: opts.namespace, Name: opts.ledgerName},
++		ipam.WithQuarantine(lifecycle.PrefixQuarantine))
+ 	if err != nil {
+ 		return fmt.Errorf("create address allocator: %w", err)
+ 	}
+@@ -527,11 +684,14 @@ func start(opts options) error {
+ 		WatchRoutes:             watchRoutes,
+ 		OperatorServiceAccount:  types.NamespacedName{Namespace: opts.namespace, Name: opts.serviceAccount},
+ 		TenantDBConnectionLimit: opts.tenantDBConnectionLimit,
++		Lifecycle:               lifecycle,
+ 	}
+ 	if err := reconciler.SetupWithManager(mgr); err != nil {
+ 		return fmt.Errorf("set up tenant controller: %w", err)
+ 	}
+ 
++	warnIfNamespaceGuardBroken(mgr.GetAPIReader())
++
+ 	if verifyEnabled {
+ 		if err := addVerifyServer(mgr, opts.verify.addr, verifyConfig); err != nil {
+ 			return err
+@@ -544,14 +704,17 @@ func start(opts options) error {
+ 		return fmt.Errorf("add health check: %w", err)
+ 	}
+ 
+-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+-		return fmt.Errorf("add ready check: %w", err)
++	if err := addReadyChecks(mgr, opts.verify.addr, verifyEnabled); err != nil {
++		return err
+ 	}
+ 
+ 	ctrl.Log.WithName("setup").Info("starting manager", "namespace", opts.namespace,
+ 		"pool", allocator.Pool().Fingerprint(), "postgresAdminSecret", adminSecret.String(),
+ 		"baseDomain", instance.BaseDomain, "headscaleImage", instance.Image,
+-		"gateway", gateway.String(), "watchRoutes", watchRoutes)
++		"allowedImageRepositories", instance.AllowedImageRepositories,
++		"gateway", gateway.String(), "watchRoutes", watchRoutes,
++		"deletionGracePeriod", lifecycle.DeletionGracePeriod.String(),
++		"prefixQuarantine", lifecycle.PrefixQuarantine.String())
+ 
+ 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+ 		return fmt.Errorf("run manager: %w", err)
+@@ -560,6 +723,130 @@ func start(opts options) error {
+ 	return nil
+ }
+ 
++// managerCacheOptions restricts every informer to objects the operator
++// labels (final review W-02). Tenants are the only exception: they are not
++// labelled, and the reconciler and /verify read them from the cache. The
++// default selector also covers HTTPRoutes, whose informer may only be
++// created after the Gateway API is discovered (D-02), and any type a later
++// change reads through the cached client by mistake. The reconciler reads
++// namespaces and NetworkPolicies it may not own through the API reader.
++func managerCacheOptions() cache.Options {
++	managed := labels.SelectorFromSet(labels.Set{tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue})
++
++	return cache.Options{
++		DefaultLabelSelector: managed,
++		ByObject: map[client.Object]cache.ByObject{
++			&tenancyv1alpha1.Tenant{}: {Label: labels.Everything()},
++		},
++	}
++}
++
++// managerClientOptions makes the cached client read Secrets and ConfigMaps
++// straight from the API server, so no Secret or ConfigMap informer is ever
++// created (W-02): a cluster-wide one would need list/watch on every Secret,
++// which the shipped RBAC does not grant and must not. The operator reads
++// exactly two objects of these kinds in its own namespace (the admin Secret
++// and the address ledger) plus its tenant Secrets, all by name.
++func managerClientOptions() client.Options {
++	return client.Options{
++		Cache: &client.CacheOptions{
++			DisableFor: []client.Object{&corev1.Secret{}, &corev1.ConfigMap{}},
++		},
++	}
++}
++
++// guardCheckTimeout bounds the start-up read of the namespace delete guard.
++const guardCheckTimeout = 10 * time.Second
++
++// warnIfNamespaceGuardBroken checks, once at start, the admission policy
++// and binding that every tenant purge checks before it deletes anything
++// (security review R-03). A failure is logged, never fatal: the operator
++// still provisions tenants, and each purge fails closed on the same check
++// until the guard is fixed. The reader is uncached and works before the
++// manager starts.
++func warnIfNamespaceGuardBroken(reader client.Reader) {
++	ctx, cancel := context.WithTimeout(context.Background(), guardCheckTimeout)
++	defer cancel()
++
++	if err := controller.CheckNamespaceDeleteGuard(ctx, reader); err != nil {
++		ctrl.Log.WithName("setup").Error(err, "WARNING: namespace delete guard check failed; tenant purges will stop "+
++			"before dropping anything until ValidatingAdmissionPolicy and binding "+controller.NamespaceIdentityPolicy+
++			" are installed as shipped in deploy/base/admission")
++	}
++}
++
++// readyCheckTimeout bounds each readiness check.
++const readyCheckTimeout = time.Second
++
++// addReadyChecks makes readiness mean "able to answer": the informer cache
++// has synced (the /verify fan-out and the reconciler read Tenants from it)
++// and, when enabled, the /verify listener accepts connections (final review
++// W-03). /verify does not need leader election (verify.Server), so every
++// replica becomes ready and serves it.
++func addReadyChecks(mgr ctrl.Manager, verifyAddr string, verifyEnabled bool) error {
++	if err := mgr.AddReadyzCheck("informer-cache", cacheSyncCheck(mgr.GetCache())); err != nil {
++		return fmt.Errorf("add cache ready check: %w", err)
++	}
++
++	if !verifyEnabled {
++		return nil
++	}
++
++	if err := mgr.AddReadyzCheck("verify-listener", listenerCheck(verifyAddr)); err != nil {
++		return fmt.Errorf("add /verify ready check: %w", err)
++	}
++
++	return nil
++}
++
++// cacheSyncer is the part of cache.Cache cacheSyncCheck needs.
++type cacheSyncer interface {
++	WaitForCacheSync(ctx context.Context) bool
++}
++
++// cacheSyncCheck passes once the informer cache has synced.
++func cacheSyncCheck(c cacheSyncer) healthz.Checker {
++	return func(req *http.Request) error {
++		ctx, cancel := context.WithTimeout(req.Context(), readyCheckTimeout)
++		defer cancel()
++
++		if !c.WaitForCacheSync(ctx) {
++			return errors.New("informer cache has not synced")
++		}
++
++		return nil
++	}
++}
++
++// listenerCheck passes when a TCP connection to addr succeeds. An address
++// without a host, or with an unspecified one, is dialled on loopback.
++func listenerCheck(addr string) healthz.Checker {
++	host, port, err := net.SplitHostPort(addr)
++
++	return func(req *http.Request) error {
++		if err != nil {
++			return fmt.Errorf("/verify address %q: %w", addr, err)
++		}
++
++		target := host
++		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
++			target = "localhost"
++		}
++
++		ctx, cancel := context.WithTimeout(req.Context(), readyCheckTimeout)
++		defer cancel()
++
++		var d net.Dialer
++
++		conn, dialErr := d.DialContext(ctx, "tcp", net.JoinHostPort(target, port))
++		if dialErr != nil {
++			return fmt.Errorf("/verify listener %s is not accepting connections: %w", addr, dialErr)
++		}
++
++		return conn.Close()
++	}
++}
++
+ // addVerifyServer adds the /verify fan-out as its own Runnable. It reads
+ // Ready Tenants from the manager's cache, which the Tenant controller
+ // already populates, and registers its metrics with controller-runtime's
+diff --git a/controlplane/go.mod b/controlplane/go.mod
+index b4c353f8..5c826284 100644
+--- a/controlplane/go.mod
++++ b/controlplane/go.mod
+@@ -13,6 +13,7 @@ require (
+ 	github.com/juanfont/headscale v0.0.0-00010101000000-000000000000
+ 	github.com/ory/dockertest/v3 v3.12.0
+ 	github.com/prometheus/client_golang v1.25.0
++	github.com/prometheus/client_model v0.6.3
+ 	github.com/stretchr/testify v1.12.1
+ 	go.yaml.in/yaml/v3 v3.0.5
+ 	golang.org/x/time v0.16.0
+@@ -94,7 +95,6 @@ require (
+ 	github.com/opencontainers/runc v1.3.2 // indirect
+ 	github.com/pandatix/go-abnf v0.5.1 // indirect
+ 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
+-	github.com/prometheus/client_model v0.6.3 // indirect
+ 	github.com/prometheus/common v0.73.0 // indirect
+ 	github.com/prometheus/procfs v0.22.0 // indirect
+ 	github.com/sirupsen/logrus v1.10.2 // indirect

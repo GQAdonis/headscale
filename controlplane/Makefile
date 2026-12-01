@@ -57,6 +57,7 @@ vet:
 .PHONY: build
 build:
 	go build -o $(BIN_DIR)/operator ./cmd/operator
+	go build -o $(BIN_DIR)/headscale-mcp ./cmd/headscale-mcp
 
 .PHONY: test
 test: ## Unit and envtest tests; envtest is required here, never skipped.

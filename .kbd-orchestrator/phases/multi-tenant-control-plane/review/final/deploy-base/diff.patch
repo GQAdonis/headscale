@@ -1,0 +1,1500 @@
+diff --git a/deploy/base/README.md b/deploy/base/README.md
+new file mode 100644
+index 00000000..d12901a3
+--- /dev/null
++++ b/deploy/base/README.md
+@@ -0,0 +1,94 @@
++# deploy/base
++
++The cloud- and environment-agnostic operator install. Overlays
++(`deploy/overlays/<env>`) set the image, replicas, resources, the API server
++address and anything cluster-specific. `controlplane/hack/check-deploy.sh`
++renders every entry point and fails on policy violations
++(`controlplane/hack/check_rendered.py`).
++
++## Admission policies
++
++All four are cluster-scoped `ValidatingAdmissionPolicy` objects
++(Kubernetes 1.30+), `failurePolicy: Fail`, bound with `validationActions:
++[Deny]`.
++
++| Policy | Where | What it refuses |
++|---|---|---|
++| `tenant-namespace-identity` | `admission/` | anyone but the operator setting or changing the tenant label or `tenant-uid` annotation; a tenant label `<t>` on any namespace but `tenant-<t>`; the operator writing a non-`tenant-*` namespace; the operator writing a namespace without `pod-security.kubernetes.io/enforce: restricted` and `enforce-version: latest` (re-review 6.6, NB1) |
++| `controlplane-operator-rolebinding-scope` | `admission/` | operator RoleBindings outside its own tenant namespaces, to any role but `controlplane-tenant-workload`, or for any subject but itself |
++| `tenant-service-type` | `admission/` | in tenant-labelled namespaces, any Service that is not `ClusterIP` or that sets `externalIPs` (LoadBalancer, NodePort, ExternalName; CVE-2020-8554 class; re-review 6.6, NM2) |
++| `tenant-route-hostnames` | `deploy/components/gateway` | tenant routes for another hostname or namespace, to another Gateway or backend, or with any filter (re-review 6.6, NL2) |
++
++The Pod Security pin constrains only the operator ServiceAccount. A cluster
++administrator can still relabel a tenant namespace deliberately; the
++operator restores `restricted`/`latest` on its next reconcile.
++
++## Upgrading from an operator that did not stamp ownership
++
++Security review 6.4 (M4, H1) and re-review 6.6 (NM1) bind tenant resources
++to the Tenant object's UID. The operator refuses anything it cannot
++attribute, and never repairs that on its own, so tenants provisioned by an
++older operator stop at `DatabaseRefused` or `NamespaceConflict` after the
++upgrade until an administrator vouches for them once:
++
++1. Namespace (`NamespaceConflict`, missing `tenancy.know-me.tools/tenant-uid`).
++   Only the operator ServiceAccount may write the annotation, so annotate by
++   impersonating it (cluster-admin can impersonate):
++
++   ```sh
++   t=alpha
++   uid=$(kubectl get tenant "$t" -o jsonpath='{.metadata.uid}')
++   kubectl --as=system:serviceaccount:controlplane-system:controlplane-operator \
++     annotate namespace "tenant-$t" "tenancy.know-me.tools/tenant-uid=$uid"
++   ```
++
++   The namespace must already carry `tenancy.know-me.tools/tenant=$t` and
++   Pod Security `restricted`/`latest` (older operators wrote both).
++
++2. Database (`DatabaseRefused`). Stamp the role; the operator then accepts
++   the unstamped database it owns and stamps that itself:
++
++   ```sh
++   psql -h <postgres> -U <admin> -d postgres \
++     -c "COMMENT ON ROLE hs_${t} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
++   ```
++
++   Do this only for a role and database you know belong to this Tenant
++   object (for example, the Tenant was never deleted and recreated). A
++   database already stamped with this UID needs nothing: its unstamped role
++   is stamped automatically.
++
++The same refusal protects against a Tenant that is deleted and recreated
++under the same name: the new object has a new UID and does not inherit the
++old namespace, role or database.
++
++## Residual exposures (documented, not prevented)
++
++- **Deployment env in other namespaces (re-review 6.6, NL3).** The operator
++  ClusterRole keeps cluster-wide `get/list/watch` on `deployments` (its
++  informer). Any credential written inline in a Deployment's `env` anywhere
++  in the cluster is readable by the operator. Keep credentials in Secrets
++  (`valueFrom.secretKeyRef`, `envFrom.secretRef`); the operator has no
++  cluster-wide Secret access.
++- **External Postgres (re-review 6.6, NL6).** NetworkPolicy
++  `controlplane-operator-egress` allows Postgres only at pods
++  `app.kubernetes.io/name=postgres` in namespace `controlplane-postgres`
++  (`spec.egress[1]`, the dev overlay's in-cluster server). With an external
++  or differently placed Postgres the operator cannot provision tenants until
++  an overlay replaces that peer, for example:
++
++  ```yaml
++  patches:
++    - target: {kind: NetworkPolicy, name: controlplane-operator-egress}
++      patch: |
++        - op: replace
++          path: /spec/egress/1/to
++          value:
++            - ipBlock: {cidr: 10.20.30.40/32}
++  ```
++
++  Keep the peer as narrow as the server's address allows. Tenant headscale
++  pods reach Postgres through the per-tenant NetworkPolicy the operator
++  writes from `--postgres-namespace` and `--postgres-pod-selector`; those
++  select pods only, so a Postgres outside the cluster also needs a change to
++  that policy, which the operator does not support today.
+diff --git a/deploy/base/admission/operator-rolebinding-scope.yaml b/deploy/base/admission/operator-rolebinding-scope.yaml
+new file mode 100644
+index 00000000..20704df8
+--- /dev/null
++++ b/deploy/base/admission/operator-rolebinding-scope.yaml
+@@ -0,0 +1,63 @@
++# Operator RoleBinding scope (security review 6.4, B1).
++#
++# The operator ClusterRole may create RoleBindings and bind ClusterRole
++# controlplane-tenant-workload (RBAC cannot restrict create by namespace or
++# name). This policy pins every RoleBinding the operator ServiceAccount
++# creates or updates to:
++#   - a tenant namespace: tenant-<t> whose own tenant label is <t> (the
++#     label itself is fenced by tenant-namespace-identity);
++#   - roleRef ClusterRole controlplane-tenant-workload;
++#   - exactly one subject, its own ServiceAccount.
++# So a compromised operator cannot grant itself (or anyone) tenant workload
++# rights in kube-system, default or any non-tenant namespace.
++#
++# The operator identity is matched by username; installing it under another
++# namespace or ServiceAccount needs an overlay patching matchConditions and
++# the subject check.
++# CEL note: Gateway API and RBAC fields named "namespace" are read as
++# x.namespace. The older escaped form x.__namespace__ does not resolve on
++# current API servers (has() is always false), which silently disabled the
++# namespace checks below; envtest TestRoutePolicy_NamespaceMustMatchLabel and
++# TestEnvtest_OperatorRBACScope exercise them.
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicy
++metadata:
++  name: controlplane-operator-rolebinding-scope
++spec:
++  failurePolicy: Fail
++  matchConstraints:
++    resourceRules:
++      - apiGroups: ["rbac.authorization.k8s.io"]
++        apiVersions: ["v1"]
++        operations: ["CREATE", "UPDATE"]
++        resources: ["rolebindings"]
++  matchConditions:
++    - name: operator
++      expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"
++  validations:
++    - expression: >-
++        request.namespace.startsWith('tenant-') && namespaceObject != null &&
++        has(namespaceObject.metadata.labels) &&
++        'tenancy.know-me.tools/tenant' in namespaceObject.metadata.labels &&
++        request.namespace == 'tenant-' + namespaceObject.metadata.labels['tenancy.know-me.tools/tenant']
++      message: "the controlplane operator may only bind roles in tenant namespaces labelled for their own tenant"
++      reason: Forbidden
++    - expression: "object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'controlplane-tenant-workload'"
++      message: "the controlplane operator may only bind ClusterRole controlplane-tenant-workload"
++      reason: Forbidden
++    - expression: >-
++        has(object.subjects) && size(object.subjects) == 1 &&
++        object.subjects[0].kind == 'ServiceAccount' &&
++        object.subjects[0].name == 'controlplane-operator' &&
++        has(object.subjects[0].namespace) &&
++        object.subjects[0].namespace == 'controlplane-system'
++      message: "the controlplane operator may only bind its own ServiceAccount"
++      reason: Forbidden
++---
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicyBinding
++metadata:
++  name: controlplane-operator-rolebinding-scope
++spec:
++  policyName: controlplane-operator-rolebinding-scope
++  validationActions: ["Deny"]
+diff --git a/deploy/base/admission/tenant-namespace-identity.yaml b/deploy/base/admission/tenant-namespace-identity.yaml
+new file mode 100644
+index 00000000..43050a4e
+--- /dev/null
++++ b/deploy/base/admission/tenant-namespace-identity.yaml
+@@ -0,0 +1,92 @@
++# Namespace identity fence (security review 6.4, H1 and L10).
++#
++# The tenant label (tenancy.know-me.tools/tenant) on a namespace is what the
++# shared Gateway's allowedRoutes, the route hostname policy, the Postgres
++# and metrics NetworkPolicies and the operator's adoption check trust. This
++# policy makes the label, and the tenant-uid annotation that binds the
++# namespace to one Tenant object, writable only by the operator, and only on
++# the namespace named after the tenant:
++#   1. nobody but the operator ServiceAccount may add, change or remove
++#      either value (on create or update);
++#   2. a tenant label <t> is allowed only on namespace tenant-<t>, whoever
++#      writes it (the operator cannot be tricked into labelling tenant-bravo
++#      for alpha);
++#   3. the operator may create or update only tenant-* namespaces. Its
++#      ClusterRole keeps cluster-wide `namespaces patch` (RBAC cannot scope
++#      by name prefix), so without this it could strip pod-security labels
++#      from kube-system or default (security review 6.4, B1 residual).
++#   4. every namespace the operator creates or updates keeps Pod Security
++#      `enforce: restricted` and `enforce-version: latest`, exactly the
++#      values ensureNamespace writes (controller/stages.go namespaceLabels).
++#      The operator can patch tenant-* namespaces and write Deployments in
++#      them; without this it could relabel tenant-alpha `privileged`, run a
++#      privileged hostPath pod and read node credentials (re-review 6.6,
++#      NB1). Others' writes are not constrained here: cluster admins may
++#      still change these labels deliberately.
++# The operator is identified by its ServiceAccount username; installing it
++# under another namespace or ServiceAccount needs an overlay patching
++# variables.isOperator (and controlplane-operator-rolebinding-scope).
++#
++# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
++# Kubernetes 1.30+). failurePolicy Fail: if the policy cannot be evaluated
++# the write is refused.
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicy
++metadata:
++  name: tenant-namespace-identity
++spec:
++  failurePolicy: Fail
++  matchConstraints:
++    resourceRules:
++      - apiGroups: [""]
++        apiVersions: ["v1"]
++        operations: ["CREATE", "UPDATE"]
++        resources: ["namespaces"]
++  variables:
++    - name: isOperator
++      expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"
++    - name: newT
++      expression: >-
++        has(object.metadata.labels) && 'tenancy.know-me.tools/tenant' in object.metadata.labels
++        ? object.metadata.labels['tenancy.know-me.tools/tenant'] : ''
++    - name: oldT
++      expression: >-
++        oldObject != null && has(oldObject.metadata.labels) && 'tenancy.know-me.tools/tenant' in oldObject.metadata.labels
++        ? oldObject.metadata.labels['tenancy.know-me.tools/tenant'] : ''
++    - name: newUID
++      expression: >-
++        has(object.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in object.metadata.annotations
++        ? object.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
++    - name: oldUID
++      expression: >-
++        oldObject != null && has(oldObject.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in oldObject.metadata.annotations
++        ? oldObject.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
++  validations:
++    - expression: "variables.isOperator || (variables.newT == variables.oldT && variables.newUID == variables.oldUID)"
++      message: "only the controlplane operator may set or change the tenancy.know-me.tools/tenant label or tenant-uid annotation"
++      reason: Forbidden
++    - expression: "variables.newT == '' || object.metadata.name == 'tenant-' + variables.newT"
++      messageExpression: "'the tenancy.know-me.tools/tenant label ' + variables.newT + ' is only allowed on namespace tenant-' + variables.newT"
++      reason: Forbidden
++    - expression: "!variables.isOperator || object.metadata.name.startsWith('tenant-')"
++      message: "the controlplane operator may only create or update tenant-* namespaces"
++      reason: Forbidden
++    # After rule 3 so a non-tenant namespace reports rule 3's message (the
++    # API server returns the first failed validation).
++    - expression: >-
++        !variables.isOperator ||
++        (has(object.metadata.labels) &&
++        'pod-security.kubernetes.io/enforce' in object.metadata.labels &&
++        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
++        'pod-security.kubernetes.io/enforce-version' in object.metadata.labels &&
++        object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
++      message: "the controlplane operator must keep pod-security.kubernetes.io/enforce=restricted and enforce-version=latest on tenant namespaces"
++      reason: Forbidden
++---
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicyBinding
++metadata:
++  name: tenant-namespace-identity
++spec:
++  policyName: tenant-namespace-identity
++  validationActions: ["Deny"]
+diff --git a/deploy/base/admission/tenant-service-type.yaml b/deploy/base/admission/tenant-service-type.yaml
+new file mode 100644
+index 00000000..249cf8fa
+--- /dev/null
++++ b/deploy/base/admission/tenant-service-type.yaml
+@@ -0,0 +1,47 @@
++# Tenant Service shape (re-review 6.6, NM2).
++#
++# ClusterRole controlplane-tenant-workload, bound to the operator in every
++# tenant namespace, grants services create/update. RBAC cannot restrict the
++# Service spec, so a compromised operator (or anyone else with Service
++# writes in a tenant namespace) could create a LoadBalancer or NodePort
++# Service exposing headscale's metrics port (:9090) outside the cluster, an
++# ExternalName Service, or set spec.externalIPs to intercept traffic for
++# arbitrary IPs (CVE-2020-8554 class). This policy allows only plain
++# ClusterIP Services (headless included) without externalIPs in namespaces
++# carrying the tenant label, which only the operator can set
++# (tenant-namespace-identity). The operator's headscale Service is
++# ClusterIP (internal/workload/workload.go).
++#
++# spec.type is defaulted to ClusterIP before validating admission runs, so
++# a Service that omits it is accepted.
++#
++# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
++# Kubernetes 1.30+). failurePolicy Fail.
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicy
++metadata:
++  name: tenant-service-type
++spec:
++  failurePolicy: Fail
++  matchConstraints:
++    resourceRules:
++      - apiGroups: [""]
++        apiVersions: ["v1"]
++        operations: ["CREATE", "UPDATE"]
++        resources: ["services"]
++    namespaceSelector:
++      matchExpressions:
++        - key: tenancy.know-me.tools/tenant
++          operator: Exists
++  validations:
++    - expression: "has(object.spec.type) && object.spec.type == 'ClusterIP' && !has(object.spec.externalIPs)"
++      message: "services in tenant namespaces must be type ClusterIP without externalIPs"
++      reason: Forbidden
++---
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicyBinding
++metadata:
++  name: tenant-service-type
++spec:
++  policyName: tenant-service-type
++  validationActions: ["Deny"]
+diff --git a/deploy/base/admission/unnamespace.yaml b/deploy/base/admission/unnamespace.yaml
+new file mode 100644
+index 00000000..e85f1d5c
+--- /dev/null
++++ b/deploy/base/admission/unnamespace.yaml
+@@ -0,0 +1,17 @@
++# Strips metadata.namespace from the cluster-scoped admission objects after
++# the namespace transformer has run. kustomize v5's built-in schema does not
++# know ValidatingAdmissionPolicy(Binding) are cluster-scoped, so
++# `namespace: controlplane-system` would otherwise be stamped on them (and
++# controlplane/hack/check_rendered.py rejects that). Listed under
++# `transformers:`, which kustomize runs after the built-in namespace field;
++# a `patches:` entry would run too early.
++apiVersion: builtin
++kind: PatchTransformer
++metadata:
++  name: unnamespace-admission
++target:
++  group: admissionregistration.k8s.io
++  kind: ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding
++patch: |-
++  - op: remove
++    path: /metadata/namespace
+diff --git a/deploy/base/kustomization.yaml b/deploy/base/kustomization.yaml
+new file mode 100644
+index 00000000..5fc9cd1f
+--- /dev/null
++++ b/deploy/base/kustomization.yaml
+@@ -0,0 +1,71 @@
++# deploy/base: the cloud- and environment-agnostic operator install.
++# Overlays (deploy/overlays/<env>) set the image, replicas and resources.
++#
++# crd/, rbac/role.yaml and rbac/tenant-workload/role.yaml are controller-gen
++# output (`make manifests` in controlplane/); never edit them by hand.
++# tenant-templates/ is a reference copy checked by a Go test and is
++# deliberately not listed here.
++#
++# admission/ holds cluster-scoped ValidatingAdmissionPolicies (Kubernetes
++# 1.30+). kustomize does not know they are cluster-scoped, so the namespace
++# transformer below stamps them; admission/unnamespace.yaml (under
++# transformers:) strips that again, and
++# controlplane/hack/check-deploy.sh fails the render if any remains.
++#
++# Security review 6.4: B1 (cluster role without namespaced writes, per-tenant
++# RoleBinding to controlplane-tenant-workload, rolebinding-scope policy), H1
++# (namespace identity policy), H2 (two replicas, PodDisruptionBudget, 512Mi)
++# and M7 (default-deny and egress allow-list in this namespace, metrics
++# ingress restricted, immutable generated operator ConfigMap).
++# Re-review 6.6: NB1 (namespace policy pins Pod Security restricted on
++# every namespace the operator writes) and NM2 (tenant-service-type: only
++# ClusterIP Services without externalIPs in tenant namespaces).
++apiVersion: kustomize.config.k8s.io/v1beta1
++kind: Kustomization
++namespace: controlplane-system
++labels:
++  - pairs:
++      app.kubernetes.io/part-of: headscale-controlplane
++    includeSelectors: false
++resources:
++  - namespace.yaml
++  - crd/tenancy.know-me.tools_tenants.yaml
++  - rbac/service_account.yaml
++  - rbac/role.yaml
++  - rbac/role_binding.yaml
++  - rbac/tenant-workload/role.yaml
++  - admission/tenant-namespace-identity.yaml
++  - admission/operator-rolebinding-scope.yaml
++  - admission/tenant-service-type.yaml
++  - manager/deployment.yaml
++  - manager/poddisruptionbudget.yaml
++  - manager/service-metrics.yaml
++  - manager/service-verify.yaml
++  - manager/networkpolicy.yaml
++# Operator settings that overlays set per environment. Not a credential
++# store: only image references and similar non-secret values belong here.
++#
++# headscale-image is deliberately empty in the base. The operator exits
++# with "--headscale-image is required" until an overlay sets a digest-pinned
++# reference (<repo>[:tag]@sha256:<64 hex>). Released images up to 0.29.x
++# serve the gRPC-gateway REST API, not the HTTP /api/v1 the operator calls,
++# so none of them is a valid default.
++#
++# The ConfigMap is generated (name gets a content hash, references in the
++# Deployment are rewritten) and immutable (review 6.4, M7): nobody can
++# repoint the operator at another image by editing it in place; a new value
++# is a new ConfigMap and a new rollout. Overlays replace it with
++#   configMapGenerator:
++#     - name: controlplane-operator-config
++#       namespace: controlplane-system
++#       behavior: replace
++#       literals: [headscale-image=<repo>@sha256:<digest>]
++#       options: {immutable: true}
++transformers:
++  - admission/unnamespace.yaml
++configMapGenerator:
++  - name: controlplane-operator-config
++    literals:
++      - headscale-image=
++    options:
++      immutable: true
+diff --git a/deploy/base/manager/deployment.yaml b/deploy/base/manager/deployment.yaml
+new file mode 100644
+index 00000000..8820e01d
+--- /dev/null
++++ b/deploy/base/manager/deployment.yaml
+@@ -0,0 +1,143 @@
++# The operator. No credentials are mounted here: operator-supplied Secrets
++# are referenced by name through flags (never inline data) and read through
++# the API at reconcile time.
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: controlplane-operator
++  labels:
++    app.kubernetes.io/name: controlplane-operator
++spec:
++  # Two replicas: /verify is answered by every replica (no leader election),
++  # so a restart or drain of one never takes DERP admission down; tenant
++  # reconciles run on the elected leader only (--leader-elect). See
++  # poddisruptionbudget.yaml (security review 6.4, H2).
++  replicas: 2
++  selector:
++    matchLabels:
++      app.kubernetes.io/name: controlplane-operator
++  strategy:
++    type: RollingUpdate
++    rollingUpdate:
++      maxUnavailable: 1
++      maxSurge: 1
++  template:
++    metadata:
++      labels:
++        app.kubernetes.io/name: controlplane-operator
++    spec:
++      serviceAccountName: controlplane-operator
++      automountServiceAccountToken: true
++      securityContext:
++        runAsNonRoot: true
++        seccompProfile:
++          type: RuntimeDefault
++      containers:
++        - name: operator
++          # Overlays pin the real image (by digest in production).
++          image: headscale-controlplane:dev
++          imagePullPolicy: IfNotPresent
++          args:
++            - --leader-elect
++            - --metrics-bind-address=:8080
++            - --health-probe-bind-address=:8082
++            # DERP client verification (POST /verify) for the shared derper's
++            # -verify-client-url; Service controlplane-verify, reachable only
++            # from derper pods (NetworkPolicy controlplane-operator-ingress).
++            # Bounds (--verify-tenant-timeout, --verify-deadline,
++            # --verify-concurrency, --verify-cache-ttl) keep their defaults.
++            # Global and per-client bounds (security review 6.4, H2): at most
++            # 64 fan-outs at once (beyond that: deny, reason overloaded) and
++            # 2/s per client address with a burst of 10 (reason
++            # rate_limited). Denies are never cached.
++            - --verify-addr=:8081
++            - --verify-global-inflight=64
++            - --verify-per-source-rate=2
++            - --verify-per-source-burst=10
++            # Reference (never the data) of the Postgres admin Secret in this
++            # namespace; keys host, port, user, password, sslmode, dbname.
++            # deploy/overlays/dev creates it with controlplane/hack/dev-secrets.sh.
++            # The Role grants get on exactly this name; renaming it needs an
++            # RBAC overlay.
++            - --postgres-admin-secret=postgres-admin
++            # CONNECTION LIMIT of each tenant Postgres role; tenant headscale
++            # pools render one below it. New tenants are refused
++            # (DatabaseRefused) once (tenants + 1) x 8 would exceed the
++            # server's max_connections - superuser_reserved_connections - 5
++            # (security review 6.4, H3; dev Postgres max_connections 100
++            # fits 11 tenants).
++            - --tenant-db-connection-limit=8
++            # Bound in every tenant namespace to ClusterRole
++            # controlplane-tenant-workload (security review 6.4, B1).
++            - --service-account=controlplane-operator
++            # Tenants are served at https://<tenant>.<base-domain>, MagicDNS
++            # <tenant>.ts.<base-domain>, shared DERP derp.<base-domain>.
++            - --base-domain=know-me.tools
++            # Required, no default (operator decision 2026-11-11): the
++            # digest-pinned headscale image of tenant instances. It comes
++            # from the generated, immutable ConfigMap
++            # controlplane-operator-config (key headscale-image) through
++            # $(HEADSCALE_IMAGE), because kustomize image transformers
++            # rewrite container images, not flag values. The base ships it
++            # empty, so the operator refuses to start until an overlay
++            # replaces it; see deploy/overlays/dev.
++            - --headscale-image=$(HEADSCALE_IMAGE)
++            # Tenant HTTPRoutes attach to the shared Gateway of
++            # deploy/components/gateway; tenant instances admit only its
++            # Envoy proxy pods on :8080.
++            - --gateway=envoy-gateway-system/tenants
++            - --gateway-listener=https
++            - --gateway-namespace=envoy-gateway-system
++            - --gateway-pod-selector=gateway.envoyproxy.io/owning-gateway-name=tenants,gateway.envoyproxy.io/owning-gateway-namespace=envoy-gateway-system
++            # Other instance flags (--postgres-namespace,
++            # --monitoring-namespace-selector, --derp-*) default to the dev
++            # layout; see `operator -help`.
++          env:
++            - name: POD_NAMESPACE
++              valueFrom:
++                fieldRef:
++                  fieldPath: metadata.namespace
++            - name: HEADSCALE_IMAGE
++              valueFrom:
++                configMapKeyRef:
++                  name: controlplane-operator-config
++                  key: headscale-image
++          ports:
++            - name: metrics
++              containerPort: 8080
++              protocol: TCP
++            - name: verify
++              containerPort: 8081
++              protocol: TCP
++            - name: health
++              containerPort: 8082
++              protocol: TCP
++          livenessProbe:
++            httpGet:
++              path: /healthz
++              port: health
++            initialDelaySeconds: 15
++            periodSeconds: 20
++          readinessProbe:
++            httpGet:
++              path: /readyz
++              port: health
++            initialDelaySeconds: 5
++            periodSeconds: 10
++          resources:
++            requests:
++              cpu: 50m
++              memory: 64Mi
++            limits:
++              # 512Mi (security review 6.4, H2): headroom for the bounded
++              # /verify fan-out (64 in flight) next to the informer caches;
++              # tenant responses are capped at 1 MiB each (N1).
++              memory: 512Mi
++          securityContext:
++            allowPrivilegeEscalation: false
++            readOnlyRootFilesystem: true
++            runAsNonRoot: true
++            capabilities:
++              drop:
++                - ALL
++      terminationGracePeriodSeconds: 10
+diff --git a/deploy/base/manager/networkpolicy.yaml b/deploy/base/manager/networkpolicy.yaml
+new file mode 100644
+index 00000000..2704a13a
+--- /dev/null
++++ b/deploy/base/manager/networkpolicy.yaml
+@@ -0,0 +1,136 @@
++# Network policy of the operator namespace (security review 6.4, M7).
++#
++# default-deny: no ingress and no egress for any pod in controlplane-system
++# unless allowed below.
++#
++# Ingress to the operator pods (spec "Verify endpoint confinement"):
++#   - /verify (8081) only from the shared derper's pods
++#     (namespace controlplane-derp, app.kubernetes.io/name=derper);
++#   - metrics (8080) only from namespaces labelled
++#     tenancy.know-me.tools/metrics-scraper=true (the same selector the
++#     tenant metrics policy uses; review 6.4, L9);
++#   - health probes (8082) from anywhere (kubelet; they expose nothing).
++# Any other port, and /verify or metrics from any other pod (tenant pods
++# included), is dropped.
++#
++# Egress from the operator pods only to:
++#   - cluster DNS (kube-system, k8s-app=kube-dns) on 53 UDP/TCP;
++#   - Postgres (controlplane-postgres, app.kubernetes.io/name=postgres) on
++#     5432, for tenant role and database provisioning;
++#   - tenant headscale pods (namespaces carrying the tenant label, pods
++#     app.kubernetes.io/name=headscale) on 8080, for /api/v1, /health and
++#     /verify;
++#   - the Kubernetes API server, NetworkPolicy controlplane-operator-apiserver-egress.
++#     Its address is cluster-specific: the base allows only the placeholder
++#     192.0.2.1/32 (TEST-NET, routes nowhere), so an install that forgets to
++#     set it fails closed (the operator cannot reach the API server). Every
++#     overlay patches spec.egress[0].to[0].ipBlock.cidr with the API
++#     server's address (as seen after Service DNAT, typically the control
++#     plane node or endpoint IPs; deploy/overlays/dev widens it for k3d).
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: default-deny
++spec:
++  podSelector: {}
++  policyTypes:
++    - Ingress
++    - Egress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: controlplane-operator-ingress
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: controlplane-operator
++  policyTypes:
++    - Ingress
++  ingress:
++    - from:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: controlplane-derp
++          podSelector:
++            matchLabels:
++              app.kubernetes.io/name: derper
++      ports:
++        - port: 8081
++          protocol: TCP
++    - from:
++        - namespaceSelector:
++            matchLabels:
++              tenancy.know-me.tools/metrics-scraper: "true"
++      ports:
++        - port: 8080
++          protocol: TCP
++    - ports:
++        - port: 8082
++          protocol: TCP
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: controlplane-operator-egress
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: controlplane-operator
++  policyTypes:
++    - Egress
++  egress:
++    - to:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: kube-system
++          podSelector:
++            matchLabels:
++              k8s-app: kube-dns
++      ports:
++        - port: 53
++          protocol: UDP
++        - port: 53
++          protocol: TCP
++    - to:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: controlplane-postgres
++          podSelector:
++            matchLabels:
++              app.kubernetes.io/name: postgres
++      ports:
++        - port: 5432
++          protocol: TCP
++    - to:
++        - namespaceSelector:
++            matchExpressions:
++              - key: tenancy.know-me.tools/tenant
++                operator: Exists
++          podSelector:
++            matchLabels:
++              app.kubernetes.io/name: headscale
++      ports:
++        - port: 8080
++          protocol: TCP
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: controlplane-operator-apiserver-egress
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: controlplane-operator
++  policyTypes:
++    - Egress
++  egress:
++    - to:
++        - ipBlock:
++            # PLACEHOLDER (TEST-NET-1): overlays set the API server address.
++            cidr: 192.0.2.1/32
++      ports:
++        - port: 443
++          protocol: TCP
++        - port: 6443
++          protocol: TCP
+diff --git a/deploy/base/manager/poddisruptionbudget.yaml b/deploy/base/manager/poddisruptionbudget.yaml
+new file mode 100644
+index 00000000..ecae0fa1
+--- /dev/null
++++ b/deploy/base/manager/poddisruptionbudget.yaml
+@@ -0,0 +1,13 @@
++# Two operator replicas (manager/deployment.yaml) both serve /verify for the
++# shared derper (it is not leader-elected), so one voluntary disruption
++# (node drain, rollout) never leaves the derper with no verifier to fail
++# closed against (security review 6.4, H2). Reconciles stay leader-elected.
++apiVersion: policy/v1
++kind: PodDisruptionBudget
++metadata:
++  name: controlplane-operator
++spec:
++  minAvailable: 1
++  selector:
++    matchLabels:
++      app.kubernetes.io/name: controlplane-operator
+diff --git a/deploy/base/manager/service-metrics.yaml b/deploy/base/manager/service-metrics.yaml
+new file mode 100644
+index 00000000..09c5a3f1
+--- /dev/null
++++ b/deploy/base/manager/service-metrics.yaml
+@@ -0,0 +1,14 @@
++apiVersion: v1
++kind: Service
++metadata:
++  name: controlplane-operator-metrics
++  labels:
++    app.kubernetes.io/name: controlplane-operator
++spec:
++  selector:
++    app.kubernetes.io/name: controlplane-operator
++  ports:
++    - name: metrics
++      port: 8080
++      targetPort: metrics
++      protocol: TCP
+diff --git a/deploy/base/manager/service-verify.yaml b/deploy/base/manager/service-verify.yaml
+new file mode 100644
+index 00000000..d20870e6
+--- /dev/null
++++ b/deploy/base/manager/service-verify.yaml
+@@ -0,0 +1,21 @@
++# DERP client verification endpoint (shared-derp-verify-fanout, task 5.1).
++# The shared derper calls
++#   http://controlplane-verify.controlplane-system.svc:8081/verify
++# This Service is ClusterIP only and is never routed through the tenant
++# Gateway; NetworkPolicy controlplane-operator-ingress admits only derper
++# pods to the port (spec "Verify endpoint confinement").
++apiVersion: v1
++kind: Service
++metadata:
++  name: controlplane-verify
++  labels:
++    app.kubernetes.io/name: controlplane-operator
++spec:
++  type: ClusterIP
++  selector:
++    app.kubernetes.io/name: controlplane-operator
++  ports:
++    - name: verify
++      port: 8081
++      targetPort: verify
++      protocol: TCP
+diff --git a/deploy/base/namespace.yaml b/deploy/base/namespace.yaml
+new file mode 100644
+index 00000000..01fc3fdb
+--- /dev/null
++++ b/deploy/base/namespace.yaml
+@@ -0,0 +1,7 @@
++apiVersion: v1
++kind: Namespace
++metadata:
++  name: controlplane-system
++  labels:
++    pod-security.kubernetes.io/enforce: restricted
++    pod-security.kubernetes.io/enforce-version: latest
+diff --git a/deploy/base/rbac/role.yaml b/deploy/base/rbac/role.yaml
+new file mode 100644
+index 00000000..f6bb984a
+--- /dev/null
++++ b/deploy/base/rbac/role.yaml
+@@ -0,0 +1,133 @@
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: ClusterRole
++metadata:
++  name: controlplane-operator
++rules:
++- apiGroups:
++  - ""
++  resources:
++  - namespaces
++  verbs:
++  - create
++  - get
++  - list
++  - patch
++  - watch
++- apiGroups:
++  - apps
++  resources:
++  - deployments
++  verbs:
++  - get
++  - list
++  - watch
++- apiGroups:
++  - gateway.networking.k8s.io
++  resources:
++  - httproutes
++  verbs:
++  - get
++  - list
++  - watch
++- apiGroups:
++  - networking.k8s.io
++  resources:
++  - networkpolicies
++  verbs:
++  - get
++  - list
++  - watch
++- apiGroups:
++  - rbac.authorization.k8s.io
++  resourceNames:
++  - controlplane-tenant-workload
++  resources:
++  - clusterroles
++  verbs:
++  - bind
++- apiGroups:
++  - rbac.authorization.k8s.io
++  resources:
++  - rolebindings
++  verbs:
++  - create
++- apiGroups:
++  - rbac.authorization.k8s.io
++  resourceNames:
++  - controlplane-operator
++  resources:
++  - rolebindings
++  verbs:
++  - get
++  - patch
++  - update
++- apiGroups:
++  - tenancy.know-me.tools
++  resources:
++  - tenants
++  verbs:
++  - get
++  - list
++  - patch
++  - update
++  - watch
++- apiGroups:
++  - tenancy.know-me.tools
++  resources:
++  - tenants/finalizers
++  verbs:
++  - update
++- apiGroups:
++  - tenancy.know-me.tools
++  resources:
++  - tenants/status
++  verbs:
++  - get
++  - patch
++  - update
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: controlplane-operator
++  namespace: controlplane-system
++rules:
++- apiGroups:
++  - ""
++  resources:
++  - configmaps
++  verbs:
++  - create
++- apiGroups:
++  - ""
++  resourceNames:
++  - tenant-address-ledger
++  resources:
++  - configmaps
++  verbs:
++  - get
++  - update
++- apiGroups:
++  - ""
++  resources:
++  - events
++  verbs:
++  - create
++  - patch
++- apiGroups:
++  - ""
++  resourceNames:
++  - postgres-admin
++  resources:
++  - secrets
++  verbs:
++  - get
++- apiGroups:
++  - coordination.k8s.io
++  resources:
++  - leases
++  verbs:
++  - create
++  - get
++  - update
+diff --git a/deploy/base/rbac/role_binding.yaml b/deploy/base/rbac/role_binding.yaml
+new file mode 100644
+index 00000000..4367554e
+--- /dev/null
++++ b/deploy/base/rbac/role_binding.yaml
+@@ -0,0 +1,43 @@
++# Binds the controller-gen ClusterRole and Role (rbac/role.yaml) to the
++# operator ServiceAccount (security review 6.4, B1).
++#
++# The ClusterRole holds no Secret, ConfigMap, Service, PVC, pod or pods/exec
++# access and only reads Deployments, NetworkPolicies and HTTPRoutes. It may
++# create namespaces and RoleBindings, and bind only ClusterRole
++# controlplane-tenant-workload (rbac/tenant-workload/role.yaml).
++#
++# controlplane-tenant-workload is deliberately NOT bound here. The operator
++# binds it with RoleBinding controlplane-operator inside each tenant-<name>
++# namespace it creates, so its namespaced writes and pods/exec (decision
++# 1a's `headscale apikeys create`) reach tenant namespaces only. Admission
++# policy controlplane-operator-rolebinding-scope (admission/) refuses any
++# other RoleBinding by the operator.
++#
++# The namespaced Role grants, in controlplane-system only, get on Secret
++# postgres-admin and get/update on ConfigMap tenant-address-ledger (plus
++# leases and events).
++apiVersion: rbac.authorization.k8s.io/v1
++kind: ClusterRoleBinding
++metadata:
++  name: controlplane-operator
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: ClusterRole
++  name: controlplane-operator
++subjects:
++  - kind: ServiceAccount
++    name: controlplane-operator
++    namespace: controlplane-system
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: controlplane-operator
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: controlplane-operator
++subjects:
++  - kind: ServiceAccount
++    name: controlplane-operator
++    namespace: controlplane-system
+diff --git a/deploy/base/rbac/service_account.yaml b/deploy/base/rbac/service_account.yaml
+new file mode 100644
+index 00000000..80920d81
+--- /dev/null
++++ b/deploy/base/rbac/service_account.yaml
+@@ -0,0 +1,6 @@
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: controlplane-operator
++  labels:
++    app.kubernetes.io/name: controlplane-operator
+diff --git a/deploy/base/rbac/tenant-workload/role.yaml b/deploy/base/rbac/tenant-workload/role.yaml
+new file mode 100644
+index 00000000..b98e3f1c
+--- /dev/null
++++ b/deploy/base/rbac/tenant-workload/role.yaml
+@@ -0,0 +1,89 @@
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: ClusterRole
++metadata:
++  name: controlplane-tenant-workload
++rules:
++- apiGroups:
++  - ""
++  resourceNames:
++  - headscale-config
++  resources:
++  - configmaps
++  verbs:
++  - get
++  - patch
++  - update
++- apiGroups:
++  - ""
++  resources:
++  - configmaps
++  - persistentvolumeclaims
++  - pods/exec
++  - secrets
++  - services
++  verbs:
++  - create
++- apiGroups:
++  - ""
++  resourceNames:
++  - headscale-data
++  resources:
++  - persistentvolumeclaims
++  verbs:
++  - get
++  - patch
++  - update
++- apiGroups:
++  - ""
++  resources:
++  - pods
++  verbs:
++  - get
++  - list
++- apiGroups:
++  - ""
++  resourceNames:
++  - headscale-admin
++  - headscale-db
++  - tenant-preauth
++  resources:
++  - secrets
++  verbs:
++  - get
++  - patch
++  - update
++- apiGroups:
++  - ""
++  resourceNames:
++  - headscale
++  resources:
++  - services
++  verbs:
++  - get
++  - patch
++  - update
++- apiGroups:
++  - apps
++  resources:
++  - deployments
++  verbs:
++  - create
++  - patch
++  - update
++- apiGroups:
++  - gateway.networking.k8s.io
++  resources:
++  - httproutes
++  verbs:
++  - create
++  - patch
++  - update
++- apiGroups:
++  - networking.k8s.io
++  resources:
++  - networkpolicies
++  verbs:
++  - create
++  - patch
++  - update
+diff --git a/deploy/base/tenant-templates/default-deny-networkpolicy.yaml b/deploy/base/tenant-templates/default-deny-networkpolicy.yaml
+new file mode 100644
+index 00000000..d903b3a7
+--- /dev/null
++++ b/deploy/base/tenant-templates/default-deny-networkpolicy.yaml
+@@ -0,0 +1,20 @@
++# Reference copy of the default-deny NetworkPolicy the operator creates in
++# every tenant namespace (tenant-<name>). The operator renders it from code
++# (controlplane/internal/controller/networkpolicy.go); this file is NOT part
++# of the base kustomization, because applying it to the operator namespace
++# would cut the operator off. TestDefaultDenyTemplateMatchesReconciler fails
++# if the two drift apart.
++#
++# The operator also sets metadata.namespace and the labels
++# tenancy.know-me.tools/tenant=<name> and
++# app.kubernetes.io/managed-by=headscale-controlplane. Later changes add
++# narrowly scoped allow policies next to this one and never edit it.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: default-deny
++spec:
++  podSelector: {}
++  policyTypes:
++    - Ingress
++    - Egress
+diff --git a/deploy/overlays/dev-monitoring/kustomization.yaml b/deploy/overlays/dev-monitoring/kustomization.yaml
+new file mode 100644
+index 00000000..cc909a7f
+--- /dev/null
++++ b/deploy/overlays/dev-monitoring/kustomization.yaml
+@@ -0,0 +1,13 @@
++# deploy/overlays/dev-monitoring: deploy/overlays/dev plus the optional
++# monitoring component. A separate overlay rather than an edit to dev,
++# because the dev k3d cluster used by the e2e harness does not install the
++# Prometheus Operator, and applying a ServiceMonitor without its CRD fails.
++# Use this overlay on clusters that have kube-prometheus-stack (or any
++# Prometheus Operator) installed; SC-10 can then be checked through
++# Prometheus as well as by scraping the tenant Services directly.
++apiVersion: kustomize.config.k8s.io/v1beta1
++kind: Kustomization
++resources:
++  - ../dev
++components:
++  - ../../components/monitoring
+diff --git a/deploy/overlays/dev/kustomization.yaml b/deploy/overlays/dev/kustomization.yaml
+new file mode 100644
+index 00000000..17289e62
+--- /dev/null
++++ b/deploy/overlays/dev/kustomization.yaml
+@@ -0,0 +1,70 @@
++# deploy/overlays/dev: the operator (deploy/base) plus a single-instance
++# Postgres for tenant databases (decision 3a, dev only), the shared
++# tenant Gateway with a self-signed CA issuer (route-tenant-hostnames) and
++# the shared derper (shared-derp-verify-fanout; its certificate comes from
++# the same dev CA issuer).
++#
++# derper image: components/derper/deployment.yaml carries the PLACEHOLDER
++# localhost/derper-dev@sha256:SET-BY-E2E-HARNESS (not a digest, so the pod
++# fails with InvalidImageName). The e2e harness builds
++# controlplane/hack/derper/Dockerfile as localhost/derper-dev, imports it
++# into k3d and pins it in a kustomization layered on this one:
++#   images:
++#     - name: localhost/derper-dev
++#       digest: sha256:<digest>
++#
++# Cluster prerequisites, installed first at the pinned versions in
++# deploy/components/gateway/README.md: cert-manager, then Envoy Gateway
++# (which brings the Gateway API CRDs). Without their CRDs this overlay
++# does not apply.
++#
++# No Secret data is committed. After applying this overlay, run
++#   controlplane/hack/dev-secrets.sh
++# once; it generates a random admin password and creates
++#   controlplane-system/postgres-admin       (read by the operator)
++#   controlplane-postgres/postgres-superuser (read by the StatefulSet)
++# The Postgres pod waits in CreateContainerConfigError until then.
++#
++# headscale image: the configMapGenerator below sets a PLACEHOLDER that is
++# not a digest, so the operator refuses to start (by design) until it is
++# replaced with the image built from this tree, e.g. by the e2e harness
++# (change 6): build localhost/headscale-dev:e2e from the repository root,
++# push or import it into the k3d cluster mtcp-e2e and read its manifest
++# digest, then, in a kustomization layered on this one, replace the
++# generated ConfigMap (it is immutable, review 6.4 M7):
++#   configMapGenerator:
++#     - name: controlplane-operator-config
++#       namespace: controlplane-system
++#       behavior: replace
++#       literals: [headscale-image=localhost/headscale-dev@sha256:<digest>]
++#       options: {immutable: true}
++# The new content gets a new hashed name, so applying it rolls the operator.
++#
++# API server egress (review 6.4, M7): the base allows operator egress to the
++# API server only to a placeholder ipBlock (192.0.2.1/32, TEST-NET). This
++# overlay widens it to any address on 443/6443 because the k3d server
++# address is only known at cluster creation; the e2e harness (or a
++# production overlay) narrows it with a patch of NetworkPolicy
++# controlplane-operator-apiserver-egress, spec.egress[0].to[0].ipBlock.cidr.
++apiVersion: kustomize.config.k8s.io/v1beta1
++kind: Kustomization
++resources:
++  - ../../base
++  - postgres
++components:
++  - ../../components/gateway
++  - ../../components/gateway-issuer-dev
++  - ../../components/derper
++configMapGenerator:
++  - name: controlplane-operator-config
++    namespace: controlplane-system
++    behavior: replace
++    literals:
++      # PLACEHOLDER: "sha256:SET-BY-E2E-HARNESS" is deliberately not a
++      # digest, so ValidateImage rejects it and the operator exits with a
++      # clear error instead of pulling an unknown image.
++      - headscale-image=localhost/headscale-dev@sha256:SET-BY-E2E-HARNESS
++    options:
++      immutable: true
++patches:
++  - path: operator-apiserver-egress.yaml
+diff --git a/deploy/overlays/dev/operator-apiserver-egress.yaml b/deploy/overlays/dev/operator-apiserver-egress.yaml
+new file mode 100644
+index 00000000..5cdd7595
+--- /dev/null
++++ b/deploy/overlays/dev/operator-apiserver-egress.yaml
+@@ -0,0 +1,19 @@
++# Dev only: the k3d API server address is not known when this overlay is
++# written, so operator egress to the API server is allowed to any address,
++# but only on 443 and 6443 (review 6.4, M7). Narrow it to the server's
++# address in any overlay layered on this one.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: controlplane-operator-apiserver-egress
++  namespace: controlplane-system
++spec:
++  egress:
++    - to:
++        - ipBlock:
++            cidr: 0.0.0.0/0
++      ports:
++        - port: 443
++          protocol: TCP
++        - port: 6443
++          protocol: TCP
+diff --git a/deploy/overlays/dev/postgres/kustomization.yaml b/deploy/overlays/dev/postgres/kustomization.yaml
+new file mode 100644
+index 00000000..a351321f
+--- /dev/null
++++ b/deploy/overlays/dev/postgres/kustomization.yaml
+@@ -0,0 +1,14 @@
++# Single-instance Postgres for dev. Not highly available, not backed up:
++# production supplies its own server through the admin Secret reference.
++apiVersion: kustomize.config.k8s.io/v1beta1
++kind: Kustomization
++namespace: controlplane-postgres
++labels:
++  - pairs:
++      app.kubernetes.io/part-of: headscale-controlplane
++    includeSelectors: false
++resources:
++  - namespace.yaml
++  - service.yaml
++  - statefulset.yaml
++  - networkpolicy.yaml
+diff --git a/deploy/overlays/dev/postgres/namespace.yaml b/deploy/overlays/dev/postgres/namespace.yaml
+new file mode 100644
+index 00000000..1cfa81b2
+--- /dev/null
++++ b/deploy/overlays/dev/postgres/namespace.yaml
+@@ -0,0 +1,7 @@
++apiVersion: v1
++kind: Namespace
++metadata:
++  name: controlplane-postgres
++  labels:
++    pod-security.kubernetes.io/enforce: restricted
++    pod-security.kubernetes.io/enforce-version: latest
+diff --git a/deploy/overlays/dev/postgres/networkpolicy.yaml b/deploy/overlays/dev/postgres/networkpolicy.yaml
+new file mode 100644
+index 00000000..209902a9
+--- /dev/null
++++ b/deploy/overlays/dev/postgres/networkpolicy.yaml
+@@ -0,0 +1,63 @@
++# Postgres accepts connections on 5432 only from
++#  - the operator pod in controlplane-system, and
++#  - headscale pods in tenant namespaces.
++# Tenant pods are identified by app.kubernetes.io/name=headscale plus the
++# operator's tenant label (tenancy.know-me.tools/tenant) on both the pod and
++# its namespace; provision-tenant-headscale-instance must put both labels on
++# the pod template. Postgres itself needs no egress.
++#
++# The namespace half of the tenant selector is trustworthy only because
++# admission policy tenant-namespace-identity (deploy/base/admission) lets
++# nobody but the operator set the tenant label, and only on tenant-<name>
++# (security review 6.4, H1).
++#
++# Tenant isolation does not rest on this policy: each tenant role can only
++# CONNECT to its own database (REVOKE CONNECT ... FROM PUBLIC), and to
++# neither postgres nor template1 (review 6.4, M2). Each tenant role holds
++# CONNECTION LIMIT 8 (--tenant-db-connection-limit); this server's default
++# max_connections 100 therefore fits 11 tenants before the operator refuses
++# new ones (H3). Note that
++# tenant namespaces carry a default-deny NetworkPolicy, so the tenant
++# instance change must also add an egress allow to this Service (and DNS).
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: default-deny
++spec:
++  podSelector: {}
++  policyTypes:
++    - Ingress
++    - Egress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: postgres-allow-operator-and-tenants
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: postgres
++  policyTypes:
++    - Ingress
++  ingress:
++    - from:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: controlplane-system
++          podSelector:
++            matchLabels:
++              app.kubernetes.io/name: controlplane-operator
++        - namespaceSelector:
++            matchExpressions:
++              - key: tenancy.know-me.tools/tenant
++                operator: Exists
++          podSelector:
++            matchExpressions:
++              - key: app.kubernetes.io/name
++                operator: In
++                values: ["headscale"]
++              - key: tenancy.know-me.tools/tenant
++                operator: Exists
++      ports:
++        - port: 5432
++          protocol: TCP
+diff --git a/deploy/overlays/dev/postgres/service.yaml b/deploy/overlays/dev/postgres/service.yaml
+new file mode 100644
+index 00000000..477e41e4
+--- /dev/null
++++ b/deploy/overlays/dev/postgres/service.yaml
+@@ -0,0 +1,19 @@
++# Headless governing Service of the StatefulSet. The admin Secret's host is
++# postgres.controlplane-postgres.svc.cluster.local; tenant instances receive
++# the same host in their headscale-db Secret.
++apiVersion: v1
++kind: Service
++metadata:
++  name: postgres
++  labels:
++    app.kubernetes.io/name: postgres
++    app.kubernetes.io/component: tenant-database
++spec:
++  clusterIP: None
++  selector:
++    app.kubernetes.io/name: postgres
++  ports:
++    - name: postgres
++      port: 5432
++      targetPort: postgres
++      protocol: TCP
+diff --git a/deploy/overlays/dev/postgres/statefulset.yaml b/deploy/overlays/dev/postgres/statefulset.yaml
+new file mode 100644
+index 00000000..7706cab2
+--- /dev/null
++++ b/deploy/overlays/dev/postgres/statefulset.yaml
+@@ -0,0 +1,115 @@
++# One Postgres instance holding every tenant database (hs_<tenant>), each
++# owned by its own role with CONNECT revoked from PUBLIC.
++#
++# Image: exact tag of the official image; pin by digest before any shared
++# environment (resolve with `crane digest docker.io/library/postgres:17.6-alpine`).
++# The alpine image's postgres user is uid/gid 70, so the pod runs non-root
++# under the restricted Pod Security profile.
++apiVersion: apps/v1
++kind: StatefulSet
++metadata:
++  name: postgres
++  labels:
++    app.kubernetes.io/name: postgres
++    app.kubernetes.io/component: tenant-database
++spec:
++  serviceName: postgres
++  replicas: 1
++  selector:
++    matchLabels:
++      app.kubernetes.io/name: postgres
++  template:
++    metadata:
++      labels:
++        app.kubernetes.io/name: postgres
++        app.kubernetes.io/component: tenant-database
++    spec:
++      automountServiceAccountToken: false
++      securityContext:
++        runAsNonRoot: true
++        runAsUser: 70
++        runAsGroup: 70
++        fsGroup: 70
++        seccompProfile:
++          type: RuntimeDefault
++      containers:
++        - name: postgres
++          image: docker.io/library/postgres:17.6-alpine
++          imagePullPolicy: IfNotPresent
++          env:
++            # Credentials come only from the Secret generated at install
++            # time by controlplane/hack/dev-secrets.sh.
++            - name: POSTGRES_USER
++              valueFrom:
++                secretKeyRef:
++                  name: postgres-superuser
++                  key: user
++            - name: POSTGRES_PASSWORD
++              valueFrom:
++                secretKeyRef:
++                  name: postgres-superuser
++                  key: password
++            - name: POSTGRES_DB
++              value: postgres
++            # The image's pg_hba.conf requires scram-sha-256 for every TCP
++            # connection (POSTGRES_HOST_AUTH_METHOD default since 14).
++            - name: PGDATA
++              value: /var/lib/postgresql/data/pgdata
++          ports:
++            - name: postgres
++              containerPort: 5432
++              protocol: TCP
++          readinessProbe:
++            exec:
++              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -p 5432 -U \"$POSTGRES_USER\" -d postgres"]
++            initialDelaySeconds: 5
++            periodSeconds: 10
++          livenessProbe:
++            exec:
++              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -p 5432 -U \"$POSTGRES_USER\" -d postgres"]
++            initialDelaySeconds: 30
++            periodSeconds: 20
++            failureThreshold: 6
++          resources:
++            requests:
++              cpu: 100m
++              memory: 256Mi
++            limits:
++              memory: 1Gi
++          securityContext:
++            allowPrivilegeEscalation: false
++            readOnlyRootFilesystem: true
++            runAsNonRoot: true
++            capabilities:
++              drop:
++                - ALL
++          volumeMounts:
++            - name: data
++              mountPath: /var/lib/postgresql/data
++            - name: run
++              mountPath: /var/run/postgresql
++            - name: tmp
++              mountPath: /tmp
++            - name: shm
++              mountPath: /dev/shm
++      volumes:
++        - name: run
++          emptyDir: {}
++        - name: tmp
++          emptyDir: {}
++        - name: shm
++          emptyDir:
++            medium: Memory
++            sizeLimit: 256Mi
++      terminationGracePeriodSeconds: 30
++  volumeClaimTemplates:
++    - metadata:
++        name: data
++        labels:
++          app.kubernetes.io/name: postgres
++      spec:
++        accessModes:
++          - ReadWriteOnce
++        resources:
++          requests:
++            storage: 5Gi
+diff --git a/deploy/overlays/prod-gateway/kustomization.yaml b/deploy/overlays/prod-gateway/kustomization.yaml
+new file mode 100644
+index 00000000..bf8c539e
+--- /dev/null
++++ b/deploy/overlays/prod-gateway/kustomization.yaml
+@@ -0,0 +1,15 @@
++# deploy/overlays/prod-gateway: renders the production gateway pieces alone
++# (the shared Gateway plus the DNS-01 ClusterIssuer template), so the
++# template can be reviewed and checked (spec tenant-routing, "Production
++# issuer template / Template renders without credentials"). It is not a
++# complete production install: a production overlay adds ../../base with a
++# digest-pinned operator and headscale image and its own Postgres.
++apiVersion: kustomize.config.k8s.io/v1beta1
++kind: Kustomization
++components:
++  - ../../components/gateway
++  - ../../components/gateway-issuer-prod
++  # The shared derper renders here too so its certificate is reviewed
++  # against the DNS-01 issuer; a production install also pins its image
++  # digest and points derp.<base-domain> at its LoadBalancer.
++  - ../../components/derper

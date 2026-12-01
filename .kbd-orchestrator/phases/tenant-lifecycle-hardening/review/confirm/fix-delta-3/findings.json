@@ -1,0 +1,28 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/hack/e2e/lib/security.sh",
+      "line": 858,
+      "claim": "restarts_stable treats an empty AFTER snapshot as stable, so a failed or empty operator_restarts sample can make sec6's restart check pass instead of fail.",
+      "evidence": "The new loop iterates only entries in AFTER and then unconditionally returns 0; therefore `restarts_stable \"a=0,b=1\" \"\"` succeeds. This regresses the replaced sec6 check `[[ ${r0} == \"${r1}\" ... ]]`, which rejected that case. It is reachable because operator_restarts suppresses kubectl stderr and its callers do not check snapshot-command status. An empty BEFORE with zero-restart AFTER pods is likewise accepted as though every pod were legitimately new.",
+      "suggested_fix": "Reject empty BEFORE and AFTER snapshots in restarts_stable, propagate kubectl/jq failures from operator_restarts, and make sec6 set ok=false when either snapshot fails. Add regression tests for valid-before/empty-after and empty-before/valid-after."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

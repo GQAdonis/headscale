@@ -1,0 +1,108 @@
+diff --git a/controlplane/hack/e2e/lib/redact_test.sh b/controlplane/hack/e2e/lib/redact_test.sh
+index 808c2bdf..2a2172f1 100755
+--- a/controlplane/hack/e2e/lib/redact_test.sh
++++ b/controlplane/hack/e2e/lib/redact_test.sh
+@@ -196,6 +196,32 @@ expect_eq "terminating pod restarted" "$(rs "old=0,a=0" "a=0,old=1")" no
+ expect_eq "new pod already restarted" "$(rs "a=0" "a=0,new=1")" no
+ expect_eq "OOMKilled after" "$(rs "a=0" "a=0:OOMKilled")" no
+ expect_eq "prefix names not confused" "$(rs "ab=3" "a=0,ab=3")" yes
++expect_eq "empty after snapshot" "$(rs "a=0,b=1" "")" no
++expect_eq "empty before snapshot" "$(rs "" "a=0")" no
++expect_eq "both snapshots empty" "$(rs "" "")" no
++
++# --- operator_restarts never reports a failed sample as a snapshot ----------
++# k is stubbed: K_RC is kubectl's exit status, K_OUT what it printed.
++snap() (
++	k() {
++		printf '%s' "${K_OUT}"
++		return "${K_RC}"
++	}
++	out=$(operator_restarts)
++	printf '%s|%s' "$?" "${out}"
++)
++K_RC=0 K_OUT='{"items":[{"metadata":{"name":"b"},"status":{"containerStatuses":[{"restartCount":2,"lastState":{"terminated":{"reason":"OOMKilled"}}}]}},{"metadata":{"name":"a"},"status":{"containerStatuses":[{"restartCount":0}]}}]}'
++expect_eq "snapshot of two pods" "$(snap)" "0|a=0,b=2:OOMKilled"
++K_RC=1 K_OUT=''
++expect_eq "kubectl failed" "$(snap)" "1|"
++K_RC=1 K_OUT='{"items":[{"metadata":{"name":"a"},"status":{"containerStatuses":[{"restartCount":0}]}}]}'
++expect_eq "kubectl failed after printing" "$(snap)" "1|"
++K_RC=0 K_OUT='{"items":[]}'
++expect_eq "no operator pod listed" "$(snap)" "1|"
++K_RC=0 K_OUT='{"items":[{"metadata":'
++expect_eq "truncated kubectl output" "$(snap)" "1|"
++K_RC=0 K_OUT=''
++expect_eq "empty kubectl output" "$(snap)" "1|"
+ 
+ printf 'redact_test: %d passed, %d failed\n' "${PASSED}" "${FAILED}"
+ ((FAILED == 0))
+diff --git a/controlplane/hack/e2e/lib/security.sh b/controlplane/hack/e2e/lib/security.sh
+index 8feda896..9c1d0557 100644
+--- a/controlplane/hack/e2e/lib/security.sh
++++ b/controlplane/hack/e2e/lib/security.sh
+@@ -842,19 +842,26 @@ flood_running() {
+ 
+ # operator_restarts: "pod=restarts,..." for every operator pod, terminating
+ # ones included, plus ":OOMKilled" when a container's last state was an
+-# OOM kill. Compare two snapshots with restarts_stable.
++# OOM kill. Compare two snapshots with restarts_stable. Prints nothing and
++# returns 1 when kubectl or jq fails or no operator pod is listed, so a failed
++# sample can never be read as "no restarts".
+ operator_restarts() {
+-	k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator -o json 2>/dev/null |
+-		jq -r '[.items[] | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
++	local json out
++	json=$(k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator -o json 2>/dev/null) || return 1
++	out=$(jq -r '[.items[] | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")' <<<"${json}" 2>/dev/null) || return 1
++	[[ -n ${out} ]] || return 1
++	printf '%s\n' "${out}"
+ }
+ 
+ # restarts_stable BEFORE AFTER: true when no operator container restarted
+ # between two operator_restarts snapshots. AFTER must hold no OOMKilled, every
+ # pod in both must keep its count, and a pod new in AFTER must have 0. A pod
+ # only in BEFORE (an old ReplicaSet's pod gone after a rollout) is not a
+-# restart.
++# restart. An empty snapshot (kubectl or jq failed, or no operator pod was
++# listed) is never stable.
+ restarts_stable() {
+ 	local before=",$1," entry name count prev
++	[[ -n $1 && -n $2 ]] || return 1
+ 	[[ $2 == *OOMKilled* ]] && return 1
+ 	for entry in ${2//,/ }; do
+ 		name=${entry%%=*}
+@@ -908,7 +915,7 @@ sec6() {
+ 	local limit limit_b r0 r1 max=0 rss samples=0 ip2 started key fresh=no ping_ok=no ping_during=no ping_out="" names=""
+ 	limit=$(k -n controlplane-system get deploy controlplane-operator -o 'jsonpath={.spec.template.spec.containers[?(@.name=="operator")].resources.limits.memory}')
+ 	limit_b=$(mem_bytes "${limit}")
+-	r0=$(operator_restarts)
++	r0=$(operator_restarts) || ok=false
+ 	ip2=$(client_ipv4 alpha-c2)
+ 	restore_push restore_sec6_flood
+ 	for ((i = 1; i <= SEC6_FLOOD_PODS; i++)); do
+@@ -948,7 +955,7 @@ sec6() {
+ 	sleep 3
+ 	verify_counts_by_pod "${WORK}/sec6-p1.txt"
+ 	d=$(verify_deltas "${WORK}/sec6-start.txt" "${WORK}/sec6-p1.txt")
+-	r1=$(operator_restarts)
++	r1=$(operator_restarts) || ok=false
+ 	local p1_ov='?' p1_rl='?'
+ 	[[ ${d} == unknown ]] || read -r p1_ov p1_rl <<<"${d}"
+ 	((limit_b > 0 && samples > 0 && max > 0 && max < limit_b)) || ok=false
+@@ -976,7 +983,7 @@ sec6() {
+ 			| if any(startswith("--verify-per-source-rate=")) then . else . + ["--verify-per-source-rate=1000"] end
+ 			| if any(startswith("--verify-per-source-burst=")) then . else . + ["--verify-per-source-burst=1000"] end' <<<"${saved}")
+ 		if set_operator_args "${raised}"; then
+-			r2a=$(operator_restarts)
++			r2a=$(operator_restarts) || ok=false
+ 			verify_counts_by_pod "${WORK}/sec6-p2-start.txt"
+ 			if start_flood derpflood-p2 2; then
+ 				poll 240 5 pod_done e2e-harness derpflood-p2
+@@ -985,7 +992,7 @@ sec6() {
+ 				verify_counts_by_pod "${WORK}/sec6-p2.txt"
+ 				d=$(verify_deltas "${WORK}/sec6-p2-start.txt" "${WORK}/sec6-p2.txt")
+ 				[[ ${d} == unknown ]] || read -r p2_ov p2_rl <<<"${d}"
+-				r2b=$(operator_restarts)
++				r2b=$(operator_restarts) || ok=false
+ 				[[ ${p2_ov} =~ ^[0-9]+$ ]] && ((p2_ov > 0)) || ok=false
+ 				restarts_stable "${r2a}" "${r2b}" || ok=false
+ 				obs="${obs}phase 2 (--verify-per-source-rate=1000, --verify-per-source-burst=1000, --verify-global-inflight=1; one pod, 2 waves): added overloaded ${p2_ov} (must rise), rate_limited ${p2_rl}; restarts [${r2a}] -> [${r2b}]; "

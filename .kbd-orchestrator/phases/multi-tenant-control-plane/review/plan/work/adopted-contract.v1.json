@@ -1,0 +1,319 @@
+{
+  "contractVersion": "1",
+  "kind": "kbd.adopted-contract",
+  "identity": {
+    "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "phaseId": "multi-tenant-control-plane",
+    "planRevision": 1,
+    "contractDigest": "48feb4b564f304b81a8f30f4a1c8cf63fb1810d5de2da636756a55bcc7730580"
+  },
+  "digestNormalization": {
+    "algorithm": "sha256",
+    "command": "jq -S -c 'del(.identity.contractDigest) | del(.identity.planRevision)'",
+    "stalenessRule": "REJECT-STALE when the digest differs from the latest non-superseded adoption decision for this contract path"
+  },
+  "adoptionSource": "Explicit operator instructions in session eb271aea (2026-11-09/10): MVP operation 'Create tenant → node joins', decisions 1a 2a 3a 4b 5a 6a 7a 8a, base domain know-me.tools",
+  "decisionOwner": "Travis James (operator)",
+  "amendmentPolicy": "Material changes (scope, scenarios, budgets, routes) require a signed amend-contract manifest and --supersedes; amendments are merged into plan.md before re-review",
+  "releaseClaim": {
+    "userOperation": "An operator applies a Tenant resource; the control plane brings up a dedicated headscale instance at <tenant>.know-me.tools with its own Postgres database, disjoint tailnet prefix and pre-auth key; real Tailscale clients join that tenant and cannot see, reach or authenticate to any other tenant.",
+    "supportedEnvironments": [
+      "Kubernetes with Gateway API (Envoy Gateway) and cert-manager; verified on k3d",
+      "Operator-supplied PostgreSQL server (dev: in-cluster single instance)"
+    ],
+    "currentCapabilities": "None yet: controlplane/, deploy/ and docs/multi-tenancy/ do not exist (assessment 2026-11-09). Upstream headscale provides /ts2021, HTTP /api/v1 with gen/client/v1, Postgres support, metrics listener and POST /verify.",
+    "explicitUnknowns": [
+      "Whether Envoy Gateway forwards Upgrade: tailscale-control-protocol (task 4.1 spike)",
+      "Production DNS-01 provider and credentials",
+      "Target tenants per cluster (affects /22 sizing)",
+      "Core build/test pass rate on Go 1.27.3 (local toolchain is 1.27.1)"
+    ]
+  },
+  "statusVocabulary": [
+    "PASS",
+    "FAIL",
+    "BLOCKED",
+    "NOT_EXERCISED"
+  ],
+  "scenarioMatrix": [
+    {
+      "id": "SC-1",
+      "name": "Tenant create converges",
+      "ownerTask": "provision-tenant-headscale-instance#4 (3.4)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-1)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "kubectl get tenant alpha -o json: Ready=True, hostname alpha.know-me.tools, ipv4Prefix inside 100.64.0.0/10, preAuthKeySecret set; GET https://alpha.know-me.tools/api/v1/health with the admin key returns 200",
+      "negativeControl": "A Tenant named 'derp' (reserved) is rejected at admission and never becomes Ready",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-2",
+      "name": "Same-tenant connectivity",
+      "ownerTask": "tenant-isolation-acceptance#2 (6.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-2)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "alpha-c1 pings alpha-c2's tailnet IPv4 successfully (tailscale ping --until-direct=false)",
+      "negativeControl": "Ping to an unassigned address inside alpha's /22 fails",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-3",
+      "name": "Bravo is populated",
+      "ownerTask": "tenant-isolation-acceptance#2 (6.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-3)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "bravo's GET /api/v1/node lists exactly two online nodes (bravo-c1, bravo-c2)",
+      "negativeControl": "The same query against bravo before its clients join lists zero nodes",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-4",
+      "name": "No cross-tenant netmap entries",
+      "ownerTask": "tenant-isolation-acceptance#2 (6.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-4)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "tailscale status --json on alpha-c1/alpha-c2 contains no bravo node public keys",
+      "negativeControl": "Assertion is shown to fire when fed a status fixture that includes bravo-c1's key",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-5",
+      "name": "No cross-tenant reachability",
+      "ownerTask": "tenant-isolation-acceptance#2 (6.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-5)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "alpha-c1 ping/curl to bravo-c1's tailnet IPv4 (disjoint /22) fails within 10s",
+      "negativeControl": "In the same run, bravo-c2 pings bravo-c1 successfully, proving the target is alive and reachable from its own tenant",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-6",
+      "name": "Credentials are tenant-bound",
+      "ownerTask": "tenant-isolation-acceptance#2 (6.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-6)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "tailscale up --login-server https://bravo.know-me.tools with alpha's pre-auth key is rejected; alpha's admin key gets 401 from bravo /api/v1",
+      "negativeControl": "bravo's own pre-auth key and admin key succeed against bravo",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-7",
+      "name": "Shared derper relays only verified nodes",
+      "ownerTask": "shared-derp-verify-fanout#2 (5.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-7)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "With TS_DEBUG_ALWAYS_USE_DERP=1, `tailscale ping alpha-c2` from alpha-c1 and `tailscale ping bravo-c2` from bravo-c1 succeed via DERP(know-me) region; the derper's log shows a verify call per connecting node; every tenant's rendered DERP map contains only the derp.know-me.tools region and no derp.urls; from a client pod, derp.know-me.tools resolves to the derper Service IP (not the Gateway) and GET /derp/probe answers from the derper",
+      "negativeControl": "With the operator's /verify made unreachable (NetworkPolicy deny from derper), a newly started client alpha-c3 is refused by the derper (log: not admitted) and its DERP-only ping to alpha-c1 fails; a node key registered in no tenant is refused even with /verify reachable",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-8",
+      "name": "Concurrent creates get disjoint prefixes",
+      "ownerTask": "add-tenant-operator-foundation#3 (1.3)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-8)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "Applying 5 Tenants in one kubectl apply yields 5 Ready tenants with pairwise-disjoint ipv4Prefix/ipv6Prefix",
+      "negativeControl": "Fed a fixture containing two Tenants with the same ipv4Prefix, the SC-8 pairwise-disjoint assertion fails; separately, the allocator test with injected resourceVersion conflicts and retries enabled still returns disjoint prefixes",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-9",
+      "name": "State survives restart",
+      "ownerTask": "provision-tenant-headscale-instance#2 (3.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-9)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "After deleting alpha's headscale pod, alpha-c1/alpha-c2 return to online with the same node IDs and IPs, with no re-auth",
+      "negativeControl": "Restart without the PVC (fixture) forces re-registration, proving the check detects lost noise state",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-10",
+      "name": "Per-tenant metrics",
+      "ownerTask": "provision-tenant-headscale-instance#5 (3.5)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-10)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "Scraping each tenant metrics Service returns headscale_ metrics, and the Service carries label tenant=<name>",
+      "negativeControl": "A non-tenant Service is not selected by the monitoring selector",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    },
+    {
+      "id": "SC-11",
+      "name": "Tenant credential confinement",
+      "ownerTask": "tenant-isolation-acceptance#2 (6.2)",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence <path> (scenario SC-11)",
+      "realCollaborators": [
+        "k3d",
+        "headscale official image",
+        "tailscale client image",
+        "Envoy Gateway",
+        "cert-manager",
+        "PostgreSQL"
+      ],
+      "oracle": "Namespace tenant-alpha contains only alpha's Secrets; alpha's DB role cannot connect to hs_bravo",
+      "negativeControl": "The admin role can connect to hs_bravo, proving the denial is role-specific",
+      "fixtures": "Fresh k3d cluster mtcp-e2e; tenants alpha and bravo; clients alpha-c1, alpha-c2, bravo-c1, bravo-c2 (TS_DEBUG_ALWAYS_USE_DERP=1); pinned image digests recorded in evidence",
+      "evidence": "argv, exit code, stdout/stderr excerpt and verdict per scenario in evidence/e2e.json"
+    }
+  ],
+  "functionalScope": [
+    "add-tenant-operator-foundation: Tenant CRD, operator skeleton, prefix allocator and module guardrails",
+    "provision-tenant-database: Per-tenant Postgres database and role on the operator-supplied server",
+    "provision-tenant-headscale-instance: Render, run and bootstrap one headscale instance per tenant",
+    "route-tenant-hostnames: Gateway API routing of <tenant>.know-me.tools including /ts2021",
+    "shared-derp-verify-fanout: Shared derper with control-plane /verify fan-out",
+    "tenant-isolation-acceptance: End-to-end isolation harness, threat model and security review",
+    "multi-tenancy-operator-docs: Operator documentation in docs/multi-tenancy/"
+  ],
+  "resilienceScope": {
+    "policy": "Adopted requirements never defer via budget overflow (exhaustion => checkpoint + BLOCKED); only never-adopted optional items may defer.",
+    "deferredOptional": [
+      "V5 drift recovery of deleted Service/HTTPRoute",
+      "Grafana dashboards and alerts",
+      "API-key rotation schedule"
+    ]
+  },
+  "exclusions": [
+    "Tenant upgrade, backup/restore, suspend, delete",
+    "Tenant self-service API; tenant-scoped authorization",
+    "SQLite tenants; non-Kubernetes runtimes",
+    "Billing/quotas; per-tenant OIDC beyond config pass-through",
+    "Upstreaming; validated production DNS-01 issuance (template only, G-03 amended)"
+  ],
+  "requiredSafetyChecks": [
+    "Blocking constraints in .kbd-orchestrator/constraints.md, including controlplane-build-passes, controlplane-tests-pass, deploy-renders, no-credentials-in-deploy, controlplane-isolated-from-core",
+    "SC-4, SC-5, SC-6, SC-7, SC-11 isolation scenarios PASS",
+    "Security review (tasks 6.4–6.6) closed with no open blocking findings",
+    "Independent cross-model diff review (adversarial-review --mode diff) with no open CRITICAL findings"
+  ],
+  "budgets": {
+    "timeMinutes": 900,
+    "toolCalls": 2500,
+    "repairAttempts": 3,
+    "noProgressLimit": 3,
+    "tokenBudget": "UNKNOWN",
+    "tokenFallback": "toolCalls ceiling governs",
+    "exhaustion": "checkpoint + BLOCKED; never silent PASS; docs/state may be saved without running product tests"
+  },
+  "evidenceInvalidation": "Keyed on contract digest, plan revision, per-change spec digest, git tree hash of controlplane/ and deploy/ (operator image digest), headscale/tailscale-client/derper image digests, Envoy Gateway, cert-manager and k3d versions; the full boundary packet re-runs after task 6.5 and after any later implementation or image change; a key change invalidates only dependent scenario evidence; history preserved",
+  "workerRoutes": {
+    "agent": "claude-code native team subagents (.claude/agents)",
+    "model": "anthropic/claude-opus-5-5 (docs: anthropic/claude-sonnet-5-5)",
+    "billing": "operator Claude subscription; Kimi coding plan for review",
+    "subagents": "controlplane-engineer, security-reviewer, docs-writer; independent review moonshot/k3.1-pro-highspeed via liter-llm",
+    "reviewRoundsMax": 2
+  },
+  "boundaryPacket": {
+    "postImplementationOnly": true,
+    "singleRun": true,
+    "commands": [
+      "go build ./... && go test ./...",
+      "cd controlplane && go build ./... && go vet ./... && go test ./...",
+      "for d in deploy/base deploy/overlays/*/; do kustomize build \"$d\" >/dev/null || exit 1; done",
+      "bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e --evidence .kbd-orchestrator/phases/multi-tenant-control-plane/evidence/e2e.json"
+    ],
+    "expectedEffects": [
+      "Local k3d cluster mtcp-e2e created and populated, then deleted at cleanup",
+      "Container images pulled (headscale, tailscale, Envoy Gateway, cert-manager, postgres)",
+      "evidence/e2e.json written under the phase directory"
+    ],
+    "requiredApprovals": "Operator authorization to run the agent-run k3d demo, recorded in execution.md before the run",
+    "receipts": [
+      "evidence/e2e.json",
+      "per-command exit codes in execution.md",
+      "image digests"
+    ],
+    "cleanup": [
+      "k3d cluster delete mtcp-e2e"
+    ],
+    "stopConditions": [
+      "Any blocking constraint fails",
+      "Docker/k3d unavailable → BLOCKED (not FAIL)",
+      "Any isolation scenario (SC-4..SC-7, SC-11) FAIL → stop, record, do not continue to docs",
+      "Budget exhaustion"
+    ]
+  },
+  "status": {
+    "implementationComplete": false
+  }
+}

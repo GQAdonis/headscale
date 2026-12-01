@@ -1,0 +1,23 @@
+{
+  "installedAt": "2026-11-09",
+  "destinations": [".agents/skills", ".claude/skills", ".opencode/skills", ".kimi-code/skills", ".qwen/skills", "~/.minimax/skills"],
+  "sources": [
+    {
+      "repo": "https://github.com/samber/cc-skills-golang",
+      "commit": "d68d80aec298e1b74b37c2a472c002b5217248b3",
+      "license": "MIT",
+      "skills": ["golang-code-style", "golang-concurrency", "golang-context", "golang-error-handling", "golang-testing", "golang-security", "golang-safety", "golang-database", "golang-grpc", "golang-observability", "golang-project-layout", "golang-structs-interfaces", "golang-naming", "golang-lint", "golang-troubleshooting", "golang-documentation", "golang-dependency-management", "golang-design-patterns", "golang-performance", "golang-continuous-integration", "golang-spf13-cobra", "golang-spf13-viper"]
+    },
+    {
+      "repo": "https://github.com/borghei/Claude-Skills",
+      "path": "engineering/kubernetes-operator",
+      "commit": "25bf86b89c6c1e63f433a5b65e8cfcb6cf0b7ad3",
+      "license": "MIT + Commons Clause",
+      "skills": ["kubernetes-operator"]
+    },
+    {
+      "repo": "local (~/.TOOLS/skills/agents, prometheus-skill-pack)",
+      "skills": ["documentation-and-adrs", "code-review-and-quality", "api-and-interface-design", "security-and-hardening", "kustomize-overlay"]
+    }
+  ]
+}

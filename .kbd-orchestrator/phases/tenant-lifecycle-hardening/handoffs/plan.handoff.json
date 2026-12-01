@@ -1,0 +1,19 @@
+{
+  "stage": "plan",
+  "completedAt": "2026-11-14T11:06:30Z",
+  "outputs": [
+    "plan.md",
+    "adopted-contract.json"
+  ],
+  "nextStage": "execute",
+  "summaryForNext": "7 OpenSpec changes / 19 tasks (all validate --strict), VLBV: harden-operator-correctness (21 WARNINGs, D-01..D-03) first, then extend-tenant-lifecycle-api, release-tenant-resources (grace 168h then purge DB/role, namespace, quarantined /22+/64, finalizer; not-owned objects skipped; purgeAfter set once at first quiesce), tenant-suspend-resume, per-tenant-headscale-version, lifecycle-acceptance (LC-1..7, SEC-9, DB-1..3, REG-1), lifecycle-operator-docs (7.2 post-boundary). Contract adopted 2145fc42, method VLBV pinned, readiness READY. First: harden-operator-correctness task 1.1. Model assignments in plan.md (opus engineers, sonnet docs, Kimi/MiniMax final review). Boundary prerequisite: tscli install (operator-authorized machine change) — tests-pass has no waiver. Review: round 1 Kimi BLOCK fixed; round 2 harness-native (Kimi 524, MiniMax unusable) BLOCK 2 CRITICAL + 6 WARNING fixed but not re-vetted — see Unresolved review findings.",
+  "skipped": false,
+  "skipReason": null,
+  "identity": {
+    "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "phaseId": "tenant-lifecycle-hardening",
+    "planRevision": 1,
+    "contractDigest": "2145fc423304b5d3a9c321c8cae88f1e8e120c1fe57baf367caa073c96995d4a"
+  }
+}

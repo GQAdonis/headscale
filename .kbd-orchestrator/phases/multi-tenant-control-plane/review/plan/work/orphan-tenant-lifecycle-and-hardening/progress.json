@@ -1,0 +1,75 @@
+{
+  "schemaVersion": "2",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 209,
+  "derivedRevision": 209,
+  "frontier": {
+    "eb6117c6-cee9-41da-b241-197177b20dac": 209
+  },
+  "conflictCount": 0,
+  "phase": "tenant-lifecycle-and-hardening",
+  "phaseId": "tenant-lifecycle-and-hardening",
+  "parentPhase": null,
+  "last_updated": "2026-11-13T20:59:35.549213Z",
+  "last_updated_by": "kbd-runtime",
+  "changes_total": 0,
+  "changes_completed": 0,
+  "implementation_total": 0,
+  "implementation_completed": 0,
+  "completion": {
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 0,
+      "total": 0,
+      "status": "PENDING"
+    },
+    "evidence": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "certification": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "publication": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    }
+  },
+  "completionScopes": {
+    "completion": "phase",
+    "runCompletion": "run"
+  },
+  "runCompletion": {
+    "scope": "run",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 8,
+      "total": 8,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "COMPLETE",
+      "summary": "Boundary e2e official run 3 (evidence/20261113T080854Z): SC-1..11 + SEC-1..8 PASS, spike /ts2021 PASS, restores/evidenceScan/cleanup PASS. controlplane build/vet, make test, test-postgres, test-race, renders PASS. Root module: all pass except TestAPIv2/TSCLI BLOCKED-env (tscli from nix not installed).",
+      "blockers": []
+    },
+    "certification": {
+      "status": "COMPLETE",
+      "summary": "Final cumulative cross-model review (review/final/receipt.json): 8 slices k3.1-pro-highspeed + fixes confirmation PASS; 9 CRITICAL triaged (5 fixed fcbe64f6, 3 false positives, 1 spec/decision amended); 2 slices harness-native fallback after Kimi and operator-approved MiniMax-M3 both failed; WARNINGs logged. Security review 6.4/6.6 closed.",
+      "blockers": []
+    },
+    "publication": {
+      "status": "PENDING",
+      "summary": "Local branch mtcp/multi-tenant-control-plane only; no push/PR (operator decision).",
+      "blockers": []
+    }
+  },
+  "changes": [],
+  "children": {},
+  "migrationStatus": null
+}

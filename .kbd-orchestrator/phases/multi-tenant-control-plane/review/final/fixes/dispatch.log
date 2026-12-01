@@ -1,0 +1,3 @@
+[judge] WARN: canonical judge/producer identity is incomplete; independence is degraded
+[MODEL_ROUTING] phase=adv-review-judge class=frontier model=k3.1-pro-highspeed producer=claude-opus-5-5
+[judge] wrote .kbd-orchestrator/phases/multi-tenant-control-plane/review/final/fixes/findings.json

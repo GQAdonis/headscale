@@ -1,0 +1,48 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/pgprovision/ownership.go",
+      "claim": "The unstamped-database recovery path violates M4's requirement to refuse every existing database whose comment is not exactly the current Tenant UID stamp before touching the role.",
+      "evidence": "M4 states: \"unless exactly `tenancy.know-me.tools/tenant-uid=<uid>` return `ErrForeignDatabase` ... without touching the role.\" In `checkOwnership`, `case db.comment == \"\"` returns nil when `roleOurs && db.owner == name`; `Ensure` then calls `ensureRole`, which can stamp and alter the role and reset its password.",
+      "suggested_fix": "Make an empty database comment an `ErrForeignDatabase` refusal under the stated M4 contract. If the NM1 interrupted-create recovery is intended to replace that rule, amend the acceptance criteria explicitly and cover both recovery and foreign-database refusal with tests."
+    },
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/pgprovision/provisioner.go",
+      "claim": "The connection-capacity check and new-role creation are not serialized, so concurrent reconciles can jointly exceed the Postgres connection budget.",
+      "evidence": "`ensureRole` calls `checkCapacity` before `createStampedRole`; `checkCapacity` performs a stand-alone catalog count, and no lock spans that count and the subsequent `CREATE ROLE` transaction. Two operator replicas can both observe N roles, pass `(N+1)*limit <= budget`, and then create different roles, leaving N+2 roles even when `(N+2)*limit > budget`. H2 explicitly requires two operator replicas.",
+      "suggested_fix": "Run the capacity query and role creation in one transaction while holding a server-wide advisory transaction lock common to all provisioners, and retain the lock through commit; retry or return a transient conflict when the lock cannot be acquired within `lock_timeout`."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/pgprovision/provisioner.go",
+      "claim": "Reconciliation does not remove explicit cross-tenant CONNECT grants on an existing database.",
+      "evidence": "`restrictConnect` only executes `REVOKE CONNECT, TEMPORARY ... FROM PUBLIC` and `GRANT CONNECT ... TO <owner>`. For an existing database accepted through its owner stamp, an existing ACL such as `GRANT CONNECT ON DATABASE hs_bravo TO hs_alpha` survives every successful Ensure, so alpha can still connect despite the cross-tenant denial requirement and Ensure's claim that the owner is the only non-admin role allowed to connect.",
+      "suggested_fix": "Inspect and reconcile the database ACL, revoking CONNECT and TEMPORARY from every role other than the owning role and any explicitly intended administrator, rather than managing only the PUBLIC ACL."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/pgprovision/provisioner.go",
+      "claim": "The rollback path can block indefinitely after the reconcile context has been canceled.",
+      "evidence": "`createStampedRole` defers `c.Exec(context.WithoutCancel(ctx), \"ROLLBACK\")` without adding a deadline. Unlike the later connection close, which uses `context.WithTimeout(..., closeTimeout)`, this call has neither cancellation nor a client-side timeout; an unresponsive network or connection can therefore prevent Ensure from returning, and server-side `statement_timeout` cannot unblock a dead network exchange.",
+      "suggested_fix": "Create a bounded rollback context with `context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)`, defer its cancel function, and use it for ROLLBACK."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

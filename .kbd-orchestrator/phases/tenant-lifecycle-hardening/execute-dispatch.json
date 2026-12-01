@@ -1,0 +1,19 @@
+{
+  "phase": "tenant-lifecycle-hardening",
+  "dispatchedAt": "2026-11-14T11:10:58Z",
+  "backend": "openspec",
+  "dispatcher": "claude-code lead + native team subagents",
+  "branch": "tlh/tenant-lifecycle-hardening",
+  "assignedChanges": [
+    "harden-operator-correctness",
+    "extend-tenant-lifecycle-api",
+    "release-tenant-resources",
+    "tenant-suspend-resume",
+    "per-tenant-headscale-version",
+    "lifecycle-acceptance",
+    "lifecycle-operator-docs"
+  ],
+  "pending": "all 19 tasks",
+  "contractDigest": "2145fc423304b5d3a9c321c8cae88f1e8e120c1fe57baf367caa073c96995d4a",
+  "method": "VLBV"
+}

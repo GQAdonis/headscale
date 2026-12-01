@@ -1,0 +1,384 @@
+diff --git a/controlplane/internal/pgprovision/provisioner.go b/controlplane/internal/pgprovision/provisioner.go
+index 96694310..4e31c273 100644
+--- a/controlplane/internal/pgprovision/provisioner.go
++++ b/controlplane/internal/pgprovision/provisioner.go
+@@ -7,6 +7,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/go-logr/logr"
+ 	"github.com/jackc/pgx/v5"
+ 	"github.com/jackc/pgx/v5/pgconn"
+ )
+@@ -22,17 +23,29 @@ const (
+ 	sqlStateLockNotAvailable  = "55P03" // lock_timeout expired waiting for a lock
+ )
+ 
+-// capacityLockName names the server-wide advisory lock that serializes the
+-// capacity check with role creation across every provisioner (operator
+-// replicas included). pg_advisory_xact_lock takes the bigint key
++// capacityLockName names the server-wide provisioning advisory lock. It
++// serializes, across every provisioner (operator replicas included), the
++// capacity check with role creation, and the CONNECT restriction of tenant
++// and maintenance databases (D-01). pg_advisory_xact_lock takes the bigint key
+ // hashtext(capacityLockName): a fixed value, the same on every server
+ // and operator version, held until the creating transaction ends.
+ const capacityLockName = "tenancy.know-me.tools/capacity"
+ 
+-// capacityLockSQL acquires the capacity lock for the current transaction.
+-// The wait is bounded by the connection's lock_timeout.
++// capacityLockSQL acquires the provisioning lock for the current
++// transaction. Callers go through acquireProvisioningLock, which first
++// bounds the wait with SET LOCAL lock_timeout (W-13).
+ const capacityLockSQL = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('" + capacityLockName + "'))"
+ 
++// sessionLockSQL and sessionUnlockSQL take and release the same lock at
++// session level (Drop: DROP DATABASE cannot run in a transaction). A
++// session-level and a transaction-level lock on one key conflict, so Drop
++// and Ensure still exclude each other. Callers go through
++// acquireSessionProvisioningLock.
++const (
++	sessionLockSQL   = "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext('" + capacityLockName + "'))"
++	sessionUnlockSQL = "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtext('" + capacityLockName + "'))"
++)
++
+ // closeTimeout bounds the graceful close of the admin connection.
+ const closeTimeout = 5 * time.Second
+ 
+@@ -72,6 +85,9 @@ type Provisioner struct {
+ 	admin           AdminConfig
+ 	dial            dialFunc
+ 	connectionLimit int
++	// lockWait bounds the provisioning-lock wait when the reconcile
++	// context has no deadline (and caps it when it has one).
++	lockWait time.Duration
+ }
+ 
+ // Option configures a Provisioner.
+@@ -83,10 +99,17 @@ func WithConnectionLimit(limit int) Option {
+ 	return func(p *Provisioner) { p.connectionLimit = limit }
+ }
+ 
++// WithLockWait sets the bound on the provisioning-lock wait used when the
++// reconcile context has no deadline; zero or less means DefaultLockWait.
++func WithLockWait(d time.Duration) Option {
++	return func(p *Provisioner) { p.lockWait = d }
++}
++
+ // New returns a Provisioner for the server described by admin. The tenant
+-// connection limit defaults to DefaultConnectionLimit.
++// connection limit defaults to DefaultConnectionLimit and the lock wait to
++// DefaultLockWait.
+ func New(admin AdminConfig, opts ...Option) *Provisioner {
+-	p := &Provisioner{admin: admin, dial: dialPgx, connectionLimit: DefaultConnectionLimit}
++	p := &Provisioner{admin: admin, dial: dialPgx, connectionLimit: DefaultConnectionLimit, lockWait: DefaultLockWait}
+ 	for _, opt := range opts {
+ 		opt(p)
+ 	}
+@@ -112,7 +135,12 @@ func New(admin AdminConfig, opts ...Option) *Provisioner {
+ //
+ // It is idempotent: on an existing role it re-asserts the attributes, the
+ // connection limit and the password; on an existing database it re-asserts
+-// ownership and the CONNECT restriction.
++// ownership and the CONNECT restriction, revoking CONNECT from any role
++// other than the owner and the admin role (W-15).
++//
++// Every wait for the provisioning lock is bounded by ctx's deadline, or by
++// the lock-wait default without one; hitting the bound returns
++// ErrCapacityLockBusy (W-13).
+ //
+ // name, password, ownerUID and the connection limit are validated before
+ // any connection is made.
+@@ -164,7 +192,14 @@ func (p *Provisioner) Ensure(ctx context.Context, name, password, ownerUID strin
+ 		return err
+ 	}
+ 
+-	spec := roleSpec{name: name, ident: ident, verifier: verifier, limit: p.connectionLimit, ownerUID: ownerUID}
++	spec := roleSpec{
++		name:     name,
++		ident:    ident,
++		verifier: verifier,
++		limit:    p.connectionLimit,
++		ownerUID: ownerUID,
++		lockWait: p.lockWait,
++	}
+ 	if err := ensureRole(ctx, c, role, spec); err != nil {
+ 		return scrub("ensure role "+name, err)
+ 	}
+@@ -173,7 +208,14 @@ func (p *Provisioner) Ensure(ctx context.Context, name, password, ownerUID strin
+ 		return scrub("ensure database "+name, err)
+ 	}
+ 
+-	if err := restrictConnect(ctx, c, ident, p.admin.DBName == maintenanceDatabase); err != nil {
++	restriction := connectRestriction{
++		name:              name,
++		ident:             ident,
++		admin:             p.admin.User,
++		revokeMaintenance: p.admin.DBName == maintenanceDatabase,
++		lockWait:          p.lockWait,
++	}
++	if err := restrictConnect(ctx, c, restriction); err != nil {
+ 		return scrub("restrict connect on database "+name, err)
+ 	}
+ 
+@@ -234,6 +276,7 @@ type roleSpec struct {
+ 	verifier string // SCRAM verifier, never the password
+ 	limit    int
+ 	ownerUID string
++	lockWait time.Duration
+ }
+ 
+ // ensureRole creates the role (stamped with the owner UID in the same
+@@ -288,78 +331,56 @@ func ensureRole(ctx context.Context, c conn, role roleInfo, spec roleSpec) error
+ }
+ 
+ // createStampedRole creates the role in one transaction that, in order:
+-// takes the server-wide capacity advisory lock, re-checks that the role
+-// still does not exist, re-counts tenant roles against the connection
+-// budget (ErrCapacity), runs CREATE ROLE and COMMENT ON ROLE, and commits.
+-// The lock serializes count-then-create across operator replicas, so two
++// bounds the lock wait (SET LOCAL lock_timeout), takes the server-wide
++// provisioning advisory lock, re-checks that the role still does not
++// exist, re-counts tenant roles against the connection budget
++// (ErrCapacity), runs CREATE ROLE and COMMENT ON ROLE, and commits. The
++// lock serializes count-then-create across operator replicas, so two
+ // concurrent creators cannot both pass the check and jointly exceed the
+ // budget (final review, pgprovision). A role never exists without its owner
+ // stamp (NM1). It reports created=false, err=nil when another creator won
+-// the race; the transaction is then rolled back. A lock wait that exceeds
+-// lock_timeout returns ErrCapacityLockBusy, a transient error.
++// the race; the transaction is then rolled back. A lock wait that hits its
++// bound returns ErrCapacityLockBusy, a transient error.
+ func createStampedRole(ctx context.Context, c conn, spec roleSpec) (created bool, err error) {
+-	if _, err := c.Exec(ctx, "BEGIN"); err != nil {
+-		return false, fmt.Errorf("begin create role: %w", err)
+-	}
++	created, err = lockedTx(ctx, c, spec.lockWait, func() (bool, error) {
++		// Under the lock: a creator that held it before us may have
++		// created this very role; it is then counted below and must not be
++		// refused as over capacity. The caller re-checks its stamp.
++		role, err := lookupRole(ctx, c, spec.name)
++		if err != nil {
++			return false, err
++		}
+ 
+-	defer func() {
+-		if created {
+-			return
++		if role.exists {
++			return false, nil
+ 		}
+ 
+-		// Bounded even when ctx is already cancelled. A failed ROLLBACK
+-		// leaves the connection unusable; the next statement on it fails and
+-		// Ensure discards the connection, so the rollback error itself adds
+-		// nothing.
+-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+-		defer cancel()
++		if err := checkCapacity(ctx, c, spec.limit); err != nil {
++			return false, err
++		}
+ 
+-		_, _ = c.Exec(rollbackCtx, "ROLLBACK")
+-	}()
++		_, err = c.Exec(ctx,
++			fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", spec.ident, roleAttributes, spec.limit),
++			queryExecModeSimple, spec.verifier)
+ 
+-	if _, err := c.Exec(ctx, capacityLockSQL); err != nil {
+-		if hasSQLState(err, sqlStateLockNotAvailable) {
+-			return false, fmt.Errorf("%w: %w", ErrCapacityLockBusy, err)
++		switch {
++		case hasSQLState(err, sqlStateDuplicateObject):
++			return false, nil
++		case err != nil:
++			return false, fmt.Errorf("create role: %w", err)
+ 		}
+ 
+-		return false, fmt.Errorf("acquire capacity lock: %w", err)
+-	}
++		if err := stampRole(ctx, c, spec.ident, spec.ownerUID); err != nil {
++			return false, err
++		}
+ 
+-	// Under the lock: a creator that held it before us may have created
+-	// this very role; it is then counted below and must not be refused as
+-	// over capacity. The caller re-checks its stamp.
+-	role, err := lookupRole(ctx, c, spec.name)
++		return true, nil
++	})
+ 	if err != nil {
+-		return false, err
+-	}
+-
+-	if role.exists {
+-		return false, nil
+-	}
+-
+-	if err := checkCapacity(ctx, c, spec.limit); err != nil {
+-		return false, err
+-	}
+-
+-	_, err = c.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", spec.ident, roleAttributes, spec.limit),
+-		queryExecModeSimple, spec.verifier)
+-
+-	switch {
+-	case hasSQLState(err, sqlStateDuplicateObject):
+-		return false, nil
+-	case err != nil:
+-		return false, fmt.Errorf("create role: %w", err)
+-	}
+-
+-	if err := stampRole(ctx, c, spec.ident, spec.ownerUID); err != nil {
+-		return false, err
++		return false, fmt.Errorf("create role transaction: %w", err)
+ 	}
+ 
+-	if _, err := c.Exec(ctx, "COMMIT"); err != nil {
+-		return false, fmt.Errorf("commit create role: %w", err)
+-	}
+-
+-	return true, nil
++	return created, nil
+ }
+ 
+ // ensureDatabase creates the database from template0 (never template1,
+@@ -410,10 +431,65 @@ func ensureDatabase(ctx context.Context, c conn, db databaseInfo, name, ident, o
+ 	return nil
+ }
+ 
+-// restrictConnect removes PUBLIC's default CONNECT and TEMPORARY privileges
+-// so no other tenant role can open the database, then grants CONNECT to the
+-// owning role explicitly. Superusers bypass privilege checks, so the admin
+-// role can still connect.
++// connectRestriction describes who may connect to one tenant database.
++type connectRestriction struct {
++	name  string // database and owning role name
++	ident string // name, quoted as an identifier
++	// admin is the admin role; it keeps any explicit grant it holds.
++	admin string
++	// revokeMaintenance also revokes PUBLIC's access to the maintenance
++	// databases (M2).
++	revokeMaintenance bool
++	lockWait          time.Duration
++}
++
++// restrictConnect runs restrictConnectOnce in a transaction that holds the
++// provisioning advisory lock, so concurrent provisioners never update the
++// same pg_database ACL at once (D-01). A concurrent-update failure
++// (SQLSTATE XX000, "tuple concurrently updated", still possible from
++// writers outside the operator) rolls back and is retried up to
++// maxRestrictAttempts times with a log entry per retry; when the attempts
++// run out the last error is returned. It never reports success for a
++// restriction that was not committed.
++func restrictConnect(ctx context.Context, c conn, r connectRestriction) error {
++	log := logr.FromContextOrDiscard(ctx)
++
++	var err error
++
++	for attempt := 1; attempt <= maxRestrictAttempts; attempt++ {
++		_, err = lockedTx(ctx, c, r.lockWait, func() (bool, error) {
++			return true, restrictConnectOnce(ctx, c, r)
++		})
++		if !hasSQLState(err, sqlStateInternalError) {
++			return err
++		}
++
++		if attempt == maxRestrictAttempts {
++			break
++		}
++
++		log.Info("retrying database CONNECT restriction after a concurrent catalog update",
++			"database", r.name, "attempt", attempt, "maxAttempts", maxRestrictAttempts, "sqlstate", sqlStateInternalError)
++
++		if waitErr := sleepCtx(ctx, restrictRetryBackoff*time.Duration(attempt)); waitErr != nil {
++			return fmt.Errorf("retry connect restriction: %w (last error: %w)", waitErr, err)
++		}
++	}
++
++	return fmt.Errorf("connect restriction still failing after %d attempts: %w", maxRestrictAttempts, err)
++}
++
++// restrictConnectOnce removes PUBLIC's default CONNECT and TEMPORARY
++// privileges so no other tenant role can open the database, grants CONNECT
++// to the owning role explicitly, and revokes CONNECT and TEMPORARY from
++// every other role holding an explicit grant except the admin role (W-15):
++// a grant such as GRANT CONNECT ON DATABASE hs_bravo TO hs_alpha, made out
++// of band, is removed on the next reconcile. Superusers bypass privilege
++// checks, so the admin role can still connect.
++//
++// The admin role is assumed to be a superuser (documented in
++// deploy/base/README.md); a superuser's REVOKE acts as the database owner,
++// which is the grantor of every grant made by a superuser or the owner.
+ //
+ // With revokeMaintenance it also revokes PUBLIC's CONNECT and TEMPORARY on
+ // the maintenance database postgres and CONNECT on template1 (M2), so a
+@@ -422,19 +498,63 @@ func ensureDatabase(ctx context.Context, c conn, db databaseInfo, name, ident, o
+ // that residual visibility is documented, not prevented.
+ //
+ // Every statement is idempotent.
+-func restrictConnect(ctx context.Context, c conn, ident string, revokeMaintenance bool) error {
++func restrictConnectOnce(ctx context.Context, c conn, r connectRestriction) error {
+ 	statements := []string{
+-		"REVOKE CONNECT, TEMPORARY ON DATABASE " + ident + " FROM PUBLIC",
+-		"GRANT CONNECT ON DATABASE " + ident + " TO " + ident,
++		"REVOKE CONNECT, TEMPORARY ON DATABASE " + r.ident + " FROM PUBLIC",
++		"GRANT CONNECT ON DATABASE " + r.ident + " TO " + r.ident,
++	}
++
++	if err := execAll(ctx, c, statements); err != nil {
++		return err
++	}
++
++	grantees, err := connectGrantees(ctx, c, r.name)
++	if err != nil {
++		return err
++	}
++
++	revokes := []string{}
++
++	for _, grantee := range grantees {
++		if grantee == r.name || grantee == r.admin {
++			continue
++		}
++
++		revokes = append(revokes,
++			"REVOKE CONNECT, TEMPORARY ON DATABASE "+r.ident+" FROM "+pgx.Identifier{grantee}.Sanitize())
+ 	}
+ 
+-	if revokeMaintenance {
+-		statements = append(statements,
++	if r.revokeMaintenance {
++		revokes = append(revokes,
+ 			"REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC",
+ 			"REVOKE CONNECT ON DATABASE template1 FROM PUBLIC",
+ 		)
+ 	}
+ 
++	return execAll(ctx, c, revokes)
++}
++
++// connectGranteesSQL lists the roles holding an explicit CONNECT or
++// TEMPORARY grant on database $1. PUBLIC (grantee 0) has no pg_roles row
++// and is therefore never listed.
++const connectGranteesSQL = `SELECT COALESCE(array_agg(DISTINCT r.rolname::text ORDER BY r.rolname::text), ARRAY[]::text[])
++	  FROM pg_catalog.pg_database d
++	  CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) AS a
++	  JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
++	 WHERE d.datname = $1
++	   AND a.privilege_type IN ('CONNECT', 'TEMPORARY')`
++
++func connectGrantees(ctx context.Context, c conn, name string) ([]string, error) {
++	grantees := []string{}
++
++	if err := c.QueryRow(ctx, connectGranteesSQL, name).Scan(&grantees); err != nil {
++		return nil, fmt.Errorf("read connect grants: %w", err)
++	}
++
++	return grantees, nil
++}
++
++func execAll(ctx context.Context, c conn, statements []string) error {
+ 	for _, stmt := range statements {
+ 		if _, err := c.Exec(ctx, stmt); err != nil {
+ 			return fmt.Errorf("%s: %w", stmt, err)

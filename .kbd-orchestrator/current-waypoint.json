@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "5",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 350,
+  "derivedRevision": 350,
+  "frontier": {
+    "eb6117c6-cee9-41da-b241-197177b20dac": 350
+  },
+  "conflictCount": 0,
+  "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+  "runId": "multi-tenant-control-plane-20261109T230627Z",
+  "path": [
+    "tenant-lifecycle-hardening"
+  ],
+  "phaseIds": [
+    "tenant-lifecycle-hardening"
+  ],
+  "activePhaseId": "tenant-lifecycle-hardening",
+  "activePhase": "tenant-lifecycle-hardening",
+  "phase": "tenant-lifecycle-hardening",
+  "parentPhase": null,
+  "childPointer": null,
+  "change": null,
+  "currentTask": null,
+  "status": "ready",
+  "lifecycle": "ready",
+  "stageId": "execute",
+  "stageStatus": "IN_PROGRESS",
+  "completionMetric": "implementation",
+  "implementationCompleted": 15,
+  "implementationTotal": 15,
+  "planRevision": 1,
+  "revision": 350,
+  "exactNextCommand": "/kbd-assess tenant-lifecycle-hardening",
+  "nextChange": null,
+  "nextTask": null,
+  "updatedAt": "2026-11-30T02:06:42.971505Z"
+}

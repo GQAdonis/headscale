@@ -1,0 +1,41 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "assessment.md",
+      "claim": "The constraint analysis misses that the required root `./...` checks will not build or test the proposed nested control-plane module.",
+      "evidence": "The assessment specifies \"Control-plane module (`controlplane/`, own go.mod)\", but BUILD HEALTH covers only root `go build ./...`, and neither CONSTRAINT CHECK nor the open questions adds module-local verification. The blocking constraints and workflow triggers likewise run only `go build ./...` and `go test ./...`. From the repository root, Go's `./...` package pattern does not traverse a directory containing another go.mod.",
+      "suggested_fix": "Add an explicit verification gap and acceptance requirement: run build and tests from both the repository root and `controlplane/`, and define how lint, race tests, CI, and workflow triggers cover the nested module."
+    },
+    {
+      "severity": "WARNING",
+      "file": "assessment.md",
+      "claim": "The MVP narrowing leaves G-04's per-tenant metrics requirement unresolved.",
+      "evidence": "G-04 requires lifecycle operations \"with per-tenant metrics\". The assessment records only \"Per-instance metrics: DONE (upstream) \u2014 `metrics_listen_addr`\", then declares G-04 \"OUT OF ADOPTED SCOPE beyond create\". The explicit deferred list names \"Upgrade, backup/restore, suspend, delete-with-retention\" but not metrics, and no gap covers tenant-specific scrape discovery, labeling, exposure, or acceptance.",
+      "suggested_fix": "Record an explicit operator decision for metrics. If metrics remain in scope, assess how each instance is scraped and identified as a tenant and add the missing implementation and acceptance gaps; otherwise explicitly include metrics in the G-04 deferral and goal delta."
+    },
+    {
+      "severity": "WARNING",
+      "file": "assessment.md",
+      "claim": "The adopted demo does not define a non-vacuous tenant-isolation acceptance scenario.",
+      "evidence": "The desired observable result says only \"client in X joins and pings X peers; X's netmap contains no Y nodes\", while V2 defines the adopted outcome as \"Node in tenant X cannot see/reach tenant Y\" with \"Netmap + network check\". The scenario never explicitly requires a joined node in Y or an X-to-Y negative reachability check, so an empty-Y deployment could satisfy the netmap assertion without exercising isolation; it also does not establish the multiple X nodes needed to ping X peers.",
+      "suggested_fix": "Define the verification topology and steps explicitly: at least two joined X nodes and one joined Y node, netmap/API checks showing Y is populated but absent from X, a defined cross-tenant reachability attempt that must fail, and a check that X credentials cannot administer or join Y."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

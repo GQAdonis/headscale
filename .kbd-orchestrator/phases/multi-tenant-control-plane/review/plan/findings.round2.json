@@ -1,0 +1,41 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "plan.md",
+      "claim": "The e2e DNS design sends the DERP hostname to the Gateway instead of the deployed derper, so SC-7 cannot exercise the intended data path as written.",
+      "evidence": "Change 5 says: \"Deploy a derper at derp.know-me.tools with its own cert-manager certificate, a LoadBalancer for 443/tcp and 3478/udp.\" Change 6 then says: \"CoreDNS rewrites *.know-me.tools to the Gateway.\" That wildcard also matches derp.know-me.tools, while no Gateway route or DNS exception for the derper is defined. The production documentation prerequisites likewise mention wildcard DNS without the specific DERP record needed to override it.",
+      "suggested_fix": "Restrict the Gateway rewrite to tenant hostnames and add an explicit derp.know-me.tools record targeting the derper Service/LoadBalancer, including the corresponding production DNS record. Add an SC-7 assertion that the DERP hostname reaches the derper rather than the Gateway."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "The /verify fan-out does not define admission behavior for mixed tenant responses, and SC-7 does not test that security-critical case.",
+      "evidence": "Change 5 states both \"Allow if any tenant admits\" and \"fail closed on timeout or error.\" If alpha admits a node while bravo times out, those instructions support opposite outcomes. SC-7 covers successful verification, a completely unreachable operator /verify endpoint, and an unknown node key, but not admit-plus-error or deny-plus-error responses.",
+      "suggested_fix": "Define an explicit decision table for admit, deny, timeout, and HTTP error combinations, including whether an explicit admit short-circuits outstanding requests. Add unit tests and acceptance controls for admit-plus-timeout, deny-plus-timeout, and all-error cases."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "The evidence-freshness contract does not invalidate acceptance evidence when the operator implementation or derper changes.",
+      "evidence": "The listed keys are \"contract digest, plan revision, change spec digests, headscale image digest, e2e fixture (k3d version, tailscale client image digest)\", followed by \"A change to any key invalidates only the evidence that depends on it.\" There is no source-tree/operator-image or derper-image key. Nevertheless, task 6.5 \"may touch any change's code\"; such a code-only security remediation can leave every listed freshness key unchanged while invalidating previously passing scenarios.",
+      "suggested_fix": "Add the implementation source or operator image digest and derper image digest to the evidence keys, along with other versioned e2e infrastructure that affects scenario results. Require the full boundary packet and affected scenarios to be rerun after task 6.5 and any subsequent implementation or image change."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

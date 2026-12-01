@@ -1,0 +1,12 @@
+{
+  "phase": "tenant-lifecycle-hardening",
+  "generatedAt": "2026-11-29",
+  "disposition": "OPEN",
+  "contractAmendmentsAfterAdoption": {"count": 2, "scenarios": ["SEC-9", "LC-1", "LC-4"], "signed": true},
+  "blockedCausedByContract": {"count": 0, "note": "1 FAIL (SEC-9) and 2 INCONCLUSIVE (LC-1, LC-4) were oracle faults corrected by amendment"},
+  "notExercised": {"recorded": 0, "note": "SEC-6 not exercised live at HEAD 450958ae"},
+  "repairAttempts": {"used": 1, "allowed": null, "note": "used is measured per scenario in boundary-results.json; allowed not read from the contract"},
+  "postClosureEscapes": {"count": null, "note": "phase not closed; 6 CRITICAL defects (4 product, 2 harness) confirmed by review after the 39/39 boundary result"},
+  "reviewFindingsAtB4": {"criticalRaised": 12, "criticalConfirmed": 6, "criticalDocGap": 1, "criticalFalsePositive": 5, "warningRows": 15},
+  "evidence": {"recordedBoundaryGitHead": "287b9c6a", "latestPacketGitHead": "824f797a", "latestPacketRootStep": "FAIL", "head": "450958ae", "closeEvaluatorDryRun": "BLOCKED evidence-stale-sources"}
+}

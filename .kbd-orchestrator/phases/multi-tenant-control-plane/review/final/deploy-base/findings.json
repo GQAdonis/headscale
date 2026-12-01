@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "deploy/base/admission/tenant-namespace-identity.yaml",
+      "line": 65,
+      "claim": "A compromised operator can remove a namespace's tenant label, create a forbidden LoadBalancer, NodePort, ExternalName, or externalIPs Service while tenant-service-type no longer matches, and then restore the label.",
+      "evidence": "The first validation unconditionally permits operator writes (`variables.isOperator || ...`), the second permits an empty label (`variables.newT == '' || ...`), and the remaining validations require only a `tenant-*` name and Pod Security labels. Meanwhile deploy/base/admission/tenant-service-type.yaml selects policies solely with `namespaceSelector.matchExpressions` on the existence of `tenancy.know-me.tools/tenant`. The tenant RoleBinding remains in the namespace during this sequence, so the operator retains services create/update permission; the admission policy is not retroactive after the label is restored.",
+      "suggested_fix": "Prevent operator updates from removing or replacing an already-set tenant label, and preserve an already-set tenant UID; for example, on updates require `(oldT == '' || newT == oldT) && (oldUID == '' || newUID == oldUID)`, while also requiring a nonempty matching label on operator-managed tenant namespaces. As defense in depth, make tenant-service-type match `request.namespace.startsWith('tenant-')` rather than only a removable namespace label."
+    },
+    {
+      "severity": "WARNING",
+      "file": "deploy/base/README.md",
+      "line": 53,
+      "claim": "The database-upgrade runbook derives the role name from the raw Tenant name, so it fails for valid hyphenated tenants.",
+      "evidence": "The command uses `COMMENT ON ROLE hs_${t}`, but the acceptance criteria's `Derived identifiers in status` requirement and its `team-a` scenario require hyphens to become underscores, producing role `hs_team_a`. With `t=team-a`, the documented command therefore does not name the provisioned role and the unquoted hyphen also makes the SQL invalid.",
+      "suggested_fix": "Derive the database identifier before running psql, for example `db=$(printf '%s' \"$t\" | tr '-' '_')`, and use `COMMENT ON ROLE hs_${db}` in the command."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

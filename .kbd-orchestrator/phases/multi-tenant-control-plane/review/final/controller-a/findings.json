@@ -1,0 +1,48 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/controller/preauth.go",
+      "claim": "Expired pre-auth keys are automatically reminted, violating the requirement that reconciling an already-provisioned Tenant must not create additional pre-auth keys.",
+      "evidence": "decidePreAuthKey returns `preAuthDecision{mint: true, ...}` for `case key.Expired(r.now())`, and ensurePreAuthKey consequently calls mintPreAuthKey. With `DefaultPreAuthKeyExpiration = 24 * time.Hour` in instance.go, an otherwise unchanged Tenant normally receives another key after 24 hours. The 'Idempotent reconcile' requirement states: 'Reconciling an already-provisioned Tenant, including after an operator restart, MUST NOT create additional users, pre-auth keys, API keys or Secrets'; unlike admin-key replacement on 401, no expiry-rotation exception is specified.",
+      "suggested_fix": "Remove expiry alone as a mint trigger under the current contract, or explicitly amend the accepted specification to authorize expiry rotation and define its readiness semantics. Add a reconcile test with an already-provisioned Tenant whose stored key has expired."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/adminkey.go",
+      "claim": "A failed Secret write after a successful mint leaves a valid admin API key untracked and outside all subsequent expiry processing.",
+      "evidence": "ensureAdminKey calls mintAdminKey and then returns immediately when `writeKeySecret(ctx, existing, desired)` fails. At that point `headscale apikeys create` has already succeeded, but the new key's ID exists only in the desired Secret that was not persisted. `pending` contains only replaced old IDs, and expireReplacedKeys is reached only from later reconciles using annotations read from the stored Secret, so the discarded minted key is never expired; retries can accumulate such keys until their natural expiration (90 days by default).",
+      "suggested_fix": "On a failed Secret create/update, attempt to revoke the just-minted key through the instance API before returning, and surface any cleanup failure. Add a test covering a successful exec followed by Secret-write failure and repeated retries."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/adminkey.go",
+      "claim": "Successful replacement produces a different AdminKeyReady message on the following reconcile, defeating the stated goal of avoiding a status rewrite.",
+      "evidence": "When pending IDs exist and expiry succeeds, expireReplacedKeys returns `succeeded(okMessage + \"; replaced keys expired\")`. Once recordPendingKeyIDs removes the annotation, the next reconcile takes `len(pending) == 0` and returns only `succeeded(okMessage)`. This contradicts the ensureAdminKey comment that the condition describes the resulting state 'so the next reconcile does not rewrite it.'",
+      "suggested_fix": "Use the same steady-state success message whether or not keys were just expired; report the one-time expiry detail only in logs or a separate event that contains no secret material."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/adminkey.go",
+      "claim": "The substantial new reconciliation, rotation, namespace-adoption, and RBAC behavior has no accompanying tests despite explicit required test cases and the project's tests-for-new-features constraint.",
+      "evidence": "The diff adds five controller implementation files and no `_test.go` file. The remediation criteria explicitly require `TestEnsureAdminKey_401WhileDBDown_NoMint`, `TestEnsureAdminKey_ReplacementExpiresOldKey`, `TestEnsureAdminKey_PendingExpireRetried`, `TestEnsureNamespace_RefusesLabelledNamespaceWithoutUID`, `TestEnsureNamespace_AdoptsMatchingUID`, and `TestEnvtest_OperatorRBACScope`; the warning constraint `tests-for-new-features` also requires tests for new behavior.",
+      "suggested_fix": "Add unit and envtest coverage for the required 401/database-down, old-key expiry and retry, namespace UID adoption/refusal, RoleBinding drift/conflict, and stable-reconcile paths, plus parseAPIKey and pre-auth rotation edge cases."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

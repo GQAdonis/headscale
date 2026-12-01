@@ -1,0 +1,17 @@
+[controller-a] diff=   53780 bytes
+[controller-a] rc=0 verdict=BLOCK CRITICAL=1,WARNING=3 syco=[adv-gate] PASS (score=0.0, strictness=strict)
+[controller-b] diff=   37306 bytes
+[controller-b] rc=0 verdict=BLOCK CRITICAL=1,WARNING=2 syco=[adv-gate] PASS (score=0.0, strictness=strict)
+[verify] diff=   37245 bytes
+[verify] rc=0 verdict=BLOCK CRITICAL=2,WARNING=2 syco=[adv-gate] PASS (score=0.0, strictness=strict)
+[pgprovision] diff=   32872 bytes
+[pgprovision] rc=0 verdict=BLOCK CRITICAL=2,WARNING=2 syco=[adv-gate] PASS (score=0.0803571417927742, strictness=strict)
+[api-exec] diff=   34564 bytes
+[api-exec] rc=0 verdict=BLOCK CRITICAL=1,WARNING=1 syco=[adv-gate] PASS (score=0.0, strictness=strict)
+[workload-config] diff=  105453 bytes
+[workload-config] dispatch rc=3 [judge] ERROR: gateway returned HTTP 500 at http://localhost:4000/v1 [judge]        body: {"error":{"message":"server error: error code: 524\n","type":"ServerError","param":null,"code":null}} 
+[deploy-base] diff=   55905 bytes
+[deploy-base] rc=0 verdict=BLOCK CRITICAL=1,WARNING=1 syco=[adv-gate] PASS (score=0.0, strictness=strict)
+[deploy-components] diff=   49303 bytes
+[deploy-components] rc=0 verdict=BLOCK CRITICAL=1,WARNING=1 syco=[adv-gate] PASS (score=0.0803571417927742, strictness=strict)
+FINAL-REVIEW-DONE

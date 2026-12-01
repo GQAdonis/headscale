@@ -1,0 +1,201 @@
+diff --git a/controlplane/internal/controller/delete.go b/controlplane/internal/controller/delete.go
+index 23b60ed7..63fa0280 100644
+--- a/controlplane/internal/controller/delete.go
++++ b/controlplane/internal/controller/delete.go
+@@ -420,9 +420,27 @@ func (r *TenantReconciler) checkGuardBeforeDatabaseDrop(ctx context.Context, ten
+ // finalize is step 4: the finalizer goes last, so until then the Tenant is
+ // the durable record that a purge is still owed.
+ func (r *TenantReconciler) finalize(ctx context.Context, tenant *tenancyv1alpha1.Tenant, notes []string) (deletionOutcome, error) {
++	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
++		return deletionOutcome{finalized: true}, nil
++	}
++
++	// The Deleting condition, with any "skipped: not owned" notes, is
++	// written before the finalizer goes: a purge that finishes in one pass
++	// (namespace already absent or not owned) never reaches the status
++	// write in reconcileDelete.
++	statusBase := tenant.DeepCopy()
++
+ 	r.setCondition(tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionTrue, tenancyv1alpha1.ReasonPurging,
+ 		withNotes("database, namespace and address prefixes released; removing the finalizer", notes))
+ 
++	if err := r.patchStatus(ctx, statusBase, tenant); err != nil {
++		if apierrors.IsNotFound(err) {
++			return deletionOutcome{finalized: true}, nil
++		}
++
++		return deletionOutcome{}, fmt.Errorf("record Deleting condition before removing the finalizer: %w", err)
++	}
++
+ 	updated := tenant.DeepCopy()
+ 	if !controllerutil.RemoveFinalizer(updated, tenancyv1alpha1.DeletionGuardFinalizer) {
+ 		return deletionOutcome{finalized: true}, nil
+diff --git a/controlplane/internal/controller/delete_hardening.go b/controlplane/internal/controller/delete_hardening.go
+index f1675ac4..02f9892f 100644
+--- a/controlplane/internal/controller/delete_hardening.go
++++ b/controlplane/internal/controller/delete_hardening.go
+@@ -150,11 +150,8 @@ func policyEnforcesNamespaceDelete(policy *admissionregistrationv1.ValidatingAdm
+ 	}
+ 
+ 	if spec.MatchConstraints == nil || !slices.ContainsFunc(spec.MatchConstraints.ResourceRules,
+-		func(rule admissionregistrationv1.NamedRuleWithOperations) bool {
+-			return slices.Contains(rule.Resources, "namespaces") &&
+-				slices.Contains(rule.Operations, admissionregistrationv1.Delete)
+-		}) {
+-		return guardPolicyError("must match namespace DELETE")
++		ruleCoversNamespaceDelete) {
++		return guardPolicyError("must match DELETE of core v1 namespaces at cluster scope, with no resourceNames")
+ 	}
+ 
+ 	if err := matchConstraintsUnnarrowed(spec); err != nil {
+@@ -358,3 +355,25 @@ func ceilSecond(t time.Time) time.Time {
+ func statusListsPrefixes(tenant *tenancyv1alpha1.Tenant) bool {
+ 	return tenant.Status.IPv4Prefix != "" || tenant.Status.IPv6Prefix != ""
+ }
++
++// ruleCoversNamespaceDelete reports whether rule matches DELETE of every
++// core-group v1 Namespace: the API group, version, resource, operation and
++// scope each name it (or "*"), and no resourceNames list narrows it (threat
++// model L2, security re-review RR residual on R-03).
++func ruleCoversNamespaceDelete(rule admissionregistrationv1.NamedRuleWithOperations) bool {
++	matches := func(values []string, want string) bool {
++		return slices.Contains(values, want) || slices.Contains(values, "*")
++	}
++
++	ops := make([]string, 0, len(rule.Operations))
++	for _, op := range rule.Operations {
++		ops = append(ops, string(op))
++	}
++
++	scopeOK := rule.Scope == nil || *rule.Scope == admissionregistrationv1.AllScopes ||
++		*rule.Scope == admissionregistrationv1.ClusterScope
++
++	return len(rule.ResourceNames) == 0 && scopeOK &&
++		matches(rule.APIGroups, "") && matches(rule.APIVersions, "v1") &&
++		matches(rule.Resources, "namespaces") && matches(ops, string(admissionregistrationv1.Delete))
++}
+diff --git a/controlplane/internal/controller/delete_hardening_test.go b/controlplane/internal/controller/delete_hardening_test.go
+index 9e0b7dbc..06b22563 100644
+--- a/controlplane/internal/controller/delete_hardening_test.go
++++ b/controlplane/internal/controller/delete_hardening_test.go
+@@ -268,7 +268,35 @@ func TestDeletePurgeRequiresNamespaceGuard(t *testing.T) {
+ 					rules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+ 				})
+ 			},
+-			want: "must match namespace DELETE",
++			want: "must match DELETE of core v1 namespaces",
++		},
++		{
++			name: "rule narrowed to another API group",
++			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
++				p.Spec.MatchConstraints.ResourceRules[0].APIGroups = []string{"apps"}
++			}),
++			want: "must match DELETE of core v1 namespaces",
++		},
++		{
++			name: "rule narrowed to another API version",
++			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
++				p.Spec.MatchConstraints.ResourceRules[0].APIVersions = []string{"v1beta1"}
++			}),
++			want: "must match DELETE of core v1 namespaces",
++		},
++		{
++			name: "rule narrowed to namespaced scope",
++			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
++				p.Spec.MatchConstraints.ResourceRules[0].Scope = ptr.To(admissionregistrationv1.NamespacedScope)
++			}),
++			want: "must match DELETE of core v1 namespaces",
++		},
++		{
++			name: "rule narrowed by resourceNames",
++			mutate: mutatePolicy(func(p *admissionregistrationv1.ValidatingAdmissionPolicy) {
++				p.Spec.MatchConstraints.ResourceRules[0].ResourceNames = []string{"tenant-fake"}
++			}),
++			want: "must match DELETE of core v1 namespaces",
+ 		},
+ 		{
+ 			name: "policy has matchConditions",
+@@ -404,6 +432,13 @@ func TestCheckNamespaceDeleteGuard(t *testing.T) {
+ 	policy.Spec.MatchConstraints.NamespaceSelector, policy.Spec.MatchConstraints.ObjectSelector = nil, nil
+ 	require.NoError(t, policyEnforcesNamespaceDelete(policy), "whitespace and nil selectors are accepted")
+ 
++	wild := namespaceGuardPolicy()
++	wild.Spec.MatchConstraints.ResourceRules[0].APIGroups = []string{"*"}
++	wild.Spec.MatchConstraints.ResourceRules[0].APIVersions = []string{"*"}
++	wild.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll}
++	wild.Spec.MatchConstraints.ResourceRules[0].Scope = ptr.To(admissionregistrationv1.ClusterScope)
++	require.NoError(t, policyEnforcesNamespaceDelete(wild), "wildcards and cluster scope cover core v1 namespaces")
++
+ 	err := CheckNamespaceDeleteGuard(ctx, newFakeClient(t, namespaceGuardBinding()))
+ 	require.ErrorIs(t, err, errNamespaceGuardNotEnforced)
+ 	require.ErrorContains(t, err, "ValidatingAdmissionPolicy tenant-namespace-identity not found")
+diff --git a/controlplane/internal/controller/delete_test.go b/controlplane/internal/controller/delete_test.go
+index 9a06b342..69f156cf 100644
+--- a/controlplane/internal/controller/delete_test.go
++++ b/controlplane/internal/controller/delete_test.go
+@@ -161,7 +161,9 @@ type deleteHarness struct {
+ 	nsDeleteErr error
+ 	// deleteHook, when set, runs before every delete and can fail it.
+ 	deleteHook func(ctx context.Context, c client.WithWatch, obj client.Object) error
+-	mu         sync.Mutex
++	// statusPatches records every Tenant status patch, in order.
++	statusPatches []tenancyv1alpha1.TenantStatus
++	mu            sync.Mutex
+ }
+ 
+ func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...client.Object) *deleteHarness {
+@@ -195,6 +197,19 @@ func newDeleteHarness(t *testing.T, tenant *tenancyv1alpha1.Tenant, objs ...clie
+ 
+ 			return c.Delete(ctx, obj, opts...)
+ 		},
++		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
++			if err := c.SubResource(subResource).Patch(ctx, obj, patch, opts...); err != nil {
++				return err
++			}
++
++			if tenant, ok := obj.(*tenancyv1alpha1.Tenant); ok && subResource == "status" {
++				h.mu.Lock()
++				h.statusPatches = append(h.statusPatches, *tenant.Status.DeepCopy())
++				h.mu.Unlock()
++			}
++
++			return nil
++		},
+ 	})
+ 
+ 	h.r = newReconciler(t, h.c)
+@@ -804,3 +819,34 @@ func TestDeleteWithoutFinalizerIsNoop(t *testing.T) {
+ 	require.Zero(t, res)
+ 	require.Empty(t, getTenant(t, c, "alpha").Annotations[tenancyv1alpha1.AnnotationPurgeAfter])
+ }
++
++// Final-review finding: a purge that finishes in one pass (the namespace is
++// not owned, so there is nothing to wait for) still writes the Deleting
++// condition with its "skipped: not owned" notes before the finalizer goes.
++func TestDeleteOnePassPurgeRecordsSkipsInCondition(t *testing.T) {
++	squatter := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-alpha", Labels: map[string]string{"owner": "someone-else"}}}
++	h := newDeleteHarness(t, newTenant("alpha"), squatter)
++	h.fp.setDrop(pgprovision.DropResult{DatabaseSkippedNotOwned: true, RoleSkippedNotOwned: true}, nil)
++	h.delete()
++
++	_, err := h.reconcile()
++	require.NoError(t, err)
++
++	h.clock.Advance(testGrace)
++
++	_, err = h.reconcile()
++	require.NoError(t, err)
++	require.True(t, h.tenantGone(), "the purge completes in one pass")
++
++	h.mu.Lock()
++	patches := h.statusPatches
++	h.mu.Unlock()
++
++	require.NotEmpty(t, patches)
++	last := meta.FindStatusCondition(patches[len(patches)-1].Conditions, tenancyv1alpha1.ConditionDeleting)
++	require.NotNil(t, last)
++	require.Equal(t, tenancyv1alpha1.ReasonPurging, last.Reason)
++	require.Contains(t, last.Message, "skipped: not owned: database hs_alpha left in place")
++	require.Contains(t, last.Message, "skipped: not owned: role hs_alpha left in place")
++	require.Contains(t, last.Message, "removing the finalizer")
++}

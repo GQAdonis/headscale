@@ -1,0 +1,1165 @@
+diff --git a/controlplane/internal/hsconfig/config.go b/controlplane/internal/hsconfig/config.go
+new file mode 100644
+index 00000000..33f1fa5b
+--- /dev/null
++++ b/controlplane/internal/hsconfig/config.go
+@@ -0,0 +1,350 @@
++// Package hsconfig renders the headscale configuration for one tenant.
++//
++// It is pure: no Kubernetes or network access. It mirrors the headscale
++// configuration rules that matter for tenants (server_url vs
++// dns.base_domain, prefix ranges) without importing hscontrol, which the
++// control plane may not do (constraint controlplane-isolated-from-core).
++//
++// The rendered files hold no credentials. Database settings and the
++// password reach headscale only through HEADSCALE_DATABASE_* environment
++// variables sourced from the tenant's headscale-db Secret; config.yaml
++// carries only database.type so a missing environment fails loudly instead
++// of silently falling back to SQLite.
++//
++// Only keys that mean the same in headscale 0.29.x and 0.30 are emitted
++// (no gRPC keys: gRPC is removed in 0.30; no tls block: TLS terminates at
++// the Gateway), so the pinned release image and an image built from this
++// tree both accept the file.
++package hsconfig
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"net/netip"
++	"strings"
++
++	"go.yaml.in/yaml/v3"
++)
++
++// Fixed paths and addresses inside the tenant pod. The workload builder
++// mounts volumes at exactly these paths.
++const (
++	// ConfigDir is where the ConfigMap is mounted (read-only). headscale and
++	// its CLI find config.yaml there without a --config flag.
++	ConfigDir = "/etc/headscale"
++	// ConfigFileName is the ConfigMap key and file name of the config.
++	ConfigFileName = "config.yaml"
++	// DERPMapFileName is the ConfigMap key and file name of the DERP map
++	// referenced from derp.paths.
++	DERPMapFileName = "derp.yaml"
++	// DataDir is the PersistentVolumeClaim mount: the noise private key
++	// lives here so clients keep their sessions across pod restarts (SC-9).
++	DataDir = "/var/lib/headscale"
++	// NoisePrivateKeyPath is noise.private_key_path, on the PVC.
++	NoisePrivateKeyPath = DataDir + "/noise_private.key"
++	// SocketDir holds the unix socket the CLI uses (emptyDir). The operator's
++	// `headscale apikeys create` exec goes through it.
++	SocketDir = "/var/run/headscale"
++	// SocketPath is unix_socket.
++	SocketPath = SocketDir + "/headscale.sock"
++
++	// HTTPPort serves the Tailscale control protocol, /ts2021, /api/v1,
++	// /verify and /health.
++	HTTPPort = 8080
++	// MetricsPort serves /metrics.
++	MetricsPort = 9090
++)
++
++// Values fixed by this release.
++const (
++	listenAddr           = "0.0.0.0:8080"
++	metricsListenAddr    = "0.0.0.0:9090"
++	allocationSequential = "sequential"
++	databaseTypePostgres = "postgres"
++	socketPermission     = "0770"
++	policyModeFile       = "file"
++	logFormatText        = "text"
++	defaultLogLevel      = "info"
++)
++
++// DefaultNameservers are the global resolvers pushed to tenant clients when
++// Params.Nameservers is empty (headscale requires at least one while
++// dns.override_local_dns is true).
++var DefaultNameservers = []string{"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"}
++
++// ErrInvalidParams is returned for inputs that cannot produce a valid
++// configuration.
++var ErrInvalidParams = errors.New("invalid tenant config parameters")
++
++// Params are the per-tenant inputs to Render.
++type Params struct {
++	// Tenant is the tenant name; it only appears in the file header.
++	Tenant string
++	// ServerURL is https://<tenant>.<base domain>.
++	ServerURL string
++	// MagicDNSBaseDomain is dns.base_domain, <tenant>.ts.<base domain>.
++	MagicDNSBaseDomain string
++	// IPv4Prefix and IPv6Prefix are the tenant's allocated prefixes.
++	IPv4Prefix netip.Prefix
++	IPv6Prefix netip.Prefix
++	// Nameservers are dns.nameservers.global; empty means DefaultNameservers.
++	Nameservers []string
++	// LogLevel is log.level; empty means info.
++	LogLevel string
++	// DERP is the shared DERP region every tenant uses.
++	DERP DERPRegion
++	// DBConnectionLimit is the tenant Postgres role's CONNECTION LIMIT
++	// (security review 6.4, H3). headscale's pool is rendered as
++	// max_open_conns = limit-1 and max_idle_conns = min(2, limit-1), so the
++	// instance always leaves one connection for an operator or migration
++	// session. 0 means DefaultDBConnectionLimit.
++	DBConnectionLimit int
++}
++
++// Database pool bounds derived from Params.DBConnectionLimit.
++const (
++	// DefaultDBConnectionLimit equals pgprovision.DefaultConnectionLimit
++	// (the operator passes the same flag value to both).
++	DefaultDBConnectionLimit = 8
++	// minDBConnectionLimit equals pgprovision.MinConnectionLimit.
++	minDBConnectionLimit = 2
++	maxIdleConns         = 2
++)
++
++// dbPool returns max_open_conns and max_idle_conns for a role limit.
++func dbPool(limit int) (maxOpen, maxIdle int) {
++	maxOpen = limit - 1
++
++	return maxOpen, min(maxIdleConns, maxOpen)
++}
++
++// Rendered holds the files of the tenant ConfigMap.
++type Rendered struct {
++	// Config is config.yaml.
++	Config []byte
++	// DERPMap is derp.yaml, referenced from derp.paths.
++	DERPMap []byte
++}
++
++// Files returns the ConfigMap data.
++func (r Rendered) Files() map[string]string {
++	return map[string]string{
++		ConfigFileName:  string(r.Config),
++		DERPMapFileName: string(r.DERPMap),
++	}
++}
++
++// Hash is a stable digest of every rendered file. The Deployment carries it
++// as a pod-template annotation so a config change rolls the pod (headscale
++// reads its config only at start).
++func (r Rendered) Hash() string {
++	h := sha256.New()
++	for _, part := range [][]byte{[]byte(ConfigFileName), r.Config, []byte(DERPMapFileName), r.DERPMap} {
++		_, _ = fmt.Fprintf(h, "%d:", len(part))
++		_, _ = h.Write(part)
++	}
++
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++// Render validates p and renders config.yaml and derp.yaml.
++func Render(p Params) (Rendered, error) {
++	if err := CheckServerURL(p.ServerURL, p.MagicDNSBaseDomain); err != nil {
++		return Rendered{}, err
++	}
++
++	if err := CheckPrefixes(p.IPv4Prefix, p.IPv6Prefix); err != nil {
++		return Rendered{}, err
++	}
++
++	nameservers := p.Nameservers
++	if len(nameservers) == 0 {
++		nameservers = DefaultNameservers
++	}
++
++	for _, ns := range nameservers {
++		if _, err := netip.ParseAddr(ns); err != nil {
++			return Rendered{}, fmt.Errorf("%w: nameserver %q is not an IP address", ErrInvalidParams, ns)
++		}
++	}
++
++	logLevel := p.LogLevel
++	if logLevel == "" {
++		logLevel = defaultLogLevel
++	}
++
++	if !validLogLevels[logLevel] {
++		return Rendered{}, fmt.Errorf("%w: log level %q", ErrInvalidParams, logLevel)
++	}
++
++	if p.DBConnectionLimit == 0 {
++		p.DBConnectionLimit = DefaultDBConnectionLimit
++	}
++
++	if p.DBConnectionLimit < minDBConnectionLimit {
++		return Rendered{}, fmt.Errorf("%w: database connection limit %d is below %d",
++			ErrInvalidParams, p.DBConnectionLimit, minDBConnectionLimit)
++	}
++
++	derpMap, err := RenderDERPMap(p.DERP)
++	if err != nil {
++		return Rendered{}, err
++	}
++
++	cfg := newServerConfig(p, nameservers, logLevel)
++
++	body, err := marshal(cfg)
++	if err != nil {
++		return Rendered{}, fmt.Errorf("marshal config: %w", err)
++	}
++
++	header := fmt.Sprintf("# headscale configuration for tenant %q, rendered by the headscale control plane.\n"+
++		"# Do not edit: the operator overwrites it. Database settings and credentials come from\n"+
++		"# HEADSCALE_DATABASE_* environment variables (Secret headscale-db), never from this file.\n",
++		p.Tenant)
++
++	return Rendered{Config: append([]byte(header), body...), DERPMap: derpMap}, nil
++}
++
++var validLogLevels = map[string]bool{
++	"trace": true, "debug": true, "info": true, "warn": true, "error": true,
++}
++
++// serverConfig is the subset of headscale's config.yaml the control plane
++// sets. Field order is output order.
++type serverConfig struct {
++	ServerURL            string         `yaml:"server_url"`
++	ListenAddr           string         `yaml:"listen_addr"`
++	MetricsListenAddr    string         `yaml:"metrics_listen_addr"`
++	Noise                noiseConfig    `yaml:"noise"`
++	Prefixes             prefixConfig   `yaml:"prefixes"`
++	DERP                 derpConfig     `yaml:"derp"`
++	DisableCheckUpdates  bool           `yaml:"disable_check_updates"`
++	Database             databaseConfig `yaml:"database"`
++	Log                  logConfig      `yaml:"log"`
++	Policy               policyConfig   `yaml:"policy"`
++	DNS                  dnsConfig      `yaml:"dns"`
++	UnixSocket           string         `yaml:"unix_socket"`
++	UnixSocketPermission string         `yaml:"unix_socket_permission"`
++	Logtail              enabledConfig  `yaml:"logtail"`
++}
++
++type noiseConfig struct {
++	PrivateKeyPath string `yaml:"private_key_path"`
++}
++
++type prefixConfig struct {
++	V4         string `yaml:"v4"`
++	V6         string `yaml:"v6"`
++	Allocation string `yaml:"allocation"`
++}
++
++type derpConfig struct {
++	Server            enabledConfig `yaml:"server"`
++	URLs              []string      `yaml:"urls"`
++	Paths             []string      `yaml:"paths"`
++	AutoUpdateEnabled bool          `yaml:"auto_update_enabled"`
++}
++
++type enabledConfig struct {
++	Enabled bool `yaml:"enabled"`
++}
++
++type databaseConfig struct {
++	Type     string         `yaml:"type"`
++	Postgres postgresConfig `yaml:"postgres"`
++}
++
++// postgresConfig holds only pool bounds; connection settings and the
++// password come from HEADSCALE_DATABASE_POSTGRES_* environment variables.
++type postgresConfig struct {
++	MaxOpenConns int `yaml:"max_open_conns"`
++	MaxIdleConns int `yaml:"max_idle_conns"`
++}
++
++type logConfig struct {
++	Level  string `yaml:"level"`
++	Format string `yaml:"format"`
++}
++
++type policyConfig struct {
++	Mode string `yaml:"mode"`
++	Path string `yaml:"path"`
++}
++
++type dnsConfig struct {
++	MagicDNS         bool              `yaml:"magic_dns"`
++	BaseDomain       string            `yaml:"base_domain"`
++	OverrideLocalDNS bool              `yaml:"override_local_dns"`
++	Nameservers      nameserversConfig `yaml:"nameservers"`
++}
++
++type nameserversConfig struct {
++	Global []string `yaml:"global"`
++}
++
++func newServerConfig(p Params, nameservers []string, logLevel string) serverConfig {
++	return serverConfig{
++		ServerURL:         strings.TrimRight(p.ServerURL, "/"),
++		ListenAddr:        listenAddr,
++		MetricsListenAddr: metricsListenAddr,
++		Noise:             noiseConfig{PrivateKeyPath: NoisePrivateKeyPath},
++		Prefixes: prefixConfig{
++			V4:         p.IPv4Prefix.String(),
++			V6:         p.IPv6Prefix.String(),
++			Allocation: allocationSequential,
++		},
++		DERP: derpConfig{
++			// The embedded DERP server is disabled; every tenant relays
++			// through the shared derper (decision 7a). Public Tailscale DERP
++			// maps are not fetched: derp.urls stays empty.
++			Server:            enabledConfig{Enabled: false},
++			URLs:              []string{},
++			Paths:             []string{ConfigDir + "/" + DERPMapFileName},
++			AutoUpdateEnabled: false,
++		},
++		DisableCheckUpdates: true,
++		Database:            newDatabaseConfig(p.DBConnectionLimit),
++		Log:                 logConfig{Level: logLevel, Format: logFormatText},
++		// An empty file policy allows all traffic inside the tenant's own
++		// tailnet; tenants are isolated by instance, not by ACL.
++		Policy: policyConfig{Mode: policyModeFile, Path: ""},
++		DNS: dnsConfig{
++			MagicDNS:         true,
++			BaseDomain:       p.MagicDNSBaseDomain,
++			OverrideLocalDNS: true,
++			Nameservers:      nameserversConfig{Global: append([]string(nil), nameservers...)},
++		},
++		UnixSocket:           SocketPath,
++		UnixSocketPermission: socketPermission,
++		Logtail:              enabledConfig{Enabled: false},
++	}
++}
++
++func marshal(v any) ([]byte, error) {
++	var b strings.Builder
++
++	enc := yaml.NewEncoder(&b)
++	enc.SetIndent(2) //nolint:mnd // conventional YAML indent.
++
++	if err := enc.Encode(v); err != nil {
++		return nil, err
++	}
++
++	if err := enc.Close(); err != nil {
++		return nil, err
++	}
++
++	return []byte(b.String()), nil
++}
++
++func newDatabaseConfig(limit int) databaseConfig {
++	maxOpen, maxIdle := dbPool(limit)
++
++	return databaseConfig{
++		Type:     databaseTypePostgres,
++		Postgres: postgresConfig{MaxOpenConns: maxOpen, MaxIdleConns: maxIdle},
++	}
++}
+diff --git a/controlplane/internal/hsconfig/derp.go b/controlplane/internal/hsconfig/derp.go
+new file mode 100644
+index 00000000..556c49d3
+--- /dev/null
++++ b/controlplane/internal/hsconfig/derp.go
+@@ -0,0 +1,138 @@
++package hsconfig
++
++import (
++	"fmt"
++	"regexp"
++)
++
++// Tenant DERP map (shared-derp-verify-fanout task 5.3, spec "Tenant DERP
++// map").
++//
++// headscale refuses to start when no DERP region remains after loading
++// derp.urls and derp.paths. Every tenant config disables the embedded DERP
++// server, leaves derp.urls empty (no public Tailscale map) and lists one
++// derp.paths file, derp.yaml in the tenant ConfigMap, holding exactly one
++// region: the shared derper deploy/components/derper runs at
++// derp.<base domain>, HTTPS on 443 and STUN on 3478 (its LoadBalancer
++// ports). The node carries no IPv4/IPv6 address, so clients resolve the
++// hostname through DNS: production points derp.<base domain> at the derper
++// LoadBalancer, and the e2e harness maps it to the derper Service in
++// CoreDNS, never to the tenant Gateway.
++
++// Defaults for the shared region.
++const (
++	DefaultDERPRegionID   = 900
++	DefaultDERPRegionCode = "know-me"
++	DefaultDERPRegionName = "know-me shared DERP"
++	// DefaultDERPSTUNPort is the derper's STUN port (UDP), as exposed by
++	// its LoadBalancer.
++	DefaultDERPSTUNPort = 3478
++	// DefaultDERPPort is the derper's HTTPS port, as exposed by its
++	// LoadBalancer.
++	DefaultDERPPort   = 443
++	derpHostnameLabel = "derp"
++	minDERPRegionID   = 900 // IDs below 900 are Tailscale's public regions.
++	maxDERPRegionID   = 999
++	maxPort           = 65535
++)
++
++// DERPRegion is the shared DERP region written to derp.yaml.
++type DERPRegion struct {
++	// RegionID is the DERP region ID, 900–999.
++	RegionID int
++	// RegionCode is a short lowercase code shown by `tailscale netcheck`.
++	RegionCode string
++	// RegionName is a human-readable name.
++	RegionName string
++	// Hostname is the derper's public DNS name, derp.<base domain>.
++	Hostname string
++	// STUNPort is the derper's public STUN (UDP) port, 1-65535. It is
++	// written explicitly: tailcfg reads 0 as 3478 and -1 as "no STUN".
++	STUNPort int
++	// DERPPort is the derper's public HTTPS port, 1-65535 (tailcfg reads 0
++	// as 443).
++	DERPPort int
++}
++
++// DefaultDERPRegion is the shared region for baseDomain.
++func DefaultDERPRegion(baseDomain string) DERPRegion {
++	return DERPRegion{
++		RegionID:   DefaultDERPRegionID,
++		RegionCode: DefaultDERPRegionCode,
++		RegionName: DefaultDERPRegionName,
++		Hostname:   derpHostnameLabel + "." + baseDomain,
++		STUNPort:   DefaultDERPSTUNPort,
++		DERPPort:   DefaultDERPPort,
++	}
++}
++
++var (
++	regionCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
++	regionNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
++	hostnamePattern   = regexp.MustCompile(`^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
++)
++
++// derpMapFile is headscale's derp.paths YAML shape (see derp-example.yaml):
++// lowercase tailcfg.DERPMap field names and integer region keys.
++type derpMapFile struct {
++	Regions map[int]derpRegionFile `yaml:"regions"`
++}
++
++type derpRegionFile struct {
++	RegionID   int            `yaml:"regionid"`
++	RegionCode string         `yaml:"regioncode"`
++	RegionName string         `yaml:"regionname"`
++	Nodes      []derpNodeFile `yaml:"nodes"`
++}
++
++type derpNodeFile struct {
++	Name     string `yaml:"name"`
++	RegionID int    `yaml:"regionid"`
++	HostName string `yaml:"hostname"`
++	STUNPort int    `yaml:"stunport"`
++	STUNOnly bool   `yaml:"stunonly"`
++	DERPPort int    `yaml:"derpport"`
++}
++
++// RenderDERPMap validates r and renders the derp.paths file: exactly one
++// region with exactly one node. The region's regionid matches its key and
++// its node's regionid, as headscale 0.30 requires of every loaded map. The
++// node has no ipv4/ipv6 keys, so clients resolve Hostname through DNS.
++func RenderDERPMap(r DERPRegion) ([]byte, error) {
++	switch {
++	case r.RegionID < minDERPRegionID || r.RegionID > maxDERPRegionID:
++		return nil, fmt.Errorf("%w: DERP region ID %d outside %d-%d", ErrInvalidParams, r.RegionID, minDERPRegionID, maxDERPRegionID)
++	case !regionCodePattern.MatchString(r.RegionCode):
++		return nil, fmt.Errorf("%w: DERP region code %q", ErrInvalidParams, r.RegionCode)
++	case !regionNamePattern.MatchString(r.RegionName):
++		return nil, fmt.Errorf("%w: DERP region name %q", ErrInvalidParams, r.RegionName)
++	case len(r.Hostname) > 253 || !hostnamePattern.MatchString(r.Hostname): //nolint:mnd // DNS name limit.
++		return nil, fmt.Errorf("%w: DERP hostname %q", ErrInvalidParams, r.Hostname)
++	case r.STUNPort < 1 || r.STUNPort > maxPort || r.DERPPort < 1 || r.DERPPort > maxPort:
++		return nil, fmt.Errorf("%w: DERP ports %d/%d", ErrInvalidParams, r.STUNPort, r.DERPPort)
++	}
++
++	file := derpMapFile{Regions: map[int]derpRegionFile{
++		r.RegionID: {
++			RegionID:   r.RegionID,
++			RegionCode: r.RegionCode,
++			RegionName: r.RegionName,
++			Nodes: []derpNodeFile{{
++				Name:     fmt.Sprintf("%da", r.RegionID),
++				RegionID: r.RegionID,
++				HostName: r.Hostname,
++				STUNPort: r.STUNPort,
++				DERPPort: r.DERPPort,
++			}},
++		},
++	}}
++
++	body, err := marshal(file)
++	if err != nil {
++		return nil, fmt.Errorf("marshal DERP map: %w", err)
++	}
++
++	header := "# Shared DERP region for every tenant (decision 7a), rendered by the headscale control plane.\n"
++
++	return append([]byte(header), body...), nil
++}
+diff --git a/controlplane/internal/hsconfig/derpcheck.go b/controlplane/internal/hsconfig/derpcheck.go
+new file mode 100644
+index 00000000..ab042dcf
+--- /dev/null
++++ b/controlplane/internal/hsconfig/derpcheck.go
+@@ -0,0 +1,120 @@
++package hsconfig
++
++import (
++	"errors"
++	"fmt"
++	"slices"
++
++	"go.yaml.in/yaml/v3"
++)
++
++// ErrDERPConfig is returned by CheckDERPConfig.
++var ErrDERPConfig = errors.New("tenant DERP configuration")
++
++// CheckDERPConfig is the SC-7 oracle for a rendered tenant ConfigMap (spec
++// "Tenant DERP map / Rendered DERP map"): config.yaml disables the embedded
++// DERP server, has a derp.urls key holding an empty list (a missing or null
++// key is a failure, W-19: headscale's own default for urls is the public
++// Tailscale DERP map) and loads exactly the derp.yaml path; derp.yaml
++// has exactly one region with exactly one node whose hostname is wantHost.
++// files is the ConfigMap's data. The e2e harness runs it through
++// controlplane/hack/checkderpmap on `kubectl get configmap -o json` output.
++func CheckDERPConfig(files map[string]string, wantHost string) error {
++	errs := slices.Concat(checkConfigDERP(files[ConfigFileName]), checkDERPMap(files[DERPMapFileName], wantHost))
++
++	if len(errs) > 0 {
++		return fmt.Errorf("%w: %w", ErrDERPConfig, errors.Join(errs...))
++	}
++
++	return nil
++}
++
++func checkConfigDERP(body string) []error {
++	if body == "" {
++		return []error{fmt.Errorf("%s missing", ConfigFileName)}
++	}
++
++	var cfg struct {
++		DERP *struct {
++			Server struct {
++				Enabled *bool `yaml:"enabled"`
++			} `yaml:"server"`
++			// URLs is a pointer so a missing (or null) key is told
++			// apart from an explicit empty list.
++			URLs  *[]string `yaml:"urls"`
++			Paths []string  `yaml:"paths"`
++		} `yaml:"derp"`
++	}
++
++	if err := yaml.Unmarshal([]byte(body), &cfg); err != nil {
++		return []error{fmt.Errorf("parse %s: %w", ConfigFileName, err)}
++	}
++
++	if cfg.DERP == nil {
++		return []error{fmt.Errorf("%s has no derp section", ConfigFileName)}
++	}
++
++	var errs []error
++
++	if cfg.DERP.Server.Enabled == nil || *cfg.DERP.Server.Enabled {
++		errs = append(errs, errors.New("derp.server.enabled must be false"))
++	}
++
++	switch {
++	case cfg.DERP.URLs == nil:
++		errs = append(errs, errors.New("derp.urls is missing; it must be present as an empty list"))
++	case len(*cfg.DERP.URLs) != 0:
++		errs = append(errs, fmt.Errorf("derp.urls must be empty, has %d entries", len(*cfg.DERP.URLs)))
++	}
++
++	wantPath := ConfigDir + "/" + DERPMapFileName
++	if len(cfg.DERP.Paths) != 1 || cfg.DERP.Paths[0] != wantPath {
++		errs = append(errs, fmt.Errorf("derp.paths must be exactly [%s], is %v", wantPath, cfg.DERP.Paths))
++	}
++
++	return errs
++}
++
++func checkDERPMap(body, wantHost string) []error {
++	if body == "" {
++		return []error{fmt.Errorf("%s missing", DERPMapFileName)}
++	}
++
++	var m derpMapFile
++	if err := yaml.Unmarshal([]byte(body), &m); err != nil {
++		return []error{fmt.Errorf("parse %s: %w", DERPMapFileName, err)}
++	}
++
++	if len(m.Regions) != 1 {
++		return []error{fmt.Errorf("DERP map must have exactly one region, has %d", len(m.Regions))}
++	}
++
++	var errs []error
++
++	for id, region := range m.Regions {
++		if region.RegionID != id {
++			errs = append(errs, fmt.Errorf("region key %d has regionid %d", id, region.RegionID))
++		}
++
++		if len(region.Nodes) != 1 {
++			errs = append(errs, fmt.Errorf("region %d must have exactly one node, has %d", id, len(region.Nodes)))
++
++			continue
++		}
++
++		node := region.Nodes[0]
++		if node.HostName != wantHost {
++			errs = append(errs, fmt.Errorf("region %d node hostname is %q, want %q", id, node.HostName, wantHost))
++		}
++
++		if node.RegionID != id {
++			errs = append(errs, fmt.Errorf("region %d node has regionid %d", id, node.RegionID))
++		}
++
++		if node.STUNOnly {
++			errs = append(errs, fmt.Errorf("region %d node is STUN-only", id))
++		}
++	}
++
++	return errs
++}
+diff --git a/controlplane/internal/hsconfig/safety.go b/controlplane/internal/hsconfig/safety.go
+new file mode 100644
+index 00000000..843bc974
+--- /dev/null
++++ b/controlplane/internal/hsconfig/safety.go
+@@ -0,0 +1,131 @@
++package hsconfig
++
++import (
++	"errors"
++	"fmt"
++	"net/netip"
++	"net/url"
++	"strings"
++
++	"k8s.io/apimachinery/pkg/util/validation"
++)
++
++// Errors returned by the safety checks. They mirror headscale's own config
++// validation (hscontrol/types/config.go), which the control plane must not
++// import (constraint controlplane-isolated-from-core).
++var (
++	// ErrServerURLSame mirrors headscale's errServerURLSame: server_url's
++	// host equals dns.base_domain.
++	ErrServerURLSame = errors.New("server_url host equals dns.base_domain")
++	// ErrServerURLSuffix mirrors headscale's errServerURLSuffix: server_url's
++	// host is a subdomain of dns.base_domain, which MagicDNS would capture.
++	ErrServerURLSuffix = errors.New("server_url host is a subdomain of dns.base_domain")
++	// ErrServerURLInvalid means server_url is not an absolute https URL.
++	ErrServerURLInvalid = errors.New("server_url is not an absolute https URL with a host")
++	// ErrBaseDomainInvalid means dns.base_domain is empty or not in
++	// canonical form: a lowercase DNS-1123 subdomain without a trailing
++	// dot (W-20). It is refused, not rewritten, so the comparison with
++	// server_url and the rendered value are the same string.
++	ErrBaseDomainInvalid = errors.New("dns.base_domain is not a canonical domain name")
++	// ErrPrefixOutOfRange means a tenant prefix is not inside the Tailscale
++	// range for its family (100.64.0.0/10 or fd7a:115c:a1e0::/48).
++	ErrPrefixOutOfRange = errors.New("prefix is outside the Tailscale range")
++	// ErrPrefixInvalid means a prefix is missing, unmasked or of the wrong
++	// family.
++	ErrPrefixInvalid = errors.New("prefix is invalid")
++)
++
++// The ranges headscale treats as standard (tsaddr.CGNATRange and
++// tsaddr.TailscaleULARange). headscale only warns about prefixes outside
++// them; the control plane refuses them, because tenant prefixes come from
++// its own allocator and anything else is a bug.
++var (
++	cgnatRange      = netip.MustParsePrefix("100.64.0.0/10")
++	tailscaleULA    = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
++	errNotMasked    = errors.New("prefix has host bits set")
++	errWrongFamily  = errors.New("prefix has the wrong address family")
++	errInvalidValue = errors.New("prefix is not valid")
++)
++
++// CheckServerURL mirrors headscale's isSafeServerURL: the server_url host
++// must be neither equal to baseDomain nor a subdomain of it, otherwise
++// MagicDNS would resolve the control server's own name inside the tailnet
++// and clients could lose the control plane and DERP. It also requires an
++// absolute https URL, which headscale does not but every tenant URL is.
++//
++// baseDomain must be canonical (CheckBaseDomain); the server_url host is
++// compared case-insensitively and without a trailing dot, as DNS does, so
++// "Alpha.Know-Me.Tools." cannot slip past a lowercase base domain.
++func CheckServerURL(serverURL, baseDomain string) error {
++	if err := CheckBaseDomain(baseDomain); err != nil {
++		return err
++	}
++
++	u, err := url.Parse(serverURL)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
++		return fmt.Errorf("%w: %q", ErrServerURLInvalid, serverURL)
++	}
++
++	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
++	if host == "" {
++		return fmt.Errorf("%w: %q", ErrServerURLInvalid, serverURL)
++	}
++
++	if host == baseDomain {
++		return fmt.Errorf("%w: %q", ErrServerURLSame, host)
++	}
++
++	if strings.HasSuffix(host, "."+baseDomain) {
++		return fmt.Errorf("%w: %q under %q", ErrServerURLSuffix, host, baseDomain)
++	}
++
++	return nil
++}
++
++// CheckBaseDomain requires a non-empty, lowercase DNS-1123 subdomain with
++// no trailing dot (W-20).
++func CheckBaseDomain(baseDomain string) error {
++	switch {
++	case baseDomain == "":
++		return fmt.Errorf("%w: empty", ErrBaseDomainInvalid)
++	case strings.HasSuffix(baseDomain, "."):
++		return fmt.Errorf("%w: %q has a trailing dot", ErrBaseDomainInvalid, baseDomain)
++	case strings.ToLower(baseDomain) != baseDomain:
++		return fmt.Errorf("%w: %q is not lowercase", ErrBaseDomainInvalid, baseDomain)
++	}
++
++	if msgs := validation.IsDNS1123Subdomain(baseDomain); len(msgs) > 0 {
++		return fmt.Errorf("%w: %q: %s", ErrBaseDomainInvalid, baseDomain, strings.Join(msgs, "; "))
++	}
++
++	return nil
++}
++
++// CheckPrefixes requires v4 to be a masked IPv4 prefix inside 100.64.0.0/10
++// and v6 a masked IPv6 prefix inside fd7a:115c:a1e0::/48.
++func CheckPrefixes(v4, v6 netip.Prefix) error {
++	if err := checkPrefix(v4, cgnatRange, true); err != nil {
++		return fmt.Errorf("prefixes.v4: %w", err)
++	}
++
++	if err := checkPrefix(v6, tailscaleULA, false); err != nil {
++		return fmt.Errorf("prefixes.v6: %w", err)
++	}
++
++	return nil
++}
++
++func checkPrefix(p, within netip.Prefix, wantV4 bool) error {
++	switch {
++	case !p.IsValid():
++		return fmt.Errorf("%w: %w", ErrPrefixInvalid, errInvalidValue)
++	case p.Addr().Is4() != wantV4:
++		return fmt.Errorf("%w: %w: %s", ErrPrefixInvalid, errWrongFamily, p)
++	case p.Masked() != p:
++		return fmt.Errorf("%w: %w: %s", ErrPrefixInvalid, errNotMasked, p)
++	case p.Bits() < within.Bits() || !within.Contains(p.Addr()):
++		return fmt.Errorf("%w: %s not inside %s", ErrPrefixOutOfRange, p, within)
++	}
++
++	return nil
++}
+diff --git a/controlplane/internal/workload/deployment.go b/controlplane/internal/workload/deployment.go
+new file mode 100644
+index 00000000..8f9e2ed8
+--- /dev/null
++++ b/controlplane/internal/workload/deployment.go
+@@ -0,0 +1,184 @@
++package workload
++
++import (
++	appsv1 "k8s.io/api/apps/v1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/intstr"
++	"k8s.io/utils/ptr"
++
++	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
++)
++
++const (
++	volumeConfig = "config"
++	volumeData   = "data"
++	volumeRun    = "run"
++	volumeTmp    = "tmp"
++
++	healthPath = "/health"
++
++	configFileMode int32 = 0o444
++)
++
++// HeadscaleBinary is the command run in the container and by the exec
++// bootstrap. The official image has it on PATH (/ko-app).
++const HeadscaleBinary = "headscale"
++
++// Deployment runs one headscale replica with the Recreate strategy, so two
++// pods never share the PVC or the noise key. The pod satisfies the
++// restricted Pod Security profile: non-root, no privilege escalation, all
++// capabilities dropped, RuntimeDefault seccomp and a read-only root
++// filesystem (writable state is only the PVC, the socket emptyDir and /tmp).
++//
++// Probes: readiness uses headscale's /health, which also checks the
++// database, so a tenant whose database is down stops receiving traffic.
++// Liveness only checks that the HTTP listener accepts connections, so a
++// database outage does not turn into a restart loop. startup allows for
++// database migrations on first start or upgrade.
++//
++// A suspended tenant (Params.Suspended) gets 0 replicas and nothing else
++// changes, so the pod template, and the rollout it would trigger, is the
++// same on resume.
++func Deployment(p Params) *appsv1.Deployment {
++	labels := PodLabels(p.Tenant)
++
++	return &appsv1.Deployment{
++		ObjectMeta: objectMeta(DeploymentName, p),
++		Spec: appsv1.DeploymentSpec{
++			Replicas:             ptr.To(replicas(p)),
++			RevisionHistoryLimit: ptr.To[int32](3), //nolint:mnd // a few revisions for rollback.
++			Selector:             &metav1.LabelSelector{MatchLabels: SelectorLabels(p.Tenant)},
++			Strategy:             appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
++			Template: corev1.PodTemplateSpec{
++				ObjectMeta: metav1.ObjectMeta{
++					Labels:      labels,
++					Annotations: map[string]string{AnnotationConfigHash: p.Rendered.Hash()},
++				},
++				Spec: podSpec(p),
++			},
++		},
++	}
++}
++
++// replicas is 0 for a suspended tenant and 1 otherwise: one replica is the
++// most the Recreate strategy and the single PVC allow.
++func replicas(p Params) int32 {
++	if p.Suspended {
++		return 0
++	}
++
++	return 1
++}
++
++func podSpec(p Params) corev1.PodSpec {
++	return corev1.PodSpec{
++		// headscale never talks to the Kubernetes API.
++		AutomountServiceAccountToken: ptr.To(false),
++		// Service links would inject HEADSCALE_SERVICE_HOST, HEADSCALE_PORT
++		// and similar variables (the Service is named headscale), which
++		// headscale's viper reads as configuration keys.
++		EnableServiceLinks: ptr.To(false),
++		SecurityContext: &corev1.PodSecurityContext{
++			RunAsNonRoot:        ptr.To(true),
++			RunAsUser:           ptr.To(runAsID),
++			RunAsGroup:          ptr.To(runAsID),
++			FSGroup:             ptr.To(fsGroupID),
++			FSGroupChangePolicy: ptr.To(corev1.FSGroupChangeOnRootMismatch),
++			SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
++		},
++		TerminationGracePeriodSeconds: ptr.To[int64](30), //nolint:mnd // drain client sessions.
++		Containers:                    []corev1.Container{container(p)},
++		Volumes: []corev1.Volume{
++			{
++				Name: volumeConfig,
++				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
++					LocalObjectReference: corev1.LocalObjectReference{Name: ConfigMapName},
++					DefaultMode:          ptr.To(configFileMode),
++				}},
++			},
++			{
++				Name: volumeData,
++				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
++					ClaimName: PVCName,
++				}},
++			},
++			{
++				Name:         volumeRun,
++				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
++			},
++			{
++				Name: volumeTmp,
++				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
++					SizeLimit: ptr.To(resource.MustParse("64Mi")),
++				}},
++			},
++		},
++	}
++}
++
++func container(p Params) corev1.Container {
++	return corev1.Container{
++		Name:            ContainerName,
++		Image:           p.Image,
++		ImagePullPolicy: corev1.PullIfNotPresent,
++		Command:         []string{HeadscaleBinary},
++		Args:            []string{"serve"},
++		// Database settings and the password, as HEADSCALE_DATABASE_*.
++		EnvFrom: []corev1.EnvFromSource{{
++			SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: p.DatabaseSecretName}},
++		}},
++		Ports: []corev1.ContainerPort{
++			{Name: PortNameHTTP, ContainerPort: hsconfig.HTTPPort, Protocol: corev1.ProtocolTCP},
++			{Name: PortNameMetrics, ContainerPort: hsconfig.MetricsPort, Protocol: corev1.ProtocolTCP},
++		},
++		VolumeMounts: []corev1.VolumeMount{
++			{Name: volumeConfig, MountPath: hsconfig.ConfigDir, ReadOnly: true},
++			{Name: volumeData, MountPath: hsconfig.DataDir},
++			{Name: volumeRun, MountPath: hsconfig.SocketDir},
++			{Name: volumeTmp, MountPath: "/tmp"},
++		},
++		StartupProbe: &corev1.Probe{
++			ProbeHandler:     httpGetHealth(),
++			PeriodSeconds:    5,  //nolint:mnd // probe tuning.
++			FailureThreshold: 60, //nolint:mnd // up to 5 minutes for migrations.
++		},
++		ReadinessProbe: &corev1.Probe{
++			ProbeHandler:     httpGetHealth(),
++			PeriodSeconds:    10, //nolint:mnd // probe tuning.
++			TimeoutSeconds:   3,  //nolint:mnd // probe tuning.
++			FailureThreshold: 3,  //nolint:mnd // probe tuning.
++		},
++		LivenessProbe: &corev1.Probe{
++			ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{
++				Port: intstr.FromString(PortNameHTTP),
++			}},
++			PeriodSeconds:    20, //nolint:mnd // probe tuning.
++			FailureThreshold: 3,  //nolint:mnd // probe tuning.
++		},
++		Resources: corev1.ResourceRequirements{
++			Requests: corev1.ResourceList{
++				corev1.ResourceCPU:    resource.MustParse("50m"),
++				corev1.ResourceMemory: resource.MustParse("64Mi"),
++			},
++			Limits: corev1.ResourceList{
++				corev1.ResourceMemory: resource.MustParse("512Mi"),
++			},
++		},
++		SecurityContext: &corev1.SecurityContext{
++			AllowPrivilegeEscalation: ptr.To(false),
++			ReadOnlyRootFilesystem:   ptr.To(true),
++			RunAsNonRoot:             ptr.To(true),
++			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
++			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
++		},
++	}
++}
++
++func httpGetHealth() corev1.ProbeHandler {
++	return corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
++		Path: healthPath,
++		Port: intstr.FromString(PortNameHTTP),
++	}}
++}
+diff --git a/controlplane/internal/workload/httproute.go b/controlplane/internal/workload/httproute.go
+new file mode 100644
+index 00000000..b1377f60
+--- /dev/null
++++ b/controlplane/internal/workload/httproute.go
+@@ -0,0 +1,111 @@
++package workload
++
++import (
++	"errors"
++	"fmt"
++
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/validation"
++	"k8s.io/utils/ptr"
++	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
++
++	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
++)
++
++// RouteName is the tenant's HTTPRoute inside tenant-<name>.
++const RouteName = "headscale"
++
++// ErrRouteConfig reports an invalid GatewayRef.
++var ErrRouteConfig = errors.New("invalid tenant route configuration")
++
++// GatewayRef names the shared Gateway listener tenant routes attach to.
++type GatewayRef struct {
++	Namespace string
++	Name      string
++	// Listener is the Gateway listener (sectionName) for tenant hostnames.
++	Listener string
++}
++
++// DefaultGatewayRef is the Gateway shipped in deploy/components/gateway.
++func DefaultGatewayRef() GatewayRef {
++	return GatewayRef{Namespace: DefaultGatewayNamespace, Name: DefaultGatewayName, Listener: DefaultGatewayListener}
++}
++
++// IsZero reports whether no field is set.
++func (g GatewayRef) IsZero() bool { return g == GatewayRef{} }
++
++func (g GatewayRef) String() string {
++	return fmt.Sprintf("%s/%s (listener %s)", g.Namespace, g.Name, g.Listener)
++}
++
++// Validate checks the names Gateway API accepts.
++func (g GatewayRef) Validate() error {
++	if errs := validation.IsDNS1123Label(g.Namespace); len(errs) > 0 {
++		return fmt.Errorf("%w: gateway namespace %q", ErrRouteConfig, g.Namespace)
++	}
++
++	if errs := validation.IsDNS1123Subdomain(g.Name); len(errs) > 0 {
++		return fmt.Errorf("%w: gateway name %q", ErrRouteConfig, g.Name)
++	}
++
++	if errs := validation.IsDNS1123Subdomain(g.Listener); len(errs) > 0 {
++		return fmt.Errorf("%w: gateway listener %q", ErrRouteConfig, g.Listener)
++	}
++
++	return nil
++}
++
++// ParentRef is the HTTPRoute parent reference to the Gateway listener,
++// with every field the API server would default set explicitly so the
++// reconciler can compare specs without a defaulting round trip.
++func (g GatewayRef) ParentRef() gatewayv1.ParentReference {
++	return gatewayv1.ParentReference{
++		Group:       ptr.To(gatewayv1.Group(gatewayv1.GroupName)),
++		Kind:        ptr.To(gatewayv1.Kind("Gateway")),
++		Namespace:   ptr.To(gatewayv1.Namespace(g.Namespace)),
++		Name:        gatewayv1.ObjectName(g.Name),
++		SectionName: ptr.To(gatewayv1.SectionName(g.Listener)),
++	}
++}
++
++// HTTPRoute routes exactly the tenant's hostname to its headscale Service
++// on the http port. It lives in the tenant namespace and references the
++// Service there, so no ReferenceGrant is involved, and it has a single
++// PathPrefix "/" rule: /ts2021 (Noise upgrade), /api/v1, /health, /key and
++// the OIDC/web paths all reach the same instance.
++//
++// The protocol upgrade itself (tailscale-control-protocol) is enabled by the
++// Gateway's BackendTrafficPolicy (deploy/components/gateway), not per route.
++func HTTPRoute(tenant, namespace, hostname string, gw GatewayRef) *gatewayv1.HTTPRoute {
++	return &gatewayv1.HTTPRoute{
++		TypeMeta: metav1.TypeMeta{APIVersion: gatewayv1.GroupVersion.String(), Kind: "HTTPRoute"},
++		ObjectMeta: metav1.ObjectMeta{
++			Name:      RouteName,
++			Namespace: namespace,
++			Labels:    CommonLabels(tenant),
++		},
++		Spec: gatewayv1.HTTPRouteSpec{
++			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{gw.ParentRef()}},
++			Hostnames:       []gatewayv1.Hostname{gatewayv1.Hostname(hostname)},
++			Rules: []gatewayv1.HTTPRouteRule{{
++				Matches: []gatewayv1.HTTPRouteMatch{{
++					Path: &gatewayv1.HTTPPathMatch{
++						Type:  ptr.To(gatewayv1.PathMatchPathPrefix),
++						Value: ptr.To("/"),
++					},
++				}},
++				BackendRefs: []gatewayv1.HTTPBackendRef{{
++					BackendRef: gatewayv1.BackendRef{
++						BackendObjectReference: gatewayv1.BackendObjectReference{
++							Group: ptr.To(gatewayv1.Group("")),
++							Kind:  ptr.To(gatewayv1.Kind("Service")),
++							Name:  gatewayv1.ObjectName(ServiceName),
++							Port:  ptr.To(gatewayv1.PortNumber(hsconfig.HTTPPort)),
++						},
++						Weight: ptr.To[int32](1),
++					},
++				}},
++			}},
++		},
++	}
++}
+diff --git a/controlplane/internal/workload/image.go b/controlplane/internal/workload/image.go
+new file mode 100644
+index 00000000..760fbe28
+--- /dev/null
++++ b/controlplane/internal/workload/image.go
+@@ -0,0 +1,89 @@
++package workload
++
++import (
++	"errors"
++	"fmt"
++	"regexp"
++	"strings"
++)
++
++// Repository allowlist for per-tenant image overrides (threat model §8,
++// L14). Digest pinning makes an image immutable, but it says nothing about
++// who published it: spec.headscaleImage runs with the tenant's database
++// credential and noise key, so an override must also come from a
++// repository the operator trusts.
++
++var (
++	// ErrImageRepositoryNotAllowed means an override's repository matches
++	// no entry of --allowed-image-repositories.
++	ErrImageRepositoryNotAllowed = errors.New("headscale image repository is not in --allowed-image-repositories")
++	// ErrInvalidRepositoryPrefix means an allowlist entry is not a lowercase
++	// image repository (or repository prefix ending in "/").
++	ErrInvalidRepositoryPrefix = errors.New("invalid image repository prefix")
++
++	repositoryPrefixPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*$`)
++)
++
++// ImageRepository returns the repository part of an image reference:
++// everything before "@", minus a ":tag". A colon before the last "/" is a
++// registry port (localhost:5000/headscale) and is kept.
++func ImageRepository(image string) string {
++	repo, _, _ := strings.Cut(image, "@")
++
++	lastSlash := strings.LastIndex(repo, "/")
++	if colon := strings.LastIndex(repo, ":"); colon > lastSlash {
++		repo = repo[:colon]
++	}
++
++	return repo
++}
++
++// ValidateRepositoryPrefix accepts a lowercase repository
++// (ghcr.io/org/headscale) or a repository prefix ending in "/"
++// (ghcr.io/org/). It refuses digests and tags: the allowlist names where
++// images come from, not which image runs.
++//
++// An entry must name a path below a registry (security review R-12): a
++// bare host such as ghcr.io or localhost:5000 would admit every image the
++// registry serves, which is rarely what was meant. Allowing a whole
++// registry takes an explicit trailing "/" (ghcr.io/).
++func ValidateRepositoryPrefix(prefix string) error {
++	if !repositoryPrefixPattern.MatchString(prefix) {
++		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
++	}
++
++	// Checked before the tag test: without a "/" a colon is a registry port
++	// (localhost:5000), which ImageRepository would otherwise read as a tag.
++	if !strings.Contains(prefix, "/") {
++		return fmt.Errorf("%w: %q has no path component; name a repository (registry/path) "+
++			"or write %q to allow the whole registry", ErrInvalidRepositoryPrefix, prefix, prefix+"/")
++	}
++
++	if ImageRepository(prefix) != prefix {
++		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
++	}
++
++	return nil
++}
++
++// RepositoryAllowed reports whether image's repository matches an entry of
++// allowed. An entry matches its own repository and, on a path boundary,
++// the repositories below it: ghcr.io/org/headscale allows
++// ghcr.io/org/headscale and ghcr.io/org/headscale/dev but not
++// ghcr.io/org/headscale-evil; ghcr.io/org/ allows everything under
++// ghcr.io/org.
++func RepositoryAllowed(image string, allowed []string) bool {
++	repo := ImageRepository(image)
++
++	for _, prefix := range allowed {
++		if prefix == "" {
++			continue
++		}
++
++		if repo == prefix || strings.HasPrefix(repo, strings.TrimSuffix(prefix, "/")+"/") {
++			return true
++		}
++	}
++
++	return false
++}

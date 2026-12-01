@@ -1,0 +1,1164 @@
+diff --git a/deploy/components/derper/README.md b/deploy/components/derper/README.md
+new file mode 100644
+index 00000000..4d25678f
+--- /dev/null
++++ b/deploy/components/derper/README.md
+@@ -0,0 +1,151 @@
++# Shared derper
++
++One DERP relay for every tenant at `derp.know-me.tools` (OpenSpec change
++`shared-derp-verify-fanout`, decision 7a). Every tenant's headscale config
++lists only this relay (`derp.paths` with one region, `derp.urls: []`, embedded
++DERP off); the derper admits only node keys registered in some Ready tenant by
++asking the operator's `/verify` fan-out.
++
++| Object | Namespace | Purpose |
++|---|---|---|
++| Namespace `controlplane-derp` | cluster | Restricted Pod Security; selected by the operator's ingress rule |
++| Certificate `derp` | controlplane-derp | `derp.know-me.tools` into Secret `derp-tls`, from ClusterIssuer `tenant-wildcard` |
++| Deployment `derper` | controlplane-derp | 1 replica, `-verify-client-url` → operator, fail closed |
++| Service `derper` | controlplane-derp | LoadBalancer 443/tcp → 8443, 80/tcp → 8080, 3478/udp → 3478 |
++| NetworkPolicies | controlplane-derp | default deny; ingress on the three ports; egress DNS and operator :8081 only |
++
++Lives in `deploy/base` (operator side): Service
++`controlplane-system/controlplane-verify:8081` and NetworkPolicy
++`controlplane-operator-ingress`, which admits only these derper pods to 8081.
++
++## Admission flow
++
++```
++client ──TLS──▶ derper ──POST /verify {"NodePublic","Source"}──▶ controlplane-verify:8081
++                                                                     │ fan-out, Ready tenants only,
++                                                                     │ ≤16 calls in flight, 2 s each, 4 s total
++                                                                     ▼
++                                              http://headscale.tenant-<t>.svc:8080/verify
++```
++
++Any admit → `{"Allow":true}`; otherwise any timeout/error/non-200 → deny and
++`controlplane_verify_fail_closed_total{reason}`; all deny or no Ready tenant →
++deny. Admits are cached per node key for 10 s; denies never. The derper's own
++call times out after 5 s, and it refuses the client on a transport error
++(`-verify-client-url-fail-open=false`), on any non-200 and on `Allow:false`.
++
++Bounds (security review 6.4, H2): the derper runs WITHOUT
++`-accept-connection-limit`/`-accept-connection-burst`. At the pinned
++tailscale.com version its rate-limited listener returns a non-temporary
++error when the limit trips and derper exits (`log.Fatal`), so a flood would
++take the shared relay down for every tenant (observed in the boundary run,
++SEC-6). The operator runs at most 64 fan-outs at once
++and denies anything beyond that immediately
++(`controlplane_verify_decisions_total{decision="deny",reason="overloaded"}`),
++and allows 2 decisions per second per client address, burst 10
++(`reason="rate_limited"`). Both are denies the client retries on reconnect;
++neither is cached. Each admit is counted per admitting tenant in
++`controlplane_verify_tenant_admits_total{tenant}` and logged with the tenant
++and a node key prefix, so an admit by an unexpected tenant is visible
++(review 6.4, M5).
++
++The per-source limit is keyed on the client address the derper sees
++(re-review 6.6, NL1). Clients behind one NAT or egress gateway share it: if
++more than about 10 of them reconnect at once (for example after a derper
++restart, see "Revocation bound"), the rest are denied with `rate_limited`
++and admitted on later retries at 2 per second, so a large site can take
++tens of seconds to reconnect fully. Watch
++`controlplane_verify_decisions_total{reason="rate_limited"}` after a restart;
++if large shared-address sites are expected, raise
++`--verify-per-source-burst` (and `--verify-per-source-rate`) on the operator.
++
++## Revocation bound
++
++Admission is checked only when a client connects to the derper (security
++review 6.4, M1):
++
++- A node removed from its tenant keeps a DERP session it already holds until
++  that session disconnects; no cache setting changes this.
++- After it disconnects it may reconnect from the operator's admit cache for
++  up to the cache TTL (`--verify-cache-ttl`, default 10 s, at most 60 s).
++- headscale's `/verify` admits every registered node, expired ones included
++  (`hscontrol/handlers.go`, `VerifyHandler`): expiring a node does not
++  revoke relay access, deleting it does (at the next connect).
++
++To force every client to be verified again, restart the derper:
++
++```sh
++kubectl -n controlplane-derp rollout restart deployment/derper
++```
++
++## Image
++
++There is no official derper image. `controlplane/hack/derper/Dockerfile`
++builds `tailscale.com/cmd/derper` at the `tailscale.com` version of the root
++`go.mod` (currently `v1.105.0-pre.0.20261028221719-f7c1b8e52600`). The
++Deployment references `localhost/derper-dev@sha256:SET-BY-E2E-HARNESS`, which
++is not a digest; an overlay pins the built image:
++
++```yaml
++images:
++  - name: localhost/derper-dev
++    digest: sha256:<digest of the built image>
++```
++
++## DNS
++
++`derp.know-me.tools` must resolve to the derper, never to the tenant Gateway:
++
++- Production: an A/AAAA record to Service `controlplane-derp/derper`'s
++  external address (separate from the `*.know-me.tools` Gateway record).
++- e2e (k3d): CoreDNS maps `derp.know-me.tools` to the ClusterIP of
++  `derper.controlplane-derp.svc` and `*.know-me.tools` tenant hostnames to the
++  Gateway Service. CoreDNS runs plugins in its compiled order, not Corefile
++  order, so do not rely on ordering: prefer one `hosts` block with explicit
++  entries (`alpha.know-me.tools`, `bravo.know-me.tools` → Gateway IP,
++  `derp.know-me.tools` → derper ClusterIP); if a wildcard `template` or
++  `rewrite` is used for tenants, its pattern must exclude `derp`. SC-7 then
++  asserts the resolved address.
++
++## SC-7 procedures (for the e2e harness)
++
++- **Rendered DERP map**: for each tenant,
++  `kubectl -n tenant-<t> get configmap headscale-config -o json | (cd controlplane && go run ./hack/checkderpmap -host derp.know-me.tools)`.
++- **Resolution and probe**: from a client pod, `derp.know-me.tools` resolves
++  to the derper ClusterIP (compare with
++  `kubectl -n controlplane-derp get svc derper -o jsonpath='{.spec.clusterIP}'`
++  and with the Gateway's), and
++  `curl --cacert ca.crt https://derp.know-me.tools/derp/probe` returns 200.
++- **Verify unreachable fails closed**:
++  `kubectl -n controlplane-derp delete networkpolicy derper-egress-verify`.
++  The default deny then blocks only the operator call; DNS keeps working, so
++  the derper's log shows a dial timeout to `controlplane-verify` and refuses
++  the client. Pooled keep-alive connections from earlier verify calls can
++  outlive the policy change on some CNIs; the operator closes idle
++  connections after 60 s, so either wait 65 s or
++  `kubectl -n controlplane-derp rollout restart deployment/derper` (and wait
++  for Ready) before starting alpha-c3. Restore with
++  `kubectl apply -f deploy/components/derper/networkpolicy.yaml`.
++- **Unregistered node key**: run `derpprobe` from the same tailscale version
++  with a file DERP map; its probe clients use fresh node keys registered in no
++  tenant, so the derper refuses them while `/verify` is reachable:
++  `go run tailscale.com/cmd/derpprobe@<version> -derp-map=file:///tmp/derpmap.json -once`
++  with `SSL_CERT_FILE` pointing at the dev CA and `/tmp/derpmap.json`:
++  `{"Regions":{"900":{"RegionID":900,"RegionCode":"know-me","Nodes":[{"Name":"900a","RegionID":900,"HostName":"derp.know-me.tools","STUNPort":3478,"DERPPort":443}]}}}`.
++  The operator's `controlplane_verify_decisions_total{decision="deny",reason="all_deny"}`
++  increases.
++
++## Certificate renewal
++
++The derper loads its certificate once at start (`-certmode=manual`). When
++cert-manager renews Secret `derp-tls`, restart the Deployment
++(`kubectl -n controlplane-derp rollout restart deployment/derper`) before the
++old certificate expires; a reloader that restarts on Secret changes can
++automate this. Not automated in this phase.
++
++## Changing the base domain
++
++Patch every line marked `# base-domain` in this component: the Certificate's
++`dnsNames`, the derper's `-hostname` and the two projected certificate file
++names (`<hostname>.crt`, `<hostname>.key`), and start the operator with the
++same `--base-domain` (or `--derp-hostname`) so tenant DERP maps name it.
+diff --git a/deploy/components/derper/certificate.yaml b/deploy/components/derper/certificate.yaml
+new file mode 100644
+index 00000000..68e725c3
+--- /dev/null
++++ b/deploy/components/derper/certificate.yaml
+@@ -0,0 +1,25 @@
++# The derper's own certificate for derp.know-me.tools (it does not share the
++# Gateway's wildcard key). Issued by ClusterIssuer tenant-wildcard:
++#   dev/e2e: the self-signed dev CA chain (../gateway-issuer-dev); clients
++#            trust Secret cert-manager/controlplane-dev-ca, key ca.crt;
++#   prod:    the ACME DNS-01 template (../gateway-issuer-prod), whose
++#            dnsZones selector already covers know-me.tools.
++# cert-manager writes the key pair into Secret derp-tls in this namespace;
++# no key material is committed.
++apiVersion: cert-manager.io/v1
++kind: Certificate
++metadata:
++  name: derp
++  namespace: controlplane-derp
++spec:
++  secretName: derp-tls
++  dnsNames:
++    - derp.know-me.tools # base-domain
++  privateKey:
++    algorithm: ECDSA
++    size: 256
++    rotationPolicy: Always
++  issuerRef:
++    group: cert-manager.io
++    kind: ClusterIssuer
++    name: tenant-wildcard
+diff --git a/deploy/components/derper/deployment.yaml b/deploy/components/derper/deployment.yaml
+new file mode 100644
+index 00000000..73fc5b02
+--- /dev/null
++++ b/deploy/components/derper/deployment.yaml
+@@ -0,0 +1,136 @@
++# The shared derper. One replica: replicas would need DERP meshing (a mesh
++# PSK) to relay between clients connected to different pods, which is out of
++# scope; Recreate keeps a rollout from briefly splitting clients across two
++# unmeshed derpers.
++#
++# Client admission (spec "Shared derper deployment"): every connecting node
++# key is POSTed to the operator's /verify fan-out, which admits only keys
++# registered in some Ready tenant. -verify-client-url-fail-open=false makes
++# an unreachable operator deny; non-200 answers and Allow=false always deny.
++# Do NOT add -verify-clients: that flag verifies against a local tailscaled,
++# which this deployment does not run, and would refuse every client.
++#
++# Restricted Pod Security: the container binds only unprivileged ports
++# (HTTPS 8443, HTTP 8080, STUN 3478/udp); Service derper maps the public
++# 443/80/3478 onto them, so no NET_BIND_SERVICE capability is needed.
++#
++# Image: no official derper image exists. controlplane/hack/derper/Dockerfile
++# builds tailscale.com/cmd/derper at the root go.mod's tailscale.com version.
++# "sha256:SET-BY-E2E-HARNESS" is deliberately not a digest, so the pod fails
++# with InvalidImageName instead of running an unknown image until an overlay
++# pins the real digest (see README.md).
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: derper
++  namespace: controlplane-derp
++  labels:
++    app.kubernetes.io/name: derper
++spec:
++  replicas: 1
++  strategy:
++    type: Recreate
++  selector:
++    matchLabels:
++      app.kubernetes.io/name: derper
++  template:
++    metadata:
++      labels:
++        app.kubernetes.io/name: derper
++    spec:
++      serviceAccountName: derper
++      automountServiceAccountToken: false
++      securityContext:
++        runAsNonRoot: true
++        runAsUser: 65532
++        runAsGroup: 65532
++        fsGroup: 65532
++        seccompProfile:
++          type: RuntimeDefault
++      containers:
++        - name: derper
++          image: localhost/derper-dev@sha256:SET-BY-E2E-HARNESS
++          imagePullPolicy: IfNotPresent
++          args:
++            - -hostname=derp.know-me.tools # base-domain
++            # Serve the cert-manager certificate; manual mode also makes the
++            # non-443 listen address serve HTTPS.
++            - -certmode=manual
++            - -certdir=/etc/derper/certs
++            - -a=:8443
++            # /generate_204 (captive-portal probe) and probes; not a redirect
++            # target for anything sensitive.
++            - -http-port=8080
++            - -stun-port=3478
++            # Node private key; regenerated on restart (emptyDir). Clients
++            # learn the key on connect, the DERP map does not pin it.
++            - -c=/var/lib/derper/derper.key
++            - -home=blank
++            - -verify-client-url=http://controlplane-verify.controlplane-system.svc:8081/verify
++            - -verify-client-url-fail-open=false
++            # Deliberately NO -accept-connection-limit/-accept-connection-burst.
++            # At the pinned tailscale.com/cmd/derper, the rate-limited
++            # listener returns a non-temporary error once the limit is hit,
++            # http.Server.Serve returns it and derper exits via log.Fatal, so
++            # a flood would crash the shared relay for every tenant (boundary
++            # run 2026-11-12, SEC-6). Flood bounds live in the operator's
++            # /verify instead (global in-flight cap, per-source rate limit).
++          ports:
++            - name: https
++              containerPort: 8443
++              protocol: TCP
++            - name: http
++              containerPort: 8080
++              protocol: TCP
++            - name: stun
++              containerPort: 3478
++              protocol: UDP
++          # Probes use the plain HTTP port: kubelet sends no TLS SNI, and
++          # the derper refuses handshakes whose SNI is not its hostname.
++          readinessProbe:
++            httpGet:
++              path: /generate_204
++              port: http
++            periodSeconds: 10
++          livenessProbe:
++            httpGet:
++              path: /generate_204
++              port: http
++            initialDelaySeconds: 10
++            periodSeconds: 20
++          resources:
++            requests:
++              cpu: 50m
++              memory: 64Mi
++            limits:
++              memory: 512Mi
++          securityContext:
++            allowPrivilegeEscalation: false
++            readOnlyRootFilesystem: true
++            runAsNonRoot: true
++            capabilities:
++              drop:
++                - ALL
++          volumeMounts:
++            - name: certs
++              mountPath: /etc/derper/certs
++              readOnly: true
++            - name: state
++              mountPath: /var/lib/derper
++      volumes:
++        # The derper's manual cert mode reads <certdir>/<hostname>.crt and
++        # .key, so the Secret's tls.* keys are projected under those names.
++        # It loads them once at start: a renewed certificate takes effect
++        # on the next pod restart (README.md, "Certificate renewal").
++        - name: certs
++          secret:
++            secretName: derp-tls
++            items:
++              - key: tls.crt
++                path: derp.know-me.tools.crt # base-domain
++              - key: tls.key
++                path: derp.know-me.tools.key # base-domain
++        - name: state
++          emptyDir:
++            sizeLimit: 1Mi
++      terminationGracePeriodSeconds: 10
+diff --git a/deploy/components/derper/kustomization.yaml b/deploy/components/derper/kustomization.yaml
+new file mode 100644
+index 00000000..4fa7f6ca
+--- /dev/null
++++ b/deploy/components/derper/kustomization.yaml
+@@ -0,0 +1,19 @@
++# deploy/components/derper: the shared DERP relay every tenant uses
++# (OpenSpec change shared-derp-verify-fanout, decision 7a). See README.md.
++#
++# Requires: cert-manager and exactly one issuer component providing
++# ClusterIssuer tenant-wildcard (../gateway-issuer-dev or
++# ../gateway-issuer-prod), and deploy/base (the operator's
++# controlplane-verify Service and its ingress NetworkPolicy).
++#
++# A component, not part of deploy/base: it needs a LoadBalancer, a public
++# DNS record and an issuer, which are per-environment.
++apiVersion: kustomize.config.k8s.io/v1alpha1
++kind: Component
++resources:
++  - namespace.yaml
++  - serviceaccount.yaml
++  - certificate.yaml
++  - deployment.yaml
++  - service.yaml
++  - networkpolicy.yaml
+diff --git a/deploy/components/derper/namespace.yaml b/deploy/components/derper/namespace.yaml
+new file mode 100644
+index 00000000..d719df2b
+--- /dev/null
++++ b/deploy/components/derper/namespace.yaml
+@@ -0,0 +1,9 @@
++# The derper runs alone in its namespace so its NetworkPolicies, and the
++# operator's rule admitting it to /verify, can select it by namespace.
++apiVersion: v1
++kind: Namespace
++metadata:
++  name: controlplane-derp
++  labels:
++    pod-security.kubernetes.io/enforce: restricted
++    pod-security.kubernetes.io/enforce-version: latest
+diff --git a/deploy/components/derper/networkpolicy.yaml b/deploy/components/derper/networkpolicy.yaml
+new file mode 100644
+index 00000000..9385b99d
+--- /dev/null
++++ b/deploy/components/derper/networkpolicy.yaml
+@@ -0,0 +1,86 @@
++# NetworkPolicies of controlplane-derp. Default deny, then:
++#   derper-ingress       relay clients from anywhere on 8443/tcp, 8080/tcp, 3478/udp;
++#   derper-egress-dns    cluster DNS (to resolve controlplane-verify);
++#   derper-egress-verify the operator's /verify port 8081 and nothing else.
++#
++# The SC-7 negative control ("Verify unreachable fails closed") deletes
++# derper-egress-verify and later re-applies it; see README.md. It is a
++# separate object for exactly that reason.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: default-deny
++  namespace: controlplane-derp
++spec:
++  podSelector: {}
++  policyTypes:
++    - Ingress
++    - Egress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: derper-ingress
++  namespace: controlplane-derp
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: derper
++  policyTypes:
++    - Ingress
++  ingress:
++    - ports:
++        - port: 8443
++          protocol: TCP
++        - port: 8080
++          protocol: TCP
++        - port: 3478
++          protocol: UDP
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: derper-egress-dns
++  namespace: controlplane-derp
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: derper
++  policyTypes:
++    - Egress
++  egress:
++    - to:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: kube-system
++          podSelector:
++            matchLabels:
++              k8s-app: kube-dns
++      ports:
++        - port: 53
++          protocol: UDP
++        - port: 53
++          protocol: TCP
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: derper-egress-verify
++  namespace: controlplane-derp
++spec:
++  podSelector:
++    matchLabels:
++      app.kubernetes.io/name: derper
++  policyTypes:
++    - Egress
++  egress:
++    - to:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: controlplane-system
++          podSelector:
++            matchLabels:
++              app.kubernetes.io/name: controlplane-operator
++      ports:
++        - port: 8081
++          protocol: TCP
+diff --git a/deploy/components/derper/service.yaml b/deploy/components/derper/service.yaml
+new file mode 100644
+index 00000000..e0fd3e31
+--- /dev/null
++++ b/deploy/components/derper/service.yaml
+@@ -0,0 +1,33 @@
++# The derper's own LoadBalancer (spec "Shared derper deployment"). It is
++# NOT behind the tenant Gateway: derp.know-me.tools gets its own DNS record
++# pointing at this Service's external address (production), and the e2e
++# harness maps derp.know-me.tools to this Service's ClusterIP in CoreDNS,
++# never to the Gateway (spec "Relay hostname resolution").
++#
++# externalTrafficPolicy Local keeps client source addresses: STUN must see
++# the client's real address, and /verify receives it as Source.
++apiVersion: v1
++kind: Service
++metadata:
++  name: derper
++  namespace: controlplane-derp
++  labels:
++    app.kubernetes.io/name: derper
++spec:
++  type: LoadBalancer
++  externalTrafficPolicy: Local
++  selector:
++    app.kubernetes.io/name: derper
++  ports:
++    - name: https
++      port: 443
++      targetPort: https
++      protocol: TCP
++    - name: http
++      port: 80
++      targetPort: http
++      protocol: TCP
++    - name: stun
++      port: 3478
++      targetPort: stun
++      protocol: UDP
+diff --git a/deploy/components/derper/serviceaccount.yaml b/deploy/components/derper/serviceaccount.yaml
+new file mode 100644
+index 00000000..6c6d9953
+--- /dev/null
++++ b/deploy/components/derper/serviceaccount.yaml
+@@ -0,0 +1,7 @@
++# The derper never talks to the Kubernetes API.
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: derper
++  namespace: controlplane-derp
++automountServiceAccountToken: false
+diff --git a/deploy/components/gateway-issuer-dev/issuers.yaml b/deploy/components/gateway-issuer-dev/issuers.yaml
+new file mode 100644
+index 00000000..1e1c1357
+--- /dev/null
++++ b/deploy/components/gateway-issuer-dev/issuers.yaml
+@@ -0,0 +1,32 @@
++apiVersion: cert-manager.io/v1
++kind: ClusterIssuer
++metadata:
++  name: controlplane-dev-selfsigned
++spec:
++  selfSigned: {}
++---
++apiVersion: cert-manager.io/v1
++kind: Certificate
++metadata:
++  name: controlplane-dev-ca
++  namespace: cert-manager
++spec:
++  isCA: true
++  commonName: headscale-controlplane dev CA
++  secretName: controlplane-dev-ca
++  duration: 8760h
++  privateKey:
++    algorithm: ECDSA
++    size: 256
++  issuerRef:
++    group: cert-manager.io
++    kind: ClusterIssuer
++    name: controlplane-dev-selfsigned
++---
++apiVersion: cert-manager.io/v1
++kind: ClusterIssuer
++metadata:
++  name: tenant-wildcard
++spec:
++  ca:
++    secretName: controlplane-dev-ca
+diff --git a/deploy/components/gateway-issuer-dev/kustomization.yaml b/deploy/components/gateway-issuer-dev/kustomization.yaml
+new file mode 100644
+index 00000000..9a0092cc
+--- /dev/null
++++ b/deploy/components/gateway-issuer-dev/kustomization.yaml
+@@ -0,0 +1,18 @@
++# deploy/components/gateway-issuer-dev: a self-signed CA chain for the
++# wildcard tenant certificate (dev and e2e only).
++#
++#   ClusterIssuer controlplane-dev-selfsigned  (selfSigned)
++#     -> Certificate cert-manager/controlplane-dev-ca (isCA, Secret controlplane-dev-ca)
++#       -> ClusterIssuer tenant-wildcard (ca: controlplane-dev-ca)
++#         -> Certificate envoy-gateway-system/tenant-wildcard (deploy/components/gateway)
++#
++# The CA Certificate lives in the cert-manager namespace because a CA
++# ClusterIssuer reads its Secret from cert-manager's cluster resource
++# namespace (the Helm install's own namespace, cert-manager, by default).
++# Clients trust the dev CA from Secret cert-manager/controlplane-dev-ca, key
++# ca.crt; the e2e harness copies only that public certificate into client
++# pods. No key material is committed: cert-manager generates it in-cluster.
++apiVersion: kustomize.config.k8s.io/v1alpha1
++kind: Component
++resources:
++  - issuers.yaml
+diff --git a/deploy/components/gateway-issuer-prod/clusterissuer.yaml b/deploy/components/gateway-issuer-prod/clusterissuer.yaml
+new file mode 100644
+index 00000000..29f2e26d
+--- /dev/null
++++ b/deploy/components/gateway-issuer-prod/clusterissuer.yaml
+@@ -0,0 +1,31 @@
++apiVersion: cert-manager.io/v1
++kind: ClusterIssuer
++metadata:
++  name: tenant-wildcard
++spec:
++  acme:
++    # Let's Encrypt production. For trial runs use the staging directory,
++    # https://acme-staging-v02.api.letsencrypt.org/directory, to avoid the
++    # production rate limits.
++    server: https://acme-v02.api.letsencrypt.org/directory
++    # Optional ACME contact (expiry notices). Add `email: <operator contact>`
++    # in your overlay; none is committed here.
++    #
++    # The ACME account key: cert-manager generates it into this Secret in
++    # the cert-manager namespace. Not a credential you provide.
++    privateKeySecretRef:
++      name: tenant-wildcard-acme-account
++    solvers:
++      - selector:
++          dnsZones:
++            - know-me.tools # base-domain
++        # PLACEHOLDER — replace `{}` with exactly one provider block. Example
++        # for Cloudflare (any cert-manager DNS-01 provider or webhook works);
++        # only the Secret's name and key appear here:
++        #
++        #   dns01:
++        #     cloudflare:
++        #       apiTokenSecretRef:
++        #         name: dns01-provider-credentials
++        #         key: api-token
++        dns01: {}
+diff --git a/deploy/components/gateway-issuer-prod/kustomization.yaml b/deploy/components/gateway-issuer-prod/kustomization.yaml
+new file mode 100644
+index 00000000..c3047a2c
+--- /dev/null
++++ b/deploy/components/gateway-issuer-prod/kustomization.yaml
+@@ -0,0 +1,16 @@
++# deploy/components/gateway-issuer-prod: ACME DNS-01 ClusterIssuer TEMPLATE
++# for the wildcard tenant certificate. UNVALIDATED: real DNS-01 issuance is
++# NOT_EXERCISED this phase (G-03 amendment); the DNS provider and its
++# credentials are not named yet.
++#
++# Before applying, replace the dns01 placeholder in clusterissuer.yaml with
++# your provider's solver. Credentials are referenced by Secret name only and
++# are created out of band (never committed), e.g.
++#   kubectl -n cert-manager create secret generic dns01-provider-credentials \
++#     --from-literal=api-token=…   # value from your secret manager
++# As shipped, `dns01: {}` names no provider, so cert-manager's webhook
++# rejects the ClusterIssuer: the template cannot be applied by accident.
++apiVersion: kustomize.config.k8s.io/v1alpha1
++kind: Component
++resources:
++  - clusterissuer.yaml
+diff --git a/deploy/components/gateway/README.md b/deploy/components/gateway/README.md
+new file mode 100644
+index 00000000..591572e0
+--- /dev/null
++++ b/deploy/components/gateway/README.md
+@@ -0,0 +1,104 @@
++# Shared tenant Gateway
++
++Routes `https://<tenant>.know-me.tools` to the tenant's headscale instance,
++including the `/ts2021` Tailscale control-protocol upgrade (OpenSpec change
++`route-tenant-hostnames`, decision 4b: Gateway API + Envoy Gateway +
++cert-manager).
++
++| Object | Namespace | Purpose |
++|---|---|---|
++| GatewayClass `headscale-tenants` | cluster | Envoy Gateway controller, used by this Gateway only |
++| EnvoyProxy `tenants` | envoy-gateway-system | Fixes the proxy Service name to `envoy-tenants` |
++| Gateway `tenants` | envoy-gateway-system | One HTTPS listener `https`, `*.know-me.tools`, routes only from tenant namespaces |
++| Certificate `tenant-wildcard` | envoy-gateway-system | `*.know-me.tools` and `know-me.tools` into Secret `tenant-wildcard-tls` |
++| ClientTrafficPolicy `tenants-https` | envoy-gateway-system | ALPN `http/1.1` only, no HTTP/3, stream idle timeout |
++| BackendTrafficPolicy `tenants-upgrade` | envoy-gateway-system | `httpUpgrade: [websocket, tailscale-control-protocol]`, no `requestBuffer`, route timeout off |
++| ValidatingAdmissionPolicy `tenant-route-hostnames` | cluster | A route in `tenant-<t>` may only claim `<t>.know-me.tools` |
++
++The operator creates one HTTPRoute `headscale` per tenant in `tenant-<t>`
++(hostname `<t>.know-me.tools` → Service `headscale:8080`, parent
++`envoy-gateway-system/tenants`, section `https`). The issuer is a separate
++component: `../gateway-issuer-dev` (self-signed CA chain) or
++`../gateway-issuer-prod` (unvalidated ACME DNS-01 template).
++
++`derp.know-me.tools` is never routed here. The derper has its own Service and
++LoadBalancer (change `shared-derp-verify-fanout`); `derp` is a reserved tenant
++name, and the admission policy rejects any tenant route claiming it.
++
++## Prerequisites (installed separately, pinned)
++
++Not vendored. Install in this order; the e2e harness (change
++`tenant-isolation-acceptance`) does the same.
++
++| Component | Version | Install |
++|---|---|---|
++| cert-manager | v1.21.3 | `helm install cert-manager cert-manager --repo https://charts.jetstack.io --version v1.21.3 -n cert-manager --create-namespace --set crds.enabled=true --wait` |
++| Envoy Gateway (includes the Gateway API CRDs, v1.6.1) | v1.9.3 | `helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.9.3 -n envoy-gateway-system --create-namespace --wait` |
++| Kubernetes | 1.30 or later | ValidatingAdmissionPolicy v1 is required |
++
++The operator is built against `sigs.k8s.io/gateway-api` v1.6.3 (HTTPRoute
++`gateway.networking.k8s.io/v1`), the same minor as the CRDs Envoy Gateway
++v1.9.3 installs. If the CRDs are missing when the operator starts, it still
++runs: tenants report `RouteReady=False` with reason `GatewayAPIUnavailable`
++and HTTPRoutes are not watched until the operator restarts.
++
++Then apply an overlay that includes this component, for example
++`kubectl apply -k deploy/overlays/dev`. On the first apply the Certificate
++may be created before its ClusterIssuer is ready; cert-manager retries.
++
++## Why this configuration (task 4.1)
++
++- headscale's reverse-proxy guide: the proxy must forward an `Upgrade` named
++  `tailscale-control-protocol`, sent on a POST to `/ts2021`.
++- Envoy upgrades only the types listed in the route's `upgrade_configs`;
++  Envoy Gateway's default is `websocket`. `BackendTrafficPolicy.spec.httpUpgrade`
++  replaces that list (Envoy Gateway `buildUpgradeConfig`), so both types are
++  listed. `requestBuffer` would disable upgrades (envoyproxy/gateway#8578).
++- `requestTimeout: 0s` removes Envoy's 15 s route timeout; with the listener's
++  `streamIdleTimeout` set, an idle `/ts2021` stream still closes after 15 min.
++- ALPN `http/1.1` only and no HTTP/3: a field report saw a shared h2/h3
++  listener strip the upgrade. The tailscale client sends no ALPN.
++- No `:80` listener: the client tries `http://<host>:80/ts2021` first and falls
++  back to `:443` when that fails; captive-portal probes go to DERP nodes.
++
++`controlplane/hack/spike-ts2021/` holds the manifests and procedure that prove
++this with a stock headscale and a real tailscale client; the boundary run
++executes it. If the upgrade fails there, the change is BLOCKED and escalated
++to the operator. No other ingress controller replaces Envoy Gateway without
++operator approval.
++
++## Changing the base domain
++
++Kustomize cannot template, so `know-me.tools` is written out where marked
++`# base-domain` (`grep -rn base-domain deploy/components`). A deployment for
++`example.org` adds, in its own overlay:
++
++```yaml
++patches:
++  - target: {group: gateway.networking.k8s.io, kind: Gateway, name: tenants}
++    patch: |
++      - op: replace
++        path: /spec/listeners/0/hostname
++        value: "*.example.org"
++  - target: {group: cert-manager.io, kind: Certificate, name: tenant-wildcard}
++    patch: |
++      - op: replace
++        path: /spec/dnsNames
++        value: ["*.example.org", "example.org"]
++  - target: {group: admissionregistration.k8s.io, kind: ValidatingAdmissionPolicy, name: tenant-route-hostnames}
++    patch: |
++      - op: replace
++        path: /spec/variables/0/expression
++        value: "'example.org'"
++  # with gateway-issuer-prod, also:
++  - target: {group: cert-manager.io, kind: ClusterIssuer, name: tenant-wildcard}
++    patch: |
++      - op: replace
++        path: /spec/acme/solvers/0/selector/dnsZones
++        value: ["example.org"]
++```
++
++and starts the operator with `--base-domain=example.org` (patch the args in
++`deploy/base/manager/deployment.yaml`). DNS: `*.example.org` points at the
++`envoy-tenants` LoadBalancer; `derp.example.org` gets its own record pointing
++at the derper.
+diff --git a/deploy/components/gateway/backendtrafficpolicy.yaml b/deploy/components/gateway/backendtrafficpolicy.yaml
+new file mode 100644
+index 00000000..bbeac32c
+--- /dev/null
++++ b/deploy/components/gateway/backendtrafficpolicy.yaml
+@@ -0,0 +1,36 @@
++# Upstream settings for every route attached to Gateway tenants.
++#
++# - httpUpgrade: Envoy's HTTP connection manager upgrades only the types in
++#   upgrade_configs; Envoy Gateway's default is websocket only. headscale's
++#   native clients upgrade /ts2021 with `Upgrade: tailscale-control-protocol`
++#   (POST); browser clients use a WebSocket GET. Both are listed. Listing
++#   httpUpgrade replaces the default, so websocket must stay in the list.
++# - No requestBuffer: with it, Envoy Gateway ignores the upgrade settings
++#   and upgrades hang (envoyproxy/gateway#8578). check_rendered.py fails the
++#   render if one appears.
++# - requestTimeout 0s disables Envoy's route timeout (Envoy default 15s) so an
++#   upgraded connection is bounded only by the stream idle timeout of
++#   ClientTrafficPolicy tenants-https. headscale's own handlers apply their
++#   timeouts to non-upgraded requests.
++#
++# Fallback if the boundary run shows the upgrade is not forwarded: an
++# EnvoyPatchPolicy adding upgrade_type tailscale-control-protocol to the
++# listener's HTTP connection manager (see
++# controlplane/hack/spike-ts2021/README.md). Never a different ingress
++# controller without operator approval.
++apiVersion: gateway.envoyproxy.io/v1alpha1
++kind: BackendTrafficPolicy
++metadata:
++  name: tenants-upgrade
++  namespace: envoy-gateway-system
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: Gateway
++      name: tenants
++  httpUpgrade:
++    - type: websocket
++    - type: tailscale-control-protocol
++  timeout:
++    http:
++      requestTimeout: 0s
+diff --git a/deploy/components/gateway/certificate.yaml b/deploy/components/gateway/certificate.yaml
+new file mode 100644
+index 00000000..03298a8c
+--- /dev/null
++++ b/deploy/components/gateway/certificate.yaml
+@@ -0,0 +1,25 @@
++# One wildcard certificate for every tenant hostname (decision 3: no
++# per-tenant certificates). The issuer, ClusterIssuer tenant-wildcard, comes
++# from gateway-issuer-dev or gateway-issuer-prod.
++#
++# The private key lives in Secret tenant-wildcard-tls in envoy-gateway-system
++# and is shared by all tenants at the Gateway: TLS terminates in the shared,
++# operator-owned data plane (accepted risk, threat model 6.3).
++apiVersion: cert-manager.io/v1
++kind: Certificate
++metadata:
++  name: tenant-wildcard
++  namespace: envoy-gateway-system
++spec:
++  secretName: tenant-wildcard-tls
++  dnsNames:
++    - "*.know-me.tools" # base-domain
++    - know-me.tools # base-domain
++  privateKey:
++    algorithm: ECDSA
++    size: 256
++    rotationPolicy: Always
++  issuerRef:
++    group: cert-manager.io
++    kind: ClusterIssuer
++    name: tenant-wildcard
+diff --git a/deploy/components/gateway/clienttrafficpolicy.yaml b/deploy/components/gateway/clienttrafficpolicy.yaml
+new file mode 100644
+index 00000000..dd96bae1
+--- /dev/null
++++ b/deploy/components/gateway/clienttrafficpolicy.yaml
+@@ -0,0 +1,30 @@
++# Downstream (client-facing) settings of the tenant listener.
++#
++# - ALPN offers http/1.1 only and HTTP/3 stays off (no spec.http3). The
++#   Tailscale control protocol is an HTTP/1.1 Upgrade (POST /ts2021,
++#   Upgrade: tailscale-control-protocol); h2 cannot switch protocols, and a
++#   shared h2/h3 listener has been seen to strip the upgrade (field report in
++#   execution.md, Task 4.1 research). The tailscale client itself sends no
++#   ALPN (controlhttp clears NextProtos), so this only stops browsers and
++#   other clients from negotiating h2 on this listener.
++# - streamIdleTimeout: an upgraded /ts2021 connection is one long-lived
++#   stream. headscale sends map keep-alives roughly every minute, well inside
++#   15m; the boundary run (SC-9, long pings) confirms it.
++apiVersion: gateway.envoyproxy.io/v1alpha1
++kind: ClientTrafficPolicy
++metadata:
++  name: tenants-https
++  namespace: envoy-gateway-system
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: Gateway
++      name: tenants
++      sectionName: https
++  tls:
++    alpnProtocols:
++      - http/1.1
++  timeout:
++    http:
++      idleTimeout: 1h
++      streamIdleTimeout: 15m
+diff --git a/deploy/components/gateway/envoyproxy.yaml b/deploy/components/gateway/envoyproxy.yaml
+new file mode 100644
+index 00000000..c634f71a
+--- /dev/null
++++ b/deploy/components/gateway/envoyproxy.yaml
+@@ -0,0 +1,26 @@
++# Data-plane settings of Gateway tenants (attached through the Gateway's
++# spec.infrastructure.parametersRef).
++#
++# envoyService.name fixes the Service name of the Envoy proxies to
++# envoy-tenants (Envoy Gateway otherwise generates a hashed name). The e2e
++# harness's CoreDNS rewrite and the operator docs point *.know-me.tools at
++# envoy-tenants.envoy-gateway-system.svc. derp.know-me.tools is never
++# pointed here: the derper has its own Service/LoadBalancer.
++#
++# The proxy pods run in envoy-gateway-system with the labels
++#   gateway.envoyproxy.io/owning-gateway-name=tenants
++#   gateway.envoyproxy.io/owning-gateway-namespace=envoy-gateway-system
++# which the operator's tenant NetworkPolicy admits on :8080
++# (--gateway-namespace / --gateway-pod-selector).
++apiVersion: gateway.envoyproxy.io/v1alpha1
++kind: EnvoyProxy
++metadata:
++  name: tenants
++  namespace: envoy-gateway-system
++spec:
++  provider:
++    type: Kubernetes
++    kubernetes:
++      envoyService:
++        name: envoy-tenants
++        type: LoadBalancer
+diff --git a/deploy/components/gateway/gateway.yaml b/deploy/components/gateway/gateway.yaml
+new file mode 100644
+index 00000000..df24a45f
+--- /dev/null
++++ b/deploy/components/gateway/gateway.yaml
+@@ -0,0 +1,60 @@
++# The one shared Gateway for every tenant hostname.
++#
++# - HTTPS only. There is deliberately no HTTP (:80) listener:
++#   * tailscale clients race a plaintext :80 Noise dial against :443 and fall
++#     back to :443 as soon as :80 fails (tailscale control/controlhttp,
++#     dialHostOpt); with no :80 listener that failure is immediate.
++#   * Tailscale's captive-portal probe (/generate_204 on :80) targets DERP
++#     nodes, i.e. derp.know-me.tools, served by the derper's own
++#     LoadBalancer (shared-derp-verify-fanout), never by this Gateway.
++#   * ACME uses DNS-01 (wildcard), so no HTTP-01 solver needs :80.
++# - The listener hostname *.know-me.tools matches any single label under the
++#   base domain, which includes reserved names such as derp.know-me.tools,
++#   not only tenant hostnames. What narrows it to <tenant>.know-me.tools is
++#   admission policy tenant-route-hostnames (route-hostname-policy.yaml),
++#   not the listener (security review 6.4, L10).
++# - Routes attach only from namespaces labelled as tenant namespaces
++#   (managed-by plus the tenant label). A route anywhere else is not
++#   attached (spec "Only tenant namespaces attach routes"). The labels are
++#   only trustworthy because admission policy tenant-namespace-identity
++#   (deploy/base/admission) lets nobody but the operator set the tenant
++#   label, and only on tenant-<name>; managed-by alone is not fenced.
++# - There is no catch-all route: a Host that no tenant route claims gets
++#   Envoy's 404 and reaches no tenant (spec "Host isolation / Unknown host").
++apiVersion: gateway.networking.k8s.io/v1
++kind: Gateway
++metadata:
++  name: tenants
++  namespace: envoy-gateway-system
++spec:
++  gatewayClassName: headscale-tenants
++  infrastructure:
++    parametersRef:
++      group: gateway.envoyproxy.io
++      kind: EnvoyProxy
++      name: tenants
++  listeners:
++    - name: https
++      protocol: HTTPS
++      port: 443
++      hostname: "*.know-me.tools" # base-domain
++      tls:
++        mode: Terminate
++        certificateRefs:
++          - group: ""
++            kind: Secret
++            # Written by cert-manager from Certificate tenant-wildcard in this
++            # namespace; never committed.
++            name: tenant-wildcard-tls
++      allowedRoutes:
++        kinds:
++          - group: gateway.networking.k8s.io
++            kind: HTTPRoute
++        namespaces:
++          from: Selector
++          selector:
++            matchLabels:
++              app.kubernetes.io/managed-by: headscale-controlplane
++            matchExpressions:
++              - key: tenancy.know-me.tools/tenant
++                operator: Exists
+diff --git a/deploy/components/gateway/gatewayclass.yaml b/deploy/components/gateway/gatewayclass.yaml
+new file mode 100644
+index 00000000..9180d006
+--- /dev/null
++++ b/deploy/components/gateway/gatewayclass.yaml
+@@ -0,0 +1,9 @@
++# A GatewayClass of its own, so the tenant Gateway's settings never leak into
++# other Gateways the cluster's Envoy Gateway serves.
++apiVersion: gateway.networking.k8s.io/v1
++kind: GatewayClass
++metadata:
++  name: headscale-tenants
++spec:
++  controllerName: gateway.envoyproxy.io/gatewayclass-controller
++  description: Shared HTTPS Gateway for per-tenant headscale instances
+diff --git a/deploy/components/gateway/kustomization.yaml b/deploy/components/gateway/kustomization.yaml
+new file mode 100644
+index 00000000..51858b69
+--- /dev/null
++++ b/deploy/components/gateway/kustomization.yaml
+@@ -0,0 +1,23 @@
++# deploy/components/gateway: the shared tenant Gateway (decision 4b).
++#
++# Envoy Gateway, the Gateway API CRDs and cert-manager are cluster
++# prerequisites installed separately at pinned versions; see README.md.
++# The issuer of the wildcard certificate (ClusterIssuer tenant-wildcard) is
++# NOT in this component: add exactly one of
++#   ../gateway-issuer-dev   (self-signed CA chain, deploy/overlays/dev)
++#   ../gateway-issuer-prod  (ACME DNS-01 template, deploy/overlays/prod-gateway)
++#
++# Base domain: kustomize cannot template, so know-me.tools is written out in
++# the places marked "# base-domain" (grep -rn base-domain .). An overlay for
++# another domain patches each of them and starts the operator with the same
++# --base-domain; README.md lists the patches.
++apiVersion: kustomize.config.k8s.io/v1alpha1
++kind: Component
++resources:
++  - gatewayclass.yaml
++  - envoyproxy.yaml
++  - gateway.yaml
++  - certificate.yaml
++  - clienttrafficpolicy.yaml
++  - backendtrafficpolicy.yaml
++  - route-hostname-policy.yaml
+diff --git a/deploy/components/gateway/route-hostname-policy.yaml b/deploy/components/gateway/route-hostname-policy.yaml
+new file mode 100644
+index 00000000..5c15520a
+--- /dev/null
++++ b/deploy/components/gateway/route-hostname-policy.yaml
+@@ -0,0 +1,95 @@
++# Admission guard (defence in depth for spec "Host isolation" and "Reserved
++# host not routed"): an HTTPRoute in a tenant namespace may claim exactly one
++# hostname, <tenant>.know-me.tools, where <tenant> is the namespace's tenant
++# label. The operator only ever writes that; this stops anyone else with
++# write access to a tenant namespace from claiming another tenant's
++# hostname, derp.know-me.tools or a wildcard. The listener's allowedRoutes
++# already ignores routes outside tenant namespaces.
++#
++# Security review 6.4, H1: the tenant label alone is not proof of identity,
++# so a route is also refused unless
++#   - its namespace is tenant-<tenant> for the namespace's own label (a
++#     namespace "evil" labelled tenant=alpha cannot route alpha's host; the
++#     label itself is fenced by deploy/base/admission/tenant-namespace-identity);
++#   - every parentRef is the shared Gateway envoy-gateway-system/tenants
++#     (an overlay using another --gateway patches this expression);
++#   - every backendRef is Service headscale in the route's own namespace,
++#     so a route cannot send a tenant's traffic (or a longer PathPrefix such
++#     as /key) anywhere else;
++#   - no rule and no backendRef carries filters (re-review 6.6, NL2): a
++#     RequestMirror filter would copy decrypted /api/v1 traffic, bearer
++#     tokens included, to any backend, and ExtensionRef or header rewrites
++#     would step around the backendRef check. The operator's route has none.
++#
++# Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
++# Kubernetes 1.30+).
++# CEL note: Gateway API and RBAC fields named "namespace" are read as
++# x.namespace. The older escaped form x.__namespace__ does not resolve on
++# current API servers (has() is always false), which silently disabled the
++# namespace checks below; envtest TestRoutePolicy_NamespaceMustMatchLabel and
++# TestEnvtest_OperatorRBACScope exercise them.
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicy
++metadata:
++  name: tenant-route-hostnames
++spec:
++  failurePolicy: Fail
++  matchConstraints:
++    resourceRules:
++      - apiGroups: ["gateway.networking.k8s.io"]
++        apiVersions: ["*"]
++        operations: ["CREATE", "UPDATE"]
++        resources: ["httproutes", "grpcroutes"]
++    namespaceSelector:
++      matchExpressions:
++        - key: tenancy.know-me.tools/tenant
++          operator: Exists
++  variables:
++    - name: baseDomain
++      expression: "'know-me.tools'" # base-domain
++    - name: tenant
++      expression: "namespaceObject.metadata.labels['tenancy.know-me.tools/tenant']"
++    - name: allowedHost
++      expression: "variables.tenant + '.' + variables.baseDomain"
++  validations:
++    - expression: >-
++        has(object.spec.hostnames) && size(object.spec.hostnames) == 1 &&
++        object.spec.hostnames[0] == variables.allowedHost
++      messageExpression: >-
++        'routes in this tenant namespace may only claim the hostname ' + variables.allowedHost
++      reason: Forbidden
++    - expression: "request.namespace == 'tenant-' + variables.tenant"
++      messageExpression: >-
++        'routes for tenant ' + variables.tenant + ' are only allowed in namespace tenant-' + variables.tenant
++      reason: Forbidden
++    - expression: >-
++        has(object.spec.parentRefs) &&
++        object.spec.parentRefs.all(p, p.name == 'tenants' &&
++          has(p.namespace) && p.namespace == 'envoy-gateway-system' &&
++          (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
++          (!has(p.kind) || p.kind == 'Gateway'))
++      message: "tenant routes may only attach to Gateway envoy-gateway-system/tenants"
++      reason: Forbidden
++    - expression: >-
++        !has(object.spec.rules) ||
++        object.spec.rules.all(r, !has(r.backendRefs) ||
++          r.backendRefs.all(b, (!has(b.group) || b.group == '') &&
++            (!has(b.kind) || b.kind == 'Service') &&
++            (!has(b.namespace) || b.namespace == request.namespace) &&
++            b.name == 'headscale'))
++      message: "tenant routes may only send traffic to Service headscale in their own namespace"
++      reason: Forbidden
++    - expression: >-
++        !has(object.spec.rules) ||
++        object.spec.rules.all(r, !has(r.filters) &&
++          (!has(r.backendRefs) || r.backendRefs.all(b, !has(b.filters))))
++      message: "tenant routes may not use filters (rule or backendRef)"
++      reason: Forbidden
++---
++apiVersion: admissionregistration.k8s.io/v1
++kind: ValidatingAdmissionPolicyBinding
++metadata:
++  name: tenant-route-hostnames
++spec:
++  policyName: tenant-route-hostnames
++  validationActions: ["Deny"]
+diff --git a/deploy/components/monitoring/kustomization.yaml b/deploy/components/monitoring/kustomization.yaml
+new file mode 100644
+index 00000000..ec75827d
+--- /dev/null
++++ b/deploy/components/monitoring/kustomization.yaml
+@@ -0,0 +1,20 @@
++# deploy/components/monitoring: optional per-tenant metrics scraping
++# (decision 6a). Requires the Prometheus Operator CRDs (ServiceMonitor) in
++# the cluster; without them, leave this component out and rely on the
++# prometheus.io/* scrape annotations the operator puts on every tenant
++# Service.
++#
++# The ServiceMonitor lives in the operator namespace and selects, across all
++# namespaces, only Services labelled app.kubernetes.io/name=headscale that
++# also carry the `tenant` label (spec "Per-tenant metrics / Non-tenant
++# Service not selected"). The tenant label is copied onto every scraped
++# series.
++#
++# Network access: tenant instances admit port 9090 only from namespaces
++# labelled tenancy.know-me.tools/metrics-scraper=true (operator flag
++# --monitoring-namespace-selector). Label your Prometheus namespace, e.g.
++#   kubectl label namespace monitoring tenancy.know-me.tools/metrics-scraper=true
++apiVersion: kustomize.config.k8s.io/v1alpha1
++kind: Component
++resources:
++  - servicemonitor.yaml
+diff --git a/deploy/components/monitoring/servicemonitor.yaml b/deploy/components/monitoring/servicemonitor.yaml
+new file mode 100644
+index 00000000..daf0f09b
+--- /dev/null
++++ b/deploy/components/monitoring/servicemonitor.yaml
+@@ -0,0 +1,35 @@
++apiVersion: monitoring.coreos.com/v1
++kind: ServiceMonitor
++metadata:
++  name: headscale-tenants
++  # The operator namespace; namespaceSelector.any reaches every tenant.
++  namespace: controlplane-system
++  labels:
++    app.kubernetes.io/name: headscale-tenants
++spec:
++  namespaceSelector:
++    any: true
++  selector:
++    matchExpressions:
++      - key: app.kubernetes.io/name
++        operator: In
++        values: ["headscale"]
++      - key: tenant
++        operator: Exists
++      - key: tenancy.know-me.tools/tenant
++        operator: Exists
++  endpoints:
++    - port: metrics
++      path: /metrics
++      interval: 30s
++      scheme: http
++      relabelings:
++        # Every series carries the tenant it came from.
++        - sourceLabels: [__meta_kubernetes_service_label_tenant]
++          targetLabel: tenant
++          action: replace
++        # Drop targets whose tenant label is empty (defensive; the selector
++        # already requires the label).
++        - sourceLabels: [__meta_kubernetes_service_label_tenant]
++          regex: ""
++          action: drop

@@ -1,0 +1,89 @@
+# Validates the agent skills under agent-skills/ and, on an `mcp-v*` tag,
+# publishes headscale-mcp binaries as a GitHub release.
+#
+# Fork-only, like controlplane.yml: excluded from upstream pull requests.
+name: agent skills
+
+on:
+  push:
+    branches: [main]
+    tags: ["mcp-v*"]
+    paths:
+      - "agent-skills/**"
+      - ".claude-plugin/**"
+      - ".agents/plugins/**"
+      - "controlplane/cmd/headscale-mcp/**"
+      - "controlplane/internal/mcpserver/**"
+      - ".github/workflows/agent-skills.yml"
+  pull_request:
+    paths:
+      - "agent-skills/**"
+      - ".claude-plugin/**"
+      - ".agents/plugins/**"
+      - ".github/workflows/agent-skills.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate skills and manifests
+    if: github.repository == 'GQAdonis/headscale'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: validate
+        run: agent-skills/hack/validate.py
+      - name: shell syntax
+        run: |
+          set -euo pipefail
+          for f in agent-skills/lib/* agent-skills/hack/sync.sh agent-skills/opencode/install.sh; do
+            case "${f}" in *.md) continue ;; esac
+            bash -n "${f}"
+          done
+
+  release-mcp:
+    name: release headscale-mcp
+    if: github.repository == 'GQAdonis/headscale' && startsWith(github.ref, 'refs/tags/mcp-v')
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6.5.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: build
+        working-directory: controlplane
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/dist"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" \
+              -o "${RUNNER_TEMP}/dist/headscale-mcp-${os}-${arch}" ./cmd/headscale-mcp
+          done
+          (cd "${RUNNER_TEMP}/dist" && sha256sum headscale-mcp-* > SHA256SUMS)
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/headscale-mcp-*
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" "${RUNNER_TEMP}"/dist/* \
+            --repo "${GITHUB_REPOSITORY}" --title "headscale-mcp ${TAG#mcp-}" \
+            --notes "MCP server for headscale and its multi-tenant control plane. Verify a download with: gh attestation verify <file> --repo ${GITHUB_REPOSITORY}"

@@ -1,0 +1,178 @@
+diff --git a/controlplane/hack/e2e/lib/common.sh b/controlplane/hack/e2e/lib/common.sh
+index 915baebb..72ea0943 100644
+--- a/controlplane/hack/e2e/lib/common.sh
++++ b/controlplane/hack/e2e/lib/common.sh
+@@ -217,13 +217,14 @@ delete_tenant() {
+ 	poll "${timeout}" 5 tenant_absent "$1"
+ }
+ 
+-# tenant_absent NAME: true only when the API server says the Tenant does
+-# not exist (NotFound); any other get failure (API, auth, network) is not
+-# taken as absence.
++# tenant_absent NAME: true only when the API server answers that the Tenant
++# does not exist. With --ignore-not-found kubectl exits 0 with no output for
++# NotFound and non-zero for any other failure (API, auth, network), which is
++# not taken as absence.
+ tenant_absent() {
+ 	local out
+-	out=$(k get tenant "$1" -o name 2>&1) && return 1
+-	grep -q "NotFound" <<<"${out}"
++	out=$(k get tenant "$1" --ignore-not-found -o name 2>/dev/null) || return 1
++	[[ -z ${out} ]]
+ }
+ 
+ # k ARGS...: kubectl against the e2e cluster.
+@@ -303,6 +304,27 @@ observe() {
+ 		'{name: $n, observed: $o, recordedAt: $at}' >>"${RUN_DIR}/scenarios/$1.observations.jsonl"
+ }
+ 
++# combine_verdict ORACLE CONTROL: the scenario verdict. PASS only when both
++# parts are PASS. Spec "Control misbehaves": an oracle PASS with any other
++# control result (FAIL, BLOCKED, INCONCLUSIVE, empty or unknown) is FAIL.
++# Otherwise FAIL beats BLOCKED beats INCONCLUSIVE (LC-7: the leader kill
++# missed the purge window on every attempt), and anything else is
++# NOT_EXERCISED.
++combine_verdict() {
++	local ov=$1 cv=$2
++	if [[ ${ov} == PASS ]]; then
++		[[ ${cv} == PASS ]] && echo PASS || echo FAIL
++	elif [[ ${ov} == FAIL || ${cv} == FAIL ]]; then
++		echo FAIL
++	elif [[ ${ov} == BLOCKED || ${cv} == BLOCKED ]]; then
++		echo BLOCKED
++	elif [[ ${ov} == INCONCLUSIVE || ${cv} == INCONCLUSIVE ]]; then
++		echo INCONCLUSIVE
++	else
++		echo NOT_EXERCISED
++	fi
++}
++
+ part_verdict() {
+ 	local f="${RUN_DIR}/scenarios/$1.$2.json"
+ 	if [[ -f $f ]]; then jq -r .verdict "$f"; else echo MISSING; fi
+@@ -331,23 +353,7 @@ run_scenario() {
+ 	if [[ ${ov} == MISSING ]]; then part "${id}" oracle BLOCKED "harness" "oracle result not recorded"; ov=BLOCKED; fi
+ 	if [[ ${cv} == MISSING ]]; then part "${id}" negativeControl BLOCKED "harness" "negative control result not recorded"; cv=BLOCKED; fi
+ 
+-	# PASS only when both parts are PASS. INCONCLUSIVE (LC-7: the leader
+-	# kill missed the purge window on every attempt) is never PASS.
+-	if [[ ${ov} == FAIL || ${cv} == FAIL ]]; then
+-		verdict=FAIL
+-	elif [[ ${ov} == BLOCKED || ${cv} == BLOCKED ]]; then
+-		verdict=BLOCKED
+-	elif [[ ${ov} == INCONCLUSIVE || ${cv} == INCONCLUSIVE ]]; then
+-		verdict=INCONCLUSIVE
+-	elif [[ ${ov} == PASS && ${cv} == PASS ]]; then
+-		verdict=PASS
+-	elif [[ ${ov} == PASS ]]; then
+-		# Spec "Control misbehaves": an oracle pass with a control that did
+-		# not produce its expected result (not run, or an unknown value) fails.
+-		verdict=FAIL
+-	else
+-		verdict=NOT_EXERCISED
+-	fi
++	verdict=$(combine_verdict "${ov}" "${cv}")
+ 
+ 	jq -n --arg id "${id}" --arg name "${name}" --arg v "${verdict}" --arg started "${started}" \
+ 		--arg finished "$(now)" --arg reason "${reason}" \
+diff --git a/controlplane/hack/e2e/lib/redact_test.sh b/controlplane/hack/e2e/lib/redact_test.sh
+index 244c1ceb..808c2bdf 100755
+--- a/controlplane/hack/e2e/lib/redact_test.sh
++++ b/controlplane/hack/e2e/lib/redact_test.sh
+@@ -13,6 +13,8 @@ set -uo pipefail
+ LIB_DIR=$(cd "$(dirname "$0")" && pwd)
+ # shellcheck source=common.sh
+ . "${LIB_DIR}/common.sh"
++# shellcheck source=security.sh
++. "${LIB_DIR}/security.sh"
+ 
+ TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/e2e-lib-test.XXXXXX")
+ trap 'rm -rf "${TEST_ROOT}"' EXIT
+@@ -176,5 +178,24 @@ expect_eq "failed restore recorded" "${RESTORE_FAILED}" true
+ observe T-2 "note" "saw ${secret}"
+ expect_absent "observe redacts" "$(cat "${RUN_DIR}/scenarios/T-2.observations.jsonl")" "${secret}"
+ 
++# --- combine_verdict: spec "Control misbehaves" -----------------------------
++for c in PASS:PASS:PASS PASS:FAIL:FAIL PASS:BLOCKED:FAIL PASS:INCONCLUSIVE:FAIL \
++	PASS::FAIL PASS:bogus:FAIL FAIL:PASS:FAIL BLOCKED:FAIL:FAIL BLOCKED:PASS:BLOCKED \
++	INCONCLUSIVE:PASS:INCONCLUSIVE INCONCLUSIVE:BLOCKED:BLOCKED NOT_EXERCISED:NOT_EXERCISED:NOT_EXERCISED; do
++	IFS=: read -r o n want <<<"${c}"
++	expect_eq "combine_verdict ${o}/${n}" "$(combine_verdict "${o}" "${n}")" "${want}"
++done
++
++# --- restarts_stable compares restart snapshots per pod ---------------------
++rs() { if restarts_stable "$1" "$2"; then echo yes; else echo no; fi; }
++expect_eq "restarts unchanged" "$(rs "a=0,b=1" "a=0,b=1")" yes
++expect_eq "old pod gone after rollout" "$(rs "a=0,old=0" "a=0")" yes
++expect_eq "new pod with no restarts" "$(rs "a=0" "a=0,new=0")" yes
++expect_eq "restart counted" "$(rs "a=0,b=1" "a=0,b=2")" no
++expect_eq "terminating pod restarted" "$(rs "old=0,a=0" "a=0,old=1")" no
++expect_eq "new pod already restarted" "$(rs "a=0" "a=0,new=1")" no
++expect_eq "OOMKilled after" "$(rs "a=0" "a=0:OOMKilled")" no
++expect_eq "prefix names not confused" "$(rs "ab=3" "a=0,ab=3")" yes
++
+ printf 'redact_test: %d passed, %d failed\n' "${PASSED}" "${FAILED}"
+ ((FAILED == 0))
+diff --git a/controlplane/hack/e2e/lib/security.sh b/controlplane/hack/e2e/lib/security.sh
+index f3977b84..8feda896 100644
+--- a/controlplane/hack/e2e/lib/security.sh
++++ b/controlplane/hack/e2e/lib/security.sh
+@@ -840,13 +840,35 @@ flood_running() {
+ 	return 1
+ }
+ 
+-# operator_restarts: "pod=restarts,..." for the operator pods, plus any
+-# OOMKilled last state. Pods already terminating are left out: after a
+-# rollout the old ReplicaSet's pod can still be listed, and its later
+-# disappearance is not a restart.
++# operator_restarts: "pod=restarts,..." for every operator pod, terminating
++# ones included, plus ":OOMKilled" when a container's last state was an
++# OOM kill. Compare two snapshots with restarts_stable.
+ operator_restarts() {
+ 	k -n controlplane-system get pods -l app.kubernetes.io/name=controlplane-operator -o json 2>/dev/null |
+-		jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
++		jq -r '[.items[] | "\(.metadata.name)=\([.status.containerStatuses[]?.restartCount] | add // 0)\(if any(.status.containerStatuses[]?; .lastState.terminated.reason == "OOMKilled") then ":OOMKilled" else "" end)"] | sort | join(",")'
++}
++
++# restarts_stable BEFORE AFTER: true when no operator container restarted
++# between two operator_restarts snapshots. AFTER must hold no OOMKilled, every
++# pod in both must keep its count, and a pod new in AFTER must have 0. A pod
++# only in BEFORE (an old ReplicaSet's pod gone after a rollout) is not a
++# restart.
++restarts_stable() {
++	local before=",$1," entry name count prev
++	[[ $2 == *OOMKilled* ]] && return 1
++	for entry in ${2//,/ }; do
++		name=${entry%%=*}
++		count=${entry#*=}
++		if [[ ${before} == *",${name}="* ]]; then
++			prev=${before#*",${name}="}
++			prev=${prev%%,*}
++			prev=${prev%%:*}
++			[[ ${count} == "${prev}" ]] || return 1
++		else
++			[[ ${count} == 0 ]] || return 1
++		fi
++	done
++	return 0
+ }
+ 
+ # operator_rss_max: the largest process_resident_memory_bytes of any
+@@ -930,7 +952,7 @@ sec6() {
+ 	local p1_ov='?' p1_rl='?'
+ 	[[ ${d} == unknown ]] || read -r p1_ov p1_rl <<<"${d}"
+ 	((limit_b > 0 && samples > 0 && max > 0 && max < limit_b)) || ok=false
+-	[[ ${r0} == "${r1}" && ${r1} != *OOMKilled* ]] || ok=false
++	restarts_stable "${r0}" "${r1}" || ok=false
+ 	[[ ${p1_rl} =~ ^[0-9]+$ ]] && ((p1_rl > 0)) || ok=false
+ 	[[ ${fresh} == yes && ${ping_ok} == yes && ${ping_during} == yes ]] || ok=false
+ 	obs="${obs}derpflood-1 summary: $(tail -n 1 "${RUN_DIR}/logs/derpflood-1.log" | head -c 300); operator RSS max ${max} bytes over ${samples} samples (limit ${limit} = ${limit_b}); restarts before [${r0}] after [${r1}]; phase 1 added overloaded ${p1_ov}, rate_limited ${p1_rl} (rate_limited must rise); alpha-sec6 -> alpha-c2 DERP ping ok: ${ping_ok}, while the flood ran: ${ping_during}: ${ping_out}; "
+@@ -965,7 +987,7 @@ sec6() {
+ 				[[ ${d} == unknown ]] || read -r p2_ov p2_rl <<<"${d}"
+ 				r2b=$(operator_restarts)
+ 				[[ ${p2_ov} =~ ^[0-9]+$ ]] && ((p2_ov > 0)) || ok=false
+-				[[ ${r2a} == "${r2b}" && ${r2b} != *OOMKilled* ]] || ok=false
++				restarts_stable "${r2a}" "${r2b}" || ok=false
+ 				obs="${obs}phase 2 (--verify-per-source-rate=1000, --verify-per-source-burst=1000, --verify-global-inflight=1; one pod, 2 waves): added overloaded ${p2_ov} (must rise), rate_limited ${p2_rl}; restarts [${r2a}] -> [${r2b}]; "
+ 			else
+ 				ok=false

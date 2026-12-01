@@ -1,0 +1,4 @@
+[judge] WARN: canonical judge/producer identity is incomplete; independence is degraded
+[MODEL_ROUTING] phase=adv-review-judge class=frontier model=MiniMax-M3 producer=claude-opus-5-5
+[judge] ERROR: judge output is not shape-valid findings JSON
+[judge] ERROR: unusable judge output

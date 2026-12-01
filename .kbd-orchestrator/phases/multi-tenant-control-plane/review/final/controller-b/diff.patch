@@ -1,0 +1,931 @@
+diff --git a/controlplane/internal/controller/database.go b/controlplane/internal/controller/database.go
+new file mode 100644
+index 00000000..467c41f2
+--- /dev/null
++++ b/controlplane/internal/controller/database.go
+@@ -0,0 +1,301 @@
++package controller
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strconv"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/equality"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/naming"
++	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
++)
++
++// DatabaseSecretName is the per-tenant Secret, in tenant-<name>, holding
++// the tenant's Postgres connection settings and password.
++const DatabaseSecretName = "headscale-db" //nolint:gosec // G101: a Secret name, not a credential.
++
++// Keys of the headscale-db Secret. They are exactly the environment
++// variables headscale's viper configuration reads for database.type and
++// database.postgres.{host,port,name,user,pass,ssl} (prefix HEADSCALE_,
++// "." replaced by "_"; see hscontrol/types/config.go, not imported here).
++// The tenant Deployment (provision-tenant-headscale-instance) can therefore
++// consume the Secret with envFrom, and the password never enters the
++// rendered config file.
++//
++//nolint:gosec // G101: environment variable names, not credentials.
++const (
++	DatabaseKeyType = "HEADSCALE_DATABASE_TYPE"
++	DatabaseKeyHost = "HEADSCALE_DATABASE_POSTGRES_HOST"
++	DatabaseKeyPort = "HEADSCALE_DATABASE_POSTGRES_PORT"
++	DatabaseKeyName = "HEADSCALE_DATABASE_POSTGRES_NAME"
++	DatabaseKeyUser = "HEADSCALE_DATABASE_POSTGRES_USER"
++	DatabaseKeyPass = "HEADSCALE_DATABASE_POSTGRES_PASS"
++	// DatabaseKeySSL carries the admin Secret's sslmode. headscale maps
++	// "true"/"false" specially and passes any other value through as
++	// sslmode, so libpq values such as "disable" or "require" work as is.
++	DatabaseKeySSL = "HEADSCALE_DATABASE_POSTGRES_SSL"
++)
++
++// databaseTypePostgres is headscale's database.type value for Postgres.
++const databaseTypePostgres = "postgres"
++
++// adminSecretRequeue is how often a Tenant waiting for the admin Secret is
++// retried. The admin Secret is not watched (watching Secrets would need
++// cluster-wide list/watch), so this poll is what picks it up.
++const adminSecretRequeue = 30 * time.Second
++
++// DatabaseProvisioner ensures one tenant's role and database. It must never
++// include the password in its errors. ownerUID is the Tenant UID the
++// database is bound to (security review 6.4, M4).
++type DatabaseProvisioner interface {
++	Ensure(ctx context.Context, name, password, ownerUID string) error
++}
++
++// ProvisionerFactory builds a DatabaseProvisioner for an admin server and a
++// per-tenant role connection limit. It is called on every reconcile, so
++// admin Secret changes apply without a restart.
++type ProvisionerFactory func(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner
++
++// NewPostgresProvisioner is the production ProvisionerFactory.
++func NewPostgresProvisioner(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner {
++	return pgprovision.New(admin, pgprovision.WithConnectionLimit(connectionLimit))
++}
++
++// dbConnectionLimit is the CONNECTION LIMIT of tenant roles; headscale's
++// pool is rendered one below it (security review 6.4, H3).
++func (r *TenantReconciler) dbConnectionLimit() int {
++	if r.TenantDBConnectionLimit == 0 {
++		return pgprovision.DefaultConnectionLimit
++	}
++
++	return r.TenantDBConnectionLimit
++}
++
++// refusedDatabaseErrors are provisioner errors only an operator action
++// resolves; they are reported as DatabaseRefused and not retried with
++// backoff.
++var refusedDatabaseErrors = []error{
++	pgprovision.ErrInvalidIdentifier,
++	pgprovision.ErrInvalidPassword,
++	pgprovision.ErrInvalidOwner,
++	pgprovision.ErrInvalidConnectionLimit,
++	pgprovision.ErrForeignDatabase,
++	pgprovision.ErrCapacity,
++}
++
++func isRefusedDatabaseError(err error) bool {
++	for _, target := range refusedDatabaseErrors {
++		if errors.Is(err, target) {
++			return true
++		}
++	}
++
++	return false
++}
++
++// ensureDatabase provisions role and database hs_<name> on the admin
++// server, then writes the headscale-db Secret into the tenant namespace.
++//
++// Password stability: a valid password already in headscale-db is reused
++// and re-asserted on the role, but only when the Secret carries this
++// Tenant's UID annotation (security review 6.4, N7: a Secret planted before
++// the operator wrote it must not choose the role password); otherwise a new
++// one is generated, set on the role, and only then written to the Secret.
++// If the Secret write fails the next reconcile generates and sets another
++// password, so the role and the Secret always converge.
++//
++// The database is bound to the Tenant UID: a database stamped with another
++// UID is refused (DatabaseRefused) without touching the role (M4).
++//
++// The password is never put in a condition message, an event or a log.
++func (r *TenantReconciler) ensureDatabase(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	ids := naming.Derive(tenant.Name)
++
++	admin, res := r.loadAdminConfig(ctx)
++	if !res.ok {
++		return res
++	}
++
++	existing, password, res := r.tenantDatabasePassword(ctx, ids.Namespace, string(tenant.UID))
++	if !res.ok {
++		return res
++	}
++
++	factory := r.NewProvisioner
++	if factory == nil {
++		factory = NewPostgresProvisioner
++	}
++
++	if admin.DBName != pgprovision.DefaultDBName {
++		logf.FromContext(ctx).V(1).Info("admin dbname is not the default maintenance database; "+
++			"PUBLIC CONNECT on postgres and template1 is left unchanged", "dbname", admin.DBName)
++	}
++
++	if err := factory(admin, r.dbConnectionLimit()).Ensure(ctx, ids.DatabaseName, password, string(tenant.UID)); err != nil {
++		if isRefusedDatabaseError(err) {
++			return stageResult{
++				reason:       tenancyv1alpha1.ReasonDatabaseRefused,
++				message:      err.Error(),
++				requeueAfter: permanentFailureRequeue,
++			}
++		}
++
++		return stageResult{
++			reason:  tenancyv1alpha1.ReasonDatabaseUnavailable,
++			message: fmt.Sprintf("provision database %s on %s: %v", ids.DatabaseName, admin.Address(), err),
++			err:     fmt.Errorf("provision database %s: %w", ids.DatabaseName, err),
++		}
++	}
++
++	desired := DatabaseSecret(ids.Namespace, tenant, admin, ids.DatabaseName, password)
++	if res := r.writeDatabaseSecret(ctx, existing, desired); !res.ok {
++		return res
++	}
++
++	logf.FromContext(ctx).V(1).Info("tenant database converged", "database", ids.DatabaseName, "server", admin.Address())
++
++	return succeeded(fmt.Sprintf("database %s on %s; credentials in Secret %s/%s",
++		ids.DatabaseName, admin.Address(), ids.Namespace, DatabaseSecretName))
++}
++
++// loadAdminConfig reads and parses the operator-supplied admin Secret. It
++// reads uncached: Secrets are deliberately not in the manager's cache.
++func (r *TenantReconciler) loadAdminConfig(ctx context.Context) (pgprovision.AdminConfig, stageResult) {
++	if r.AdminSecret.Name == "" {
++		return pgprovision.AdminConfig{}, stageResult{
++			reason:       tenancyv1alpha1.ReasonAdminSecretNotConfigured,
++			message:      "the operator has no Postgres admin Secret configured (--postgres-admin-secret)",
++			requeueAfter: permanentFailureRequeue,
++		}
++	}
++
++	ref := r.AdminSecret.String()
++	secret := &corev1.Secret{}
++
++	err := r.APIReader.Get(ctx, r.AdminSecret, secret)
++	switch {
++	case apierrors.IsNotFound(err):
++		return pgprovision.AdminConfig{}, stageResult{
++			reason:       tenancyv1alpha1.ReasonAdminSecretMissing,
++			message:      fmt.Sprintf("postgres admin Secret %s not found", ref),
++			requeueAfter: adminSecretRequeue,
++		}
++	case err != nil:
++		return pgprovision.AdminConfig{}, apiError("get postgres admin Secret "+ref, err)
++	}
++
++	admin, err := pgprovision.ParseAdminSecret(secret.Data)
++	if err != nil {
++		// The parse error names keys, never values.
++		return pgprovision.AdminConfig{}, stageResult{
++			reason:       tenancyv1alpha1.ReasonAdminSecretInvalid,
++			message:      fmt.Sprintf("postgres admin Secret %s: %v", ref, err),
++			requeueAfter: adminSecretRequeue,
++		}
++	}
++
++	return admin, succeeded("")
++}
++
++// tenantDatabasePassword returns the existing headscale-db Secret (nil if
++// absent) and the password to assert: the stored one when it is a valid
++// generated password in a Secret stamped with ownerUID, otherwise a fresh
++// one.
++func (r *TenantReconciler) tenantDatabasePassword(ctx context.Context, namespace, ownerUID string) (*corev1.Secret, string, stageResult) {
++	existing := &corev1.Secret{}
++
++	err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: DatabaseSecretName}, existing)
++	switch {
++	case apierrors.IsNotFound(err):
++		return nil, pgprovision.GeneratePassword(), succeeded("")
++	case err != nil:
++		return nil, "", apiError(fmt.Sprintf("get Secret %s/%s", namespace, DatabaseSecretName), err)
++	}
++
++	if existing.Annotations[tenancyv1alpha1.AnnotationTenantUID] != ownerUID {
++		logf.FromContext(ctx).Info("tenant database Secret is not stamped with this Tenant's UID; "+
++			"ignoring its password and generating a new one",
++			"namespace", namespace, "secret", DatabaseSecretName)
++
++		return existing, pgprovision.GeneratePassword(), succeeded("")
++	}
++
++	if stored := string(existing.Data[DatabaseKeyPass]); pgprovision.ValidatePassword(stored) == nil {
++		return existing, stored, succeeded("")
++	}
++
++	logf.FromContext(ctx).Info("tenant database Secret has no usable password; generating a new one",
++		"namespace", namespace, "secret", DatabaseSecretName)
++
++	return existing, pgprovision.GeneratePassword(), succeeded("")
++}
++
++// writeDatabaseSecret creates headscale-db or brings its data, labels and
++// annotations in line with desired, leaving other labels and annotations
++// untouched.
++func (r *TenantReconciler) writeDatabaseSecret(ctx context.Context, existing, desired *corev1.Secret) stageResult {
++	ref := desired.Namespace + "/" + desired.Name
++
++	if existing == nil {
++		if err := r.Create(ctx, desired); err != nil {
++			return apiError("create Secret "+ref, err)
++		}
++
++		logf.FromContext(ctx).Info("created tenant database Secret", "namespace", desired.Namespace, "secret", desired.Name)
++
++		return succeeded("")
++	}
++
++	if containsAll(existing.Labels, desired.Labels) && containsAll(existing.Annotations, desired.Annotations) &&
++		equality.Semantic.DeepEqual(existing.Data, desired.Data) {
++		return succeeded("")
++	}
++
++	updated := existing.DeepCopy()
++	updated.Data = desired.Data
++	updated.StringData = nil
++	updated.Labels = merged(existing.Labels, desired.Labels)
++	updated.Annotations = merged(existing.Annotations, desired.Annotations)
++
++	if err := r.Update(ctx, updated); err != nil {
++		return apiError("update Secret "+ref, err)
++	}
++
++	logf.FromContext(ctx).Info("updated tenant database Secret", "namespace", desired.Namespace, "secret", desired.Name)
++
++	return succeeded("")
++}
++
++// DatabaseSecret renders the headscale-db Secret for a tenant. Tenant
++// instances reach the same server address the operator uses. The Secret
++// carries the Tenant UID annotation that later reconciles require before
++// reusing its password.
++func DatabaseSecret(namespace string, tenant *tenancyv1alpha1.Tenant, admin pgprovision.AdminConfig, database, password string) *corev1.Secret {
++	return &corev1.Secret{
++		ObjectMeta: metav1.ObjectMeta{
++			Name:        DatabaseSecretName,
++			Namespace:   namespace,
++			Labels:      tenantLabels(tenant.Name),
++			Annotations: tenantUIDAnnotation(tenant),
++		},
++		Type: corev1.SecretTypeOpaque,
++		Data: map[string][]byte{
++			DatabaseKeyType: []byte(databaseTypePostgres),
++			DatabaseKeyHost: []byte(admin.Host),
++			DatabaseKeyPort: []byte(strconv.Itoa(admin.Port)),
++			DatabaseKeyName: []byte(database),
++			DatabaseKeyUser: []byte(database),
++			DatabaseKeyPass: []byte(password),
++			DatabaseKeySSL:  []byte(admin.SSLMode),
++		},
++	}
++}
+diff --git a/controlplane/internal/controller/networkpolicy.go b/controlplane/internal/controller/networkpolicy.go
+new file mode 100644
+index 00000000..730568b7
+--- /dev/null
++++ b/controlplane/internal/controller/networkpolicy.go
+@@ -0,0 +1,43 @@
++package controller
++
++import (
++	networkingv1 "k8s.io/api/networking/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++)
++
++// DefaultDenyPolicyName is the name of the default-deny NetworkPolicy placed
++// in every tenant namespace. Later changes add narrowly scoped allow
++// policies next to it; they never edit this one.
++const DefaultDenyPolicyName = "default-deny"
++
++// tenantLabels are the labels on every object the operator creates for a
++// tenant, including the tenant namespace.
++func tenantLabels(tenant string) map[string]string {
++	return map[string]string{
++		tenancyv1alpha1.LabelTenant:    tenant,
++		tenancyv1alpha1.LabelManagedBy: tenancyv1alpha1.ManagedByValue,
++	}
++}
++
++// DefaultDenyNetworkPolicy returns the policy that denies all ingress and
++// egress for every pod in the tenant namespace. The reference copy in
++// deploy/base/tenant-templates is checked against this function by
++// TestDefaultDenyTemplateMatchesReconciler.
++func DefaultDenyNetworkPolicy(namespace, tenant string) *networkingv1.NetworkPolicy {
++	return &networkingv1.NetworkPolicy{
++		ObjectMeta: metav1.ObjectMeta{
++			Name:      DefaultDenyPolicyName,
++			Namespace: namespace,
++			Labels:    tenantLabels(tenant),
++		},
++		Spec: networkingv1.NetworkPolicySpec{
++			PodSelector: metav1.LabelSelector{},
++			PolicyTypes: []networkingv1.PolicyType{
++				networkingv1.PolicyTypeIngress,
++				networkingv1.PolicyTypeEgress,
++			},
++		},
++	}
++}
+diff --git a/controlplane/internal/controller/route.go b/controlplane/internal/controller/route.go
+new file mode 100644
+index 00000000..fb417378
+--- /dev/null
++++ b/controlplane/internal/controller/route.go
+@@ -0,0 +1,198 @@
++package controller
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"k8s.io/apimachinery/pkg/api/equality"
++	"k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// HTTPRouteGroupKind identifies the Gateway API HTTPRoute (v1). cmd/operator
++// checks for it at start to decide whether to watch HTTPRoutes.
++var HTTPRouteGroupKind = schema.GroupKind{Group: gatewayv1.GroupName, Kind: "HTTPRoute"}
++
++// maxGatewayMessage bounds the Gateway controller's condition message
++// copied into the tenant's RouteReady message.
++const maxGatewayMessage = 256
++
++// gatewayRef is the shared Gateway listener; a zero RouteGateway means
++// workload.DefaultGatewayRef().
++func (r *TenantReconciler) gatewayRef() workload.GatewayRef {
++	if r.RouteGateway.IsZero() {
++		return workload.DefaultGatewayRef()
++	}
++
++	return r.RouteGateway
++}
++
++// isMissingAPI reports errors meaning the Gateway API is not served: the
++// CRD is not installed (no REST mapping), or, for a client built without
++// the Gateway API types, the kind is not registered in its scheme.
++// runtime.IsNotRegisteredError does not look through wrapping, so the chain
++// is walked here.
++func isMissingAPI(err error) bool {
++	for e := err; e != nil; e = errors.Unwrap(e) {
++		if meta.IsNoMatchError(e) || runtime.IsNotRegisteredError(e) {
++			return true
++		}
++	}
++
++	return false
++}
++
++// RBAC for the route stage: HTTPRoutes are watched cluster-wide (read only)
++// to restore drift and to notice the Gateway's acceptance. Writing the
++// tenant HTTPRoute is granted only inside tenant namespaces, by ClusterRole
++// controlplane-tenant-workload (internal/tenantrbac; security review 6.4,
++// B1).
++//
++// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch
++
++// ensureRoute converges HTTPRoute headscale in the tenant namespace: the
++// hostname <name>.<base-domain>, attached to the shared Gateway listener,
++// forwarding to Service headscale on the http port. It succeeds once the
++// Gateway reports the route Accepted with ResolvedRefs.
++func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	gw := r.gatewayRef()
++	if err := gw.Validate(); err != nil {
++		return configInvalid(err)
++	}
++
++	ids := r.identifiers(tenant.Name)
++	desired := workload.HTTPRoute(tenant.Name, ids.Namespace, ids.Hostname, gw)
++	existing := &gatewayv1.HTTPRoute{}
++
++	err := r.upsert(ctx, desired, existing,
++		func() bool { return routeSpecInSync(&existing.Spec, &desired.Spec) },
++		func() { existing.Spec = desired.Spec })
++
++	switch {
++	case isMissingAPI(err):
++		return stageResult{
++			reason: tenancyv1alpha1.ReasonGatewayAPIUnavailable,
++			message: fmt.Sprintf("the Gateway API (%s, %s) is not installed; install it with Envoy Gateway",
++				HTTPRouteGroupKind, gatewayv1.GroupVersion),
++			requeueAfter: permanentFailureRequeue,
++		}
++	case err != nil:
++		return apiError("apply HTTPRoute "+workload.RouteName+" in "+ids.Namespace, err)
++	}
++
++	// upsert leaves existing empty when it created desired: a new route has
++	// no status yet.
++	route := existing
++	if route.Name == "" {
++		route = desired
++	}
++
++	return r.routeAcceptance(route, gw, ids.Hostname)
++}
++
++// routeAcceptance turns the Gateway controller's report on our parent
++// reference into the stage result.
++func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw workload.GatewayRef, hostname string) stageResult {
++	parent := findParentStatus(route.Status.Parents, gw)
++	if parent == nil {
++		return stageResult{
++			reason: tenancyv1alpha1.ReasonRouteProgressing,
++			message: fmt.Sprintf("HTTPRoute %s/%s for %s is waiting for Gateway %s to report on it",
++				route.Namespace, route.Name, hostname, gw),
++			requeueAfter: instanceProgressRequeue,
++		}
++	}
++
++	for _, condType := range []gatewayv1.RouteConditionType{gatewayv1.RouteConditionAccepted, gatewayv1.RouteConditionResolvedRefs} {
++		cond := meta.FindStatusCondition(parent.Conditions, string(condType))
++
++		switch {
++		case cond == nil:
++			return stageResult{
++				reason: tenancyv1alpha1.ReasonRouteProgressing,
++				message: fmt.Sprintf("HTTPRoute %s/%s: Gateway %s has not reported %s yet",
++					route.Namespace, route.Name, gw, condType),
++				requeueAfter: instanceProgressRequeue,
++			}
++		case cond.Status != metav1.ConditionTrue:
++			return stageResult{
++				reason: tenancyv1alpha1.ReasonRouteNotAccepted,
++				message: fmt.Sprintf("HTTPRoute %s/%s: Gateway %s reports %s=%s (%s): %s",
++					route.Namespace, route.Name, gw, condType, cond.Status, cond.Reason, truncate(cond.Message, maxGatewayMessage)),
++				requeueAfter: permanentFailureRequeue,
++			}
++		}
++	}
++
++	msg := fmt.Sprintf("https://%s routed by Gateway %s to Service %s/%s", hostname, gw, route.Namespace, workload.ServiceName)
++	if !r.WatchRoutes {
++		msg += "; HTTPRoutes are not watched (Gateway API was missing at operator start), restart the operator to restore route drift promptly"
++	}
++
++	return succeeded(msg)
++}
++
++// findParentStatus returns the status the Gateway controller wrote for our
++// parent reference, matching namespace, name and listener.
++func findParentStatus(parents []gatewayv1.RouteParentStatus, gw workload.GatewayRef) *gatewayv1.RouteParentStatus {
++	for i := range parents {
++		ref := parents[i].ParentRef
++
++		if string(ref.Name) != gw.Name {
++			continue
++		}
++
++		if ref.Namespace == nil || string(*ref.Namespace) != gw.Namespace {
++			continue
++		}
++
++		if ref.SectionName != nil && string(*ref.SectionName) != gw.Listener {
++			continue
++		}
++
++		return &parents[i]
++	}
++
++	return nil
++}
++
++// routeSpecInSync compares only the fields the operator owns: parent
++// references, hostnames and the rules' matches, filters and backends.
++// Fields the API server or a newer Gateway API version may add or default
++// (timeouts, retry, session persistence, useDefaultGateways) do not count
++// as drift, so a converged route is never rewritten in a loop.
++func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
++	if !equality.Semantic.DeepEqual(have.ParentRefs, want.ParentRefs) ||
++		!equality.Semantic.DeepEqual(have.Hostnames, want.Hostnames) ||
++		len(have.Rules) != len(want.Rules) {
++		return false
++	}
++
++	for i := range want.Rules {
++		h, w := have.Rules[i], want.Rules[i]
++
++		sameRule := equality.Semantic.DeepEqual(h.Matches, w.Matches) &&
++			equality.Semantic.DeepEqual(h.Filters, w.Filters) &&
++			equality.Semantic.DeepEqual(h.BackendRefs, w.BackendRefs)
++		if !sameRule {
++			return false
++		}
++	}
++
++	return true
++}
++
++func truncate(s string, n int) string {
++	if len(s) <= n {
++		return s
++	}
++
++	return s[:n] + "…"
++}
+diff --git a/controlplane/internal/controller/tenant_controller.go b/controlplane/internal/controller/tenant_controller.go
+new file mode 100644
+index 00000000..1911047e
+--- /dev/null
++++ b/controlplane/internal/controller/tenant_controller.go
+@@ -0,0 +1,365 @@
++// Package controller holds the Tenant reconciler.
++package controller
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"time"
++
++	appsv1 "k8s.io/api/apps/v1"
++	corev1 "k8s.io/api/core/v1"
++	networkingv1 "k8s.io/api/networking/v1"
++	"k8s.io/apimachinery/pkg/api/equality"
++	"k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/controller"
++	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
++	"sigs.k8s.io/controller-runtime/pkg/handler"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++	"sigs.k8s.io/controller-runtime/pkg/reconcile"
++	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/ipam"
++	"github.com/juanfont/headscale/controlplane/internal/naming"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// Requeue intervals for conditions that only an operator action resolves.
++const (
++	permanentFailureRequeue = 5 * time.Minute
++	namespaceBusyRequeue    = 10 * time.Second
++)
++
++// ReconcileTimeout bounds the provisioning stages of one reconcile
++// (security review 6.4, N1): a hanging tenant instance or Postgres cannot
++// pin one of the few reconcile workers. Status is still written afterwards.
++const ReconcileTimeout = 2 * time.Minute
++
++// statusWriteTimeout bounds the status patch after the stages.
++const statusWriteTimeout = 10 * time.Second
++
++const deletionNotSupportedMessage = "Tenant deletion is not supported in this release; " +
++	"the tenant namespace, database, instance and Secrets are left in place"
++
++// TenantReconciler provisions the per-tenant resources this release
++// defines: the tenant namespace with its default-deny NetworkPolicy, the
++// tenant's address prefixes, its Postgres role, database and headscale-db
++// credential Secret, its headscale instance (workload, admin API key,
++// tenant user and pre-auth key) and its HTTPRoute on the shared Gateway. It records the derived identifiers and
++// Secret names (never values) in status.
++//
++// The reconciler never sets owner references on tenant resources: the
++// Tenant is held by a finalizer and deletion is unsupported, and an owner
++// reference would let garbage collection destroy tenant data if the
++// finalizer were removed by hand.
++type TenantReconciler struct {
++	client.Client
++	// APIReader reads uncached. It is used where a stale or label-filtered
++	// cache would give a wrong answer: namespaces and NetworkPolicies the
++	// operator may not have created.
++	APIReader client.Reader
++	// Allocator hands out tenant prefixes.
++	Allocator *ipam.Allocator
++	// AdminSecret names the operator-supplied Secret holding the Postgres
++	// admin connection settings (decision 3a). Credentials are only ever
++	// read from it, never from flags, manifests or the Tenant.
++	AdminSecret types.NamespacedName
++	// NewProvisioner builds the database provisioner from the admin
++	// settings; nil means NewPostgresProvisioner. Tests substitute a fake.
++	NewProvisioner ProvisionerFactory
++	// MaxConcurrentReconciles bounds parallel reconciles. Allocation is safe
++	// under concurrency because the ledger uses optimistic concurrency.
++	MaxConcurrentReconciles int
++
++	// Instance holds the tenant instance settings (image, base domain,
++	// network peers, DERP region, key lifetimes).
++	Instance InstanceConfig
++	// Executor runs `headscale apikeys create` in tenant pods (decision 1a).
++	Executor PodExecutor
++	// RouteGateway is the shared Gateway listener tenant HTTPRoutes attach
++	// to; zero means workload.DefaultGatewayRef().
++	RouteGateway workload.GatewayRef
++	// WatchRoutes registers a watch on HTTPRoutes. cmd/operator sets it when
++	// the Gateway API CRDs are installed at start; without them the watch
++	// would stop the manager from starting, and RouteReady reports
++	// GatewayAPIUnavailable instead.
++	WatchRoutes bool
++	// InstanceURL maps a tenant namespace to its /api/v1 base URL; nil means
++	// http://headscale.<namespace>.svc:8080. Tests point it at a fake.
++	InstanceURL func(namespace string) string
++	// HTTPClient calls tenant instances; nil means
++	// headscaleapi.NewHTTPClient(). Either way responses are capped and
++	// redirects refused.
++	HTTPClient *http.Client
++	// Clock returns the current time; nil means time.Now.
++	Clock func() time.Time
++
++	// OperatorServiceAccount is the subject of the per-tenant RoleBinding
++	// (ensureTenantRBAC); zero fields default to
++	// controlplane-system/controlplane-operator.
++	OperatorServiceAccount types.NamespacedName
++	// TenantDBConnectionLimit is the CONNECTION LIMIT of tenant Postgres
++	// roles; headscale's pool is rendered one below it. 0 means
++	// pgprovision.DefaultConnectionLimit.
++	TenantDBConnectionLimit int
++	// ExecTimeout bounds `headscale apikeys create`; 0 means
++	// DefaultExecTimeout.
++	ExecTimeout time.Duration
++}
++
++// stageResult is the outcome of one provisioning stage.
++type stageResult struct {
++	ok      bool
++	reason  string
++	message string
++	// requeueAfter asks for a later retry of a condition that is not an
++	// error (for example pool exhaustion).
++	requeueAfter time.Duration
++	// err is a transient error; it is returned to controller-runtime so the
++	// request is retried with backoff.
++	err error
++}
++
++func succeeded(message string) stageResult {
++	return stageResult{ok: true, reason: tenancyv1alpha1.ReasonSucceeded, message: message}
++}
++
++// stage is one provisioning step that owns one condition type. Later
++// changes (database, instance, route) append stages; Ready is True only
++// when every stage succeeded.
++type stage struct {
++	condition string
++	run       func(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult
++}
++
++func (r *TenantReconciler) stages() []stage {
++	return []stage{
++		{condition: tenancyv1alpha1.ConditionNamespaceReady, run: r.ensureNamespace},
++		{condition: tenancyv1alpha1.ConditionAddressesAllocated, run: r.ensureAddresses},
++		{condition: tenancyv1alpha1.ConditionDatabaseReady, run: r.ensureDatabase},
++		{condition: tenancyv1alpha1.ConditionInstanceReady, run: r.ensureInstance},
++		{condition: tenancyv1alpha1.ConditionRouteReady, run: r.ensureRoute},
++		{condition: tenancyv1alpha1.ConditionAdminKeyReady, run: r.ensureAdminKey},
++		{condition: tenancyv1alpha1.ConditionPreAuthKeyReady, run: r.ensurePreAuthKey},
++	}
++}
++
++// RBAC for the Tenant reconciler (security review 6.4, B1).
++//
++// This ClusterRole (controlplane-operator, bound cluster-wide) holds no
++// write access to any namespaced workload object, Secret or pods/exec. It
++// can:
++//   - manage Tenants;
++//   - read, create and patch namespaces (patching is fenced by admission
++//     policy tenant-namespace-identity: only tenant-<name> namespaces can
++//     carry a tenant label or tenant-uid annotation, and only the operator
++//     can set or change them);
++//   - read (get/list/watch) NetworkPolicies, Deployments and HTTPRoutes,
++//     which it watches across namespaces;
++//   - create RoleBindings, and read/update only RoleBindings named
++//     controlplane-operator, binding only ClusterRole
++//     controlplane-tenant-workload (bind with resourceNames); admission
++//     policy controlplane-operator-rolebinding-scope further pins every
++//     binding it writes to a tenant namespace, that ClusterRole and its own
++//     ServiceAccount.
++//
++// Everything it writes inside a tenant namespace (Secrets, ConfigMap, PVC,
++// Service, Deployment, NetworkPolicies, HTTPRoute, pods/exec for decision
++// 1a's `headscale apikeys create`) comes from ClusterRole
++// controlplane-tenant-workload (markers in internal/tenantrbac), which
++// ensureTenantRBAC binds inside each tenant-<name> namespace it creates.
++// pods/exec is therefore possible only in tenant namespaces, against the
++// pod selected by the tenant's labels.
++//
++// In its own namespace (Role, controlplane-system) it reads only Secret
++// postgres-admin and reads/updates only ConfigMap tenant-address-ledger.
++// Renaming --postgres-admin-secret or --ledger-configmap, or installing
++// into another namespace, needs a matching RBAC overlay.
++//
++// +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants,verbs=get;list;watch;update;patch
++// +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/status,verbs=get;update;patch
++// +kubebuilder:rbac:groups=tenancy.know-me.tools,resources=tenants/finalizers,verbs=update
++// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
++// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch
++// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
++// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=create
++// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;update;patch,resourceNames=controlplane-operator
++// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=controlplane-tenant-workload
++// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=secrets,verbs=get,resourceNames=postgres-admin
++// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=create
++// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=configmaps,verbs=get;update,resourceNames=tenant-address-ledger
++// +kubebuilder:rbac:groups=coordination.k8s.io,namespace=controlplane-system,resources=leases,verbs=get;create;update
++// +kubebuilder:rbac:groups="",namespace=controlplane-system,resources=events,verbs=create;patch
++
++// Reconcile converges one Tenant.
++func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
++	tenant := &tenancyv1alpha1.Tenant{}
++	if err := r.Get(ctx, req.NamespacedName, tenant); err != nil {
++		return ctrl.Result{}, client.IgnoreNotFound(err)
++	}
++
++	if !tenant.DeletionTimestamp.IsZero() {
++		return r.reconcileDelete(ctx, tenant)
++	}
++
++	// The finalizer goes on before any side effect, so a Tenant can never
++	// own resources without being held.
++	if controllerutil.AddFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
++		if err := r.Update(ctx, tenant); err != nil {
++			return ctrl.Result{}, fmt.Errorf("add deletion guard finalizer: %w", err)
++		}
++	}
++
++	before := tenant.DeepCopy()
++	tenant.Status.ObservedGeneration = tenant.Generation
++
++	if err := naming.Validate(tenant.Name); err != nil {
++		// Admission (CEL) normally rejects these names; refuse to act if
++		// one slipped through rather than create resources for it.
++		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonInvalidName, err.Error())
++
++		return ctrl.Result{}, r.patchStatus(ctx, before, tenant)
++	}
++
++	ids := r.identifiers(tenant.Name)
++	tenant.Status.Namespace = ids.Namespace
++	tenant.Status.DatabaseName = ids.DatabaseName
++	tenant.Status.Hostname = ids.Hostname
++	tenant.Status.MagicDNSBaseDomain = ids.MagicDNSBaseDomain
++
++	stageCtx, cancel := context.WithTimeout(ctx, ReconcileTimeout)
++	result, stageErr := r.runStages(stageCtx, tenant)
++
++	cancel()
++
++	// The status write gets its own bound: the stage deadline may have
++	// expired, and the conditions must still be recorded.
++	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
++	defer cancelStatus()
++
++	if err := r.patchStatus(statusCtx, before, tenant); err != nil {
++		return ctrl.Result{}, err
++	}
++
++	return result, stageErr
++}
++
++// runStages runs every stage in order. After the first failing stage the
++// remaining stages are reported as Pending, and Ready is False naming the
++// failed stage.
++func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
++	var (
++		failed *stage
++		res    stageResult
++	)
++
++	for _, s := range r.stages() {
++		if failed != nil {
++			r.setCondition(tenant, s.condition, metav1.ConditionUnknown, tenancyv1alpha1.ReasonPending,
++				"waiting for "+failed.condition)
++
++			continue
++		}
++
++		res = s.run(ctx, tenant)
++		if res.ok {
++			r.setCondition(tenant, s.condition, metav1.ConditionTrue, res.reason, res.message)
++
++			continue
++		}
++
++		r.setCondition(tenant, s.condition, metav1.ConditionFalse, res.reason, res.message)
++		failed = &s
++	}
++
++	if failed == nil {
++		r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionTrue, tenancyv1alpha1.ReasonSucceeded,
++			"all provisioning stages succeeded")
++
++		return ctrl.Result{}, nil
++	}
++
++	r.setCondition(tenant, tenancyv1alpha1.ConditionReady, metav1.ConditionFalse, tenancyv1alpha1.ReasonStageFailed,
++		fmt.Sprintf("%s is False (%s): %s", failed.condition, res.reason, res.message))
++
++	if res.err != nil {
++		return ctrl.Result{}, res.err
++	}
++
++	return ctrl.Result{RequeueAfter: res.requeueAfter}, nil
++}
++
++// reconcileDelete keeps the Tenant and all its resources and reports that
++// deletion is unsupported. The finalizer is never removed by the operator.
++func (r *TenantReconciler) reconcileDelete(ctx context.Context, tenant *tenancyv1alpha1.Tenant) (ctrl.Result, error) {
++	if !controllerutil.ContainsFinalizer(tenant, tenancyv1alpha1.DeletionGuardFinalizer) {
++		return ctrl.Result{}, nil
++	}
++
++	before := tenant.DeepCopy()
++	r.setCondition(tenant, tenancyv1alpha1.ConditionDeleting, metav1.ConditionFalse,
++		tenancyv1alpha1.ReasonDeletionNotSupported, deletionNotSupportedMessage)
++
++	logf.FromContext(ctx).Info("deletion requested but not supported; tenant resources left in place")
++
++	return ctrl.Result{}, r.patchStatus(ctx, before, tenant)
++}
++
++func (r *TenantReconciler) setCondition(tenant *tenancyv1alpha1.Tenant, condType string, status metav1.ConditionStatus, reason, message string) {
++	meta.SetStatusCondition(&tenant.Status.Conditions, metav1.Condition{
++		Type:               condType,
++		Status:             status,
++		Reason:             reason,
++		Message:            message,
++		ObservedGeneration: tenant.Generation,
++	})
++}
++
++// patchStatus writes status with a merge patch, skipping no-op writes so a
++// converged Tenant does not trigger an endless reconcile loop.
++func (r *TenantReconciler) patchStatus(ctx context.Context, before, after *tenancyv1alpha1.Tenant) error {
++	if equality.Semantic.DeepEqual(before.Status, after.Status) {
++		return nil
++	}
++
++	if err := r.Status().Patch(ctx, after, client.MergeFrom(before)); err != nil {
++		return fmt.Errorf("patch tenant status: %w", err)
++	}
++
++	return nil
++}
++
++// SetupWithManager registers the reconciler. Namespaces, NetworkPolicies,
++// Deployments and (when WatchRoutes) HTTPRoutes are mapped back to their
++// Tenant through the tenant label, because the operator deliberately sets
++// no owner references.
++func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
++	b := ctrl.NewControllerManagedBy(mgr).
++		For(&tenancyv1alpha1.Tenant{}).
++		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
++		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(tenantForObject)).
++		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(tenantForObject))
++
++	if r.WatchRoutes {
++		b = b.Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(tenantForObject))
++	}
++
++	return b.
++		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
++		Named("tenant").
++		Complete(r)
++}
++
++func tenantForObject(_ context.Context, obj client.Object) []reconcile.Request {
++	name, ok := obj.GetLabels()[tenancyv1alpha1.LabelTenant]
++	if !ok || name == "" {
++		return nil
++	}
++
++	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name}}}
++}

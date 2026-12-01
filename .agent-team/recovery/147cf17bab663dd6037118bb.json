@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "file": ".codex/agents/spec_architect.toml",
+      "before": null,
+      "afterSha256": "32a4d3fcc99ec3ef7e5481ceeac75bbc4752ce722325feb12487b00c0f635a4a"
+    },
+    {
+      "file": ".codex/agents/controlplane_engineer.toml",
+      "before": null,
+      "afterSha256": "2d7b88a30a352c6cfe2f630631a45518a4ee15c50812a4c54a0e996abf29cd58"
+    },
+    {
+      "file": ".codex/agents/core_engineer.toml",
+      "before": null,
+      "afterSha256": "041ccedfc183114f5fb1cdbe78163c349a6d492f9ad906ca0017667a0339f2c0"
+    },
+    {
+      "file": ".codex/agents/security_reviewer.toml",
+      "before": null,
+      "afterSha256": "8cd25801b3751941b47854b19ad882f49c54fed560a7505e78e56ccc5cc87c2d"
+    },
+    {
+      "file": ".codex/agents/docs_writer.toml",
+      "before": null,
+      "afterSha256": "2e4b4278f4ab7f827253a7f2b05ab1dd617a306af35b91c1c262296adb6f55e3"
+    },
+    {
+      "file": ".codex/agents/reviewer.toml",
+      "before": null,
+      "afterSha256": "cdf48d845b90b67eb8db5ec5634ae0aa62837a4f17d971259c453d3968e31d8f"
+    },
+    {
+      "file": ".agent-team/project-routing.json",
+      "before": "{\n  \"schemaVersion\": 1,\n  \"activeTeam\": \"headscale-mt\",\n  \"manifest\": \".agent-team/headscale-mt/team.json\",\n  \"target\": \"claude\",\n  \"nativeDefinitions\": [\n    \".claude/agents/spec-architect.md\",\n    \".claude/agents/controlplane-engineer.md\",\n    \".claude/agents/core-engineer.md\",\n    \".claude/agents/security-reviewer.md\",\n    \".claude/agents/docs-writer.md\",\n    \".claude/agents/reviewer.md\"\n  ],\n  \"instructionFiles\": [\n    \"AGENTS.md\",\n    \"CLAUDE.md\"\n  ],\n  \"delegation\": \"native-definitions\",\n  \"limitations\": [\n    \"Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.\",\n    \"When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.\",\n    \"Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API.\"\n  ]\n}\n",
+      "afterSha256": "70b903f77b308c9ca2786929472710f984a5e6b248b542ac9716f64eccb4d233"
+    }
+  ]
+}

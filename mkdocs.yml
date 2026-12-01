@@ -198,8 +198,10 @@ nav:
           - Reverse proxy: ref/integration/reverse-proxy.md
           - Web UI: ref/integration/web-ui.md
           - Tools: ref/integration/tools.md
+          - AI agent skills: ref/integration/agent-skills.md
   - Multi-tenancy:
       - multi-tenancy/index.md
+      - User manual: multi-tenancy/manual.md
       - Install: multi-tenancy/install.md
       - Tenants: multi-tenancy/tenants.md
       - Shared DERP: multi-tenancy/derp.md

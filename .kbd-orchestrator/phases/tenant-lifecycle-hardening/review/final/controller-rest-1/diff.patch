@@ -1,0 +1,1098 @@
+diff --git a/controlplane/internal/controller/adminkey.go b/controlplane/internal/controller/adminkey.go
+index bc260bcb..78ceedaf 100644
+--- a/controlplane/internal/controller/adminkey.go
++++ b/controlplane/internal/controller/adminkey.go
+@@ -43,8 +43,19 @@ const (
+ 	// retried on every reconcile until it succeeds (security review 6.4,
+ 	// M3).
+ 	AnnotationAdminKeyPendingExpire = "tenancy.know-me.tools/admin-key-pending-expire"
++	// AnnotationAdminKeyOrphaned lists, comma-separated, on the tenant
++	// namespace, identifiers of admin keys minted by a reconcile whose
++	// Secret write failed and whose immediate expiry also failed. The next
++	// reconcile expires them first (W-06). Identifiers are display
++	// prefixes, never key material.
++	AnnotationAdminKeyOrphaned = "tenancy.know-me.tools/admin-key-orphaned"
+ )
+ 
++// orphanCleanupTimeout bounds the expiry of a minted key whose Secret write
++// failed, and the namespace write recording it. It runs on a context
++// detached from the reconcile's, which may be the reason the write failed.
++const orphanCleanupTimeout = 10 * time.Second
++
+ // DefaultExecTimeout bounds `headscale apikeys create` (security review
+ // 6.4, N1): a hung exec stream cannot pin a reconcile worker.
+ const DefaultExecTimeout = 30 * time.Second
+@@ -130,7 +141,9 @@ func parseAPIKey(stdout []byte) (string, error) {
+ // A replaced key is expired on the instance once the new one verifies. Its
+ // identifier stays in annotation admin-key-pending-expire until expiry
+ // succeeds; until then AdminKeyReady is False (AdminKeyExpirePending) and
+-// expiry is retried.
++// expiry is retried. Identifiers recorded on the namespace by a reconcile
++// whose Secret write failed after a mint (adminkey_orphan.go) join the
++// pending expiries.
+ //
+ // The key is never logged, put in status, an event or an error.
+ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
+@@ -141,7 +154,12 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
+ 		return res
+ 	}
+ 
+-	pending := pendingKeyIDs(existing)
++	orphaned, res := r.orphanedKeyIDs(ctx, namespace)
++	if !res.ok {
++		return res
++	}
++
++	pending := unionIDs(pendingKeyIDs(existing), orphaned)
+ 
+ 	if stored != "" {
+ 		err := r.verifyAdminKey(ctx, namespace, stored)
+@@ -149,7 +167,7 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
+ 		case err == nil:
+ 			tenant.Status.AdminKeySecret = AdminKeySecretName
+ 
+-			return r.expireReplacedKeys(ctx, namespace, stored, pending, adminKeyVerifiedMessage(namespace))
++			return r.expireReplacedKeys(ctx, namespace, stored, pending, orphaned)
+ 		case !errors.Is(err, headscaleapi.ErrUnauthorized):
+ 			return instanceUnreachable(err)
+ 		}
+@@ -183,7 +201,9 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
+ 
+ 	desired := keySecret(namespace, tenant, AdminKeySecretName, map[string][]byte{AdminKeySecretKey: []byte(key)}, annotations)
+ 	if res := r.writeKeySecret(ctx, existing, desired); !res.ok {
+-		return res
++		// The key is valid on the instance but stored nowhere: it must not
++		// stay valid and untracked (W-06).
++		return r.discardMintedKey(ctx, namespace, key, res)
+ 	}
+ 
+ 	tenant.Status.AdminKeySecret = AdminKeySecretName
+@@ -202,7 +222,7 @@ func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1
+ 
+ 	// The mint is logged by mintAdminKey; the condition describes the
+ 	// resulting state so the next reconcile does not rewrite it.
+-	return r.expireReplacedKeys(ctx, namespace, key, pending, adminKeyVerifiedMessage(namespace))
++	return r.expireReplacedKeys(ctx, namespace, key, pending, orphaned)
+ }
+ 
+ // adminKeyVerifiedMessage is the AdminKeyReady message for a verified key.
+@@ -216,9 +236,28 @@ func pendingKeyIDs(secret *corev1.Secret) []string {
+ 		return nil
+ 	}
+ 
+-	var ids []string
++	return splitIDs(secret.Annotations[AnnotationAdminKeyPendingExpire])
++}
++
++// unionIDs returns a followed by the identifiers of b not already in a.
++func unionIDs(a, b []string) []string {
++	out := slices.Clone(a)
++
++	for _, id := range b {
++		if !slices.Contains(out, id) {
++			out = append(out, id)
++		}
++	}
++
++	return out
++}
+ 
+-	for id := range strings.SplitSeq(secret.Annotations[AnnotationAdminKeyPendingExpire], ",") {
++// splitIDs parses a comma-separated identifier list, dropping blanks and
++// duplicates.
++func splitIDs(value string) []string {
++	ids := []string{}
++
++	for id := range strings.SplitSeq(value, ",") {
+ 		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
+ 			ids = append(ids, id)
+ 		}
+@@ -228,9 +267,17 @@ func pendingKeyIDs(secret *corev1.Secret) []string {
+ }
+ 
+ // expireReplacedKeys expires every pending key identifier except the
+-// current key's, with the current key, then records what is still pending.
+-// A key the instance no longer knows counts as expired.
+-func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, currentKey string, pending []string, okMessage string) stageResult {
++// current key's, with the current key, then records what is still pending
++// on the Secret and drops the namespace's orphaned identifiers, which are
++// now either expired or tracked there. A key the instance no longer knows
++// counts as expired.
++//
++// The success message is the same whether or not keys were just expired,
++// so a successful replacement is not followed by a status rewrite on the
++// next reconcile (W-07); the expiry itself is logged.
++func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, currentKey string, pending, orphaned []string) stageResult {
++	okMessage := adminKeyVerifiedMessage(namespace)
++
+ 	if len(pending) == 0 {
+ 		return succeeded(okMessage)
+ 	}
+@@ -268,6 +315,10 @@ func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, cu
+ 		return res
+ 	}
+ 
++	if res := r.forgetOrphanedKeyIDs(ctx, namespace, orphaned); !res.ok {
++		return res
++	}
++
+ 	if len(remaining) > 0 {
+ 		err := errors.Join(errs...)
+ 
+@@ -279,7 +330,9 @@ func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, cu
+ 		}
+ 	}
+ 
+-	return succeeded(okMessage + "; replaced keys expired")
++	logf.FromContext(ctx).Info("replaced admin API keys expired", "namespace", namespace, "count", len(pending))
++
++	return succeeded(okMessage)
+ }
+ 
+ // recordPendingKeyIDs rewrites (or removes) annotation
+diff --git a/controlplane/internal/controller/adminkey_orphan.go b/controlplane/internal/controller/adminkey_orphan.go
+new file mode 100644
+index 00000000..0320b776
+--- /dev/null
++++ b/controlplane/internal/controller/adminkey_orphan.go
+@@ -0,0 +1,174 @@
++package controller
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"maps"
++	"slices"
++	"strings"
++
++	corev1 "k8s.io/api/core/v1"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/headscaleapi"
++)
++
++// Recovery of admin keys minted by a reconcile whose Secret write failed
++// (final review W-06). Such a key is valid on the instance but stored
++// nowhere, so no later reconcile would know to expire it:
++//
++//  1. it is expired at once, authenticated with itself;
++//  2. if that fails, its identifier (the display prefix, never the key) is
++//     recorded in annotation admin-key-orphaned on the tenant namespace;
++//  3. the next reconcile adds the recorded identifiers to the pending
++//     expiries, expires them with the then-current key (or tracks them on
++//     Secret headscale-admin like any replaced key) and only then removes
++//     them from the namespace.
++
++// orphanedKeyIDs reads annotation admin-key-orphaned from the tenant
++// namespace.
++func (r *TenantReconciler) orphanedKeyIDs(ctx context.Context, namespace string) ([]string, stageResult) {
++	ns := &corev1.Namespace{}
++
++	err := r.APIReader.Get(ctx, client.ObjectKey{Name: namespace}, ns)
++	switch {
++	case apierrors.IsNotFound(err):
++		return nil, succeeded("")
++	case err != nil:
++		return nil, apiError("get namespace "+namespace, err)
++	}
++
++	return splitIDs(ns.Annotations[AnnotationAdminKeyOrphaned]), succeeded("")
++}
++
++// discardMintedKey handles a key minted in this reconcile whose Secret
++// write failed (writeFailure). It returns writeFailure when the key was
++// expired or recorded for expiry, and a combined error when neither worked.
++// Neither the key nor anything derived from it beyond its identifier is
++// logged or returned.
++func (r *TenantReconciler) discardMintedKey(ctx context.Context, namespace, key string, writeFailure stageResult) stageResult {
++	log := logf.FromContext(ctx)
++	id := apiKeyID(key)
++
++	// The reconcile context may be what made the write fail; the cleanup
++	// gets its own bound.
++	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orphanCleanupTimeout)
++	defer cancel()
++
++	expireErr := r.expireOwnKey(cleanupCtx, namespace, key, id)
++	if expireErr == nil {
++		log.Info("expired the admin API key minted by this reconcile because its Secret write failed",
++			"namespace", namespace, "secret", AdminKeySecretName, "keyID", id)
++
++		return writeFailure
++	}
++
++	recordErr := r.recordOrphanedKeyID(cleanupCtx, namespace, id)
++	if recordErr == nil {
++		log.Info("could not expire the admin API key minted by this reconcile after its Secret write failed; "+
++			"recorded on the namespace for expiry by the next reconcile",
++			"namespace", namespace, "keyID", id, "expireError", expireErr.Error())
++
++		return writeFailure
++	}
++
++	err := errors.Join(writeFailure.err, expireErr, recordErr)
++
++	return stageResult{
++		reason: tenancyv1alpha1.ReasonAPIError,
++		message: fmt.Sprintf("Secret %s/%s write failed after minting admin API key %s; expiring the key failed (%v) "+
++			"and recording it on the namespace failed (%v); it stays valid until its expiration: %s",
++			namespace, AdminKeySecretName, id, expireErr, recordErr, writeFailure.message),
++		err: fmt.Errorf("discard minted admin key %s: %w", id, err),
++	}
++}
++
++// expireOwnKey expires key (identifier id) authenticated with itself. A key
++// the instance does not know counts as expired.
++func (r *TenantReconciler) expireOwnKey(ctx context.Context, namespace, key, id string) error {
++	if id == "" {
++		return errors.New("the minted key has no identifier")
++	}
++
++	api, err := r.apiClient(namespace, key)
++	if err != nil {
++		return err
++	}
++
++	err = api.ExpireAPIKey(ctx, id)
++	if err == nil || errors.Is(err, headscaleapi.ErrNotFound) {
++		return nil
++	}
++
++	return fmt.Errorf("expire admin API key %s: %w", id, err)
++}
++
++// recordOrphanedKeyID adds id to annotation admin-key-orphaned on the
++// tenant namespace with a merge patch, leaving every other label and
++// annotation (the tenant identity and Pod Security labels the namespace
++// admission policy checks) untouched.
++func (r *TenantReconciler) recordOrphanedKeyID(ctx context.Context, namespace, id string) error {
++	if id == "" {
++		return errors.New("the minted key has no identifier")
++	}
++
++	return r.patchOrphanedKeyIDs(ctx, namespace, func(ids []string) []string {
++		return unionIDs(ids, []string{id})
++	})
++}
++
++// forgetOrphanedKeyIDs removes ids from annotation admin-key-orphaned once
++// they are expired or tracked on Secret headscale-admin.
++func (r *TenantReconciler) forgetOrphanedKeyIDs(ctx context.Context, namespace string, ids []string) stageResult {
++	if len(ids) == 0 {
++		return succeeded("")
++	}
++
++	err := r.patchOrphanedKeyIDs(ctx, namespace, func(current []string) []string {
++		return slices.DeleteFunc(current, func(id string) bool { return slices.Contains(ids, id) })
++	})
++	if err != nil {
++		return apiError("clear orphaned admin key identifiers on namespace "+namespace, err)
++	}
++
++	return succeeded("")
++}
++
++// patchOrphanedKeyIDs rewrites annotation admin-key-orphaned on namespace
++// through edit; an empty result removes the annotation.
++func (r *TenantReconciler) patchOrphanedKeyIDs(ctx context.Context, namespace string, edit func([]string) []string) error {
++	ns := &corev1.Namespace{}
++	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil {
++		return fmt.Errorf("get namespace %s: %w", namespace, err)
++	}
++
++	current := splitIDs(ns.Annotations[AnnotationAdminKeyOrphaned])
++	want := strings.Join(edit(slices.Clone(current)), ",")
++
++	if want == strings.Join(current, ",") {
++		return nil
++	}
++
++	updated := ns.DeepCopy()
++	updated.Annotations = maps.Clone(ns.Annotations)
++
++	if updated.Annotations == nil {
++		updated.Annotations = map[string]string{}
++	}
++
++	if want == "" {
++		delete(updated.Annotations, AnnotationAdminKeyOrphaned)
++	} else {
++		updated.Annotations[AnnotationAdminKeyOrphaned] = want
++	}
++
++	if err := r.Patch(ctx, updated, client.MergeFrom(ns)); err != nil {
++		return fmt.Errorf("patch namespace %s: %w", namespace, err)
++	}
++
++	return nil
++}
+diff --git a/controlplane/internal/controller/database.go b/controlplane/internal/controller/database.go
+index 467c41f2..2d229d63 100644
+--- a/controlplane/internal/controller/database.go
++++ b/controlplane/internal/controller/database.go
+@@ -53,11 +53,17 @@ const databaseTypePostgres = "postgres"
+ // cluster-wide list/watch), so this poll is what picks it up.
+ const adminSecretRequeue = 30 * time.Second
+ 
+-// DatabaseProvisioner ensures one tenant's role and database. It must never
+-// include the password in its errors. ownerUID is the Tenant UID the
+-// database is bound to (security review 6.4, M4).
++// DatabaseProvisioner ensures and drops one tenant's role and database. It
++// must never include the password in its errors. ownerUID is the Tenant UID
++// the database is bound to (security review 6.4, M4).
++//
++// Drop removes the database and role only when their ownership stamp
++// carries ownerUID; a foreign-stamped or unstamped object is reported as
++// skipped (not owned) without an error, and absent objects are a no-op
++// (release-tenant-resources decision 3).
+ type DatabaseProvisioner interface {
+ 	Ensure(ctx context.Context, name, password, ownerUID string) error
++	Drop(ctx context.Context, name, ownerUID string) (pgprovision.DropResult, error)
+ }
+ 
+ // ProvisionerFactory builds a DatabaseProvisioner for an admin server and a
+@@ -65,6 +71,8 @@ type DatabaseProvisioner interface {
+ // admin Secret changes apply without a restart.
+ type ProvisionerFactory func(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner
+ 
++var _ DatabaseProvisioner = (*pgprovision.Provisioner)(nil)
++
+ // NewPostgresProvisioner is the production ProvisionerFactory.
+ func NewPostgresProvisioner(admin pgprovision.AdminConfig, connectionLimit int) DatabaseProvisioner {
+ 	return pgprovision.New(admin, pgprovision.WithConnectionLimit(connectionLimit))
+diff --git a/controlplane/internal/controller/image.go b/controlplane/internal/controller/image.go
+new file mode 100644
+index 00000000..97dd2f76
+--- /dev/null
++++ b/controlplane/internal/controller/image.go
+@@ -0,0 +1,145 @@
++package controller
++
++import (
++	"context"
++	"fmt"
++
++	appsv1 "k8s.io/api/apps/v1"
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// Per-tenant headscale image (per-tenant-headscale-version, tenant-instance
++// "Per-tenant headscale image").
++//
++//   - The instance runs spec.headscaleImage when set, otherwise the
++//     operator default (--headscale-image). Both must be digest-pinned
++//     (workload.ValidateImage); an override must also come from a
++//     repository in --allowed-image-repositories (threat model L14). A
++//     refused image stops the instance stage at ConfigInvalid before any
++//     object is written, so the Deployment keeps running what it ran.
++//   - Only the pod template image depends on the field, so no other
++//     tenant's Deployment changes. The image is part of the spec hash, so a
++//     change rolls the single pod under Recreate.
++//   - status.headscaleImage is written only once the rollout of the desired
++//     image has completed (rolloutComplete). Until then InstanceReady is
++//     False/Upgrading when a different image was running before. A
++//     suspended instance (0 replicas) never completes a rollout, so the
++//     field keeps its value until the tenant resumes.
++//   - Rolling back after a migrating upgrade is not blocked but is
++//     unsupported: headscale migrations are forward-only.
++
++// eventReasonImageChanged is recorded when a tenant's Deployment is
++// rewritten with a different headscale image.
++const eventReasonImageChanged = "ImageChanged"
++
++// allowedImageRepositories is the override allowlist; empty means the
++// repository of the operator default image.
++func (r *TenantReconciler) allowedImageRepositories() []string {
++	if len(r.Instance.AllowedImageRepositories) > 0 {
++		return r.Instance.AllowedImageRepositories
++	}
++
++	return []string{workload.ImageRepository(r.Instance.Image)}
++}
++
++// desiredImage resolves the tenant's headscale image and validates it. The
++// default image is always allowed; an override must be digest-pinned and
++// come from an allowlisted repository.
++func (r *TenantReconciler) desiredImage(tenant *tenancyv1alpha1.Tenant) (string, error) {
++	if err := workload.ValidateImage(r.Instance.Image); err != nil {
++		return "", fmt.Errorf("--headscale-image: %w", err)
++	}
++
++	override := tenant.Spec.HeadscaleImage
++	if override == "" || override == r.Instance.Image {
++		return r.Instance.Image, nil
++	}
++
++	if err := workload.ValidateImage(override); err != nil {
++		return "", fmt.Errorf("spec.headscaleImage: %w", err)
++	}
++
++	if !workload.RepositoryAllowed(override, r.allowedImageRepositories()) {
++		return "", fmt.Errorf("spec.headscaleImage: %w: repository %q (allowed: %q)",
++			workload.ErrImageRepositoryNotAllowed, workload.ImageRepository(override), r.allowedImageRepositories())
++	}
++
++	return override, nil
++}
++
++// deploymentImage is the headscale container image of a Deployment's pod
++// template, or "" when there is none.
++func deploymentImage(d *appsv1.Deployment) string {
++	for _, c := range d.Spec.Template.Spec.Containers {
++		if c.Name == workload.ContainerName {
++			return c.Image
++		}
++	}
++
++	return ""
++}
++
++// rolloutComplete reports whether d runs image on its single replica: the
++// Deployment controller has observed the current spec, the one replica is
++// updated and available, and the pod template carries image.
++func rolloutComplete(d *appsv1.Deployment, image string) bool {
++	return d.Status.ObservedGeneration >= d.Generation &&
++		d.Status.UpdatedReplicas == 1 &&
++		d.Status.AvailableReplicas == 1 &&
++		deploymentImage(d) == image
++}
++
++// upgradingInstance is the instance stage result while a new image rolls
++// out over a previously running one.
++func upgradingInstance(namespace, from, to string) stageResult {
++	return stageResult{
++		reason: tenancyv1alpha1.ReasonUpgrading,
++		message: fmt.Sprintf("Deployment %s/%s is rolling out %s; status.headscaleImage stays %s until the rollout completes",
++			namespace, workload.DeploymentName, to, from),
++		requeueAfter: instanceProgressRequeue,
++	}
++}
++
++// recordImageChange records an ImageChanged Event about the Tenant. It
++// writes the same shape and namespace as delete.go's recordEvent (the
++// operator namespace, where the Role grants events create), with action
++// Upgrade. Failure to write an event is logged, never fatal.
++func (r *TenantReconciler) recordImageChange(ctx context.Context, tenant *tenancyv1alpha1.Tenant, from, to string) {
++	now := metav1.NewTime(r.now())
++	event := &corev1.Event{
++		ObjectMeta: metav1.ObjectMeta{
++			GenerateName: tenant.Name + ".",
++			Namespace:    r.operatorServiceAccount().Namespace,
++		},
++		// The API server refuses a core/v1 Event (no eventTime) whose
++		// involvedObject.namespace differs from its own namespace unless
++		// the event is in default, so the cluster-scoped Tenant is
++		// referenced in the operator namespace the event lives in.
++		InvolvedObject: corev1.ObjectReference{
++			APIVersion: tenancyv1alpha1.GroupVersion.String(),
++			Kind:       "Tenant",
++			Namespace:  r.operatorServiceAccount().Namespace,
++			Name:       tenant.Name,
++			UID:        tenant.UID,
++		},
++		Type:                corev1.EventTypeNormal,
++		Reason:              eventReasonImageChanged,
++		Message:             fmt.Sprintf("headscale image changed from %s to %s", from, to),
++		Source:              corev1.EventSource{Component: "controlplane-operator"},
++		ReportingController: "tenancy.know-me.tools/controlplane-operator",
++		ReportingInstance:   "controlplane-operator",
++		Action:              "Upgrade",
++		FirstTimestamp:      now,
++		LastTimestamp:       now,
++		Count:               1,
++	}
++
++	if err := r.Create(ctx, event); err != nil {
++		logf.FromContext(ctx).Error(err, "record tenant event", "reason", eventReasonImageChanged)
++	}
++}
+diff --git a/controlplane/internal/controller/instance.go b/controlplane/internal/controller/instance.go
+index 1c012b88..3d4198a9 100644
+--- a/controlplane/internal/controller/instance.go
++++ b/controlplane/internal/controller/instance.go
+@@ -58,8 +58,13 @@ type PodExecutor interface {
+ type InstanceConfig struct {
+ 	// BaseDomain is --base-domain; empty means naming.BaseDomain.
+ 	BaseDomain string
+-	// Image is the headscale image, pinned by digest.
++	// Image is the default headscale image, pinned by digest. A Tenant's
++	// spec.headscaleImage overrides it (image.go).
+ 	Image string
++	// AllowedImageRepositories are the repositories (or prefixes ending in
++	// "/") a spec.headscaleImage override may come from; empty means the
++	// repository of Image. Image itself is always allowed.
++	AllowedImageRepositories []string
+ 	// Network names the peers in the tenant allow NetworkPolicies.
+ 	Network workload.NetworkConfig
+ 	// DERP is the shared DERP region (seam for shared-derp-verify-fanout);
+@@ -165,9 +170,14 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
+ 
+ // ensureInstance renders the tenant config and converges the workload:
+ // ConfigMap, PVC, allow NetworkPolicies, Deployment and Service. It
+-// succeeds once the Deployment is available.
++// succeeds once the Deployment is available. For a suspended tenant the
++// Deployment is converged to 0 replicas and the stage reports
++// InstanceReady=False/Suspended, which runStages does not count as a
++// failure (suspend.go). The image is spec.headscaleImage or the operator
++// default; status.headscaleImage follows it only once rolled out (image.go).
+ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
+-	if err := workload.ValidateImage(r.Instance.Image); err != nil {
++	image, err := r.desiredImage(tenant)
++	if err != nil {
+ 		return configInvalid(err)
+ 	}
+ 
+@@ -185,11 +195,12 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
+ 	params := workload.Params{
+ 		Tenant:             tenant.Name,
+ 		Namespace:          ids.Namespace,
+-		Image:              r.Instance.Image,
++		Image:              image,
+ 		Rendered:           rendered,
+ 		StorageSize:        r.Instance.StorageSize,
+ 		StorageClassName:   r.Instance.StorageClassName,
+ 		DatabaseSecretName: DatabaseSecretName,
++		Suspended:          isSuspended(tenant),
+ 	}
+ 
+ 	steps := []struct {
+@@ -208,11 +219,28 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
+ 		}
+ 	}
+ 
+-	deploy, err := r.ensureDeployment(ctx, workload.Deployment(params))
++	deploy, previousImage, err := r.ensureDeployment(ctx, workload.Deployment(params))
+ 	if err != nil {
+ 		return apiError("apply Deployment "+workload.DeploymentName+" in "+ids.Namespace, err)
+ 	}
+ 
++	if previousImage != "" && previousImage != image {
++		r.recordImageChange(ctx, tenant, previousImage, image)
++	}
++
++	if params.Suspended {
++		// 0 replicas: no rollout completes, so status.headscaleImage keeps
++		// the image that last ran until the tenant resumes.
++		return suspendedInstance(ids.Namespace, deploy)
++	}
++
++	switch running := tenant.Status.HeadscaleImage; {
++	case rolloutComplete(deploy, image):
++		tenant.Status.HeadscaleImage = image
++	case running != "" && running != image:
++		return upgradingInstance(ids.Namespace, running, image)
++	}
++
+ 	if !deploymentAvailable(deploy) {
+ 		return stageResult{
+ 			reason:       tenancyv1alpha1.ReasonInstanceProgressing,
+@@ -367,27 +395,40 @@ func (r *TenantReconciler) ensureService(ctx context.Context, desired *corev1.Se
+ }
+ 
+ // ensureDeployment converges the Deployment and returns it as last read or
+-// written, for the availability check.
+-func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) (*appsv1.Deployment, error) {
++// written, for the availability check, plus the image its pod template had
++// before an update ("" when it was created or not rewritten). The replica
++// count is compared besides the spec hash: a scale to 0 that bypassed the
++// hash (the suspend fallback, or kubectl scale) must still be undone on
++// resume. The image is part of the hashed spec, so an image change always
++// rewrites the template and rolls the pod.
++func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) (*appsv1.Deployment, string, error) {
+ 	hash := specHash(desired.Spec)
+ 	withSpecHash(desired, hash)
+ 
+ 	existing := &appsv1.Deployment{}
+ 
++	var previousImage string
++
+ 	err := r.upsert(ctx, desired, existing,
+-		func() bool { return existing.Annotations[workload.AnnotationSpecHash] == hash },
+-		func() { existing.Spec = desired.Spec })
++		func() bool {
++			return existing.Annotations[workload.AnnotationSpecHash] == hash &&
++				equality.Semantic.DeepEqual(existing.Spec.Replicas, desired.Spec.Replicas)
++		},
++		func() {
++			previousImage = deploymentImage(existing)
++			existing.Spec = desired.Spec
++		})
+ 	if err != nil {
+-		return nil, err
++		return nil, "", err
+ 	}
+ 
+ 	// upsert leaves existing empty when it created desired; Create filled
+ 	// desired from the API server's answer.
+ 	if existing.Name == "" {
+-		return desired, nil
++		return desired, "", nil
+ 	}
+ 
+-	return existing, nil
++	return existing, previousImage, nil
+ }
+ 
+ // ensureAllowPolicies converges the tenant's allow NetworkPolicies and
+diff --git a/controlplane/internal/controller/route.go b/controlplane/internal/controller/route.go
+index f7c1ecf2..c55ced9b 100644
+--- a/controlplane/internal/controller/route.go
++++ b/controlplane/internal/controller/route.go
+@@ -10,6 +10,7 @@ import (
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/utils/ptr"
+ 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+ 
+ 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
+@@ -90,6 +91,12 @@ func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alp
+ 		return configInvalid(err)
+ 	}
+ 
++	// The Gateway API may have been installed after the operator started
++	// (D-02): re-discover it and start the HTTPRoute watch before writing.
++	if res, ready := r.ensureRouteWatch(ctx); !ready {
++		return res
++	}
++
+ 	ids := r.identifiers(tenant.Name)
+ 	desired := workload.HTTPRoute(tenant.Name, ids.Namespace, ids.Hostname, gw)
+ 	existing := &gatewayv1.HTTPRoute{}
+@@ -100,12 +107,7 @@ func (r *TenantReconciler) ensureRoute(ctx context.Context, tenant *tenancyv1alp
+ 
+ 	switch {
+ 	case isMissingAPI(err):
+-		return stageResult{
+-			reason: tenancyv1alpha1.ReasonGatewayAPIUnavailable,
+-			message: fmt.Sprintf("the Gateway API (%s, %s) is not installed; install it with Envoy Gateway",
+-				HTTPRouteGroupKind, gatewayv1.GroupVersion),
+-			requeueAfter: permanentFailureRequeue,
+-		}
++		return gatewayAPIUnavailable(r.gatewayAPIRecheck())
+ 	case err != nil:
+ 		return apiError("apply HTTPRoute "+workload.RouteName+" in "+ids.Namespace, err)
+ 	}
+@@ -166,12 +168,7 @@ func (r *TenantReconciler) routeAcceptance(route *gatewayv1.HTTPRoute, gw worklo
+ 		}
+ 	}
+ 
+-	msg := fmt.Sprintf("https://%s routed by Gateway %s to Service %s/%s", hostname, gw, route.Namespace, workload.ServiceName)
+-	if !r.WatchRoutes {
+-		msg += "; HTTPRoutes are not watched (Gateway API was missing at operator start), restart the operator to restore route drift promptly"
+-	}
+-
+-	return succeeded(msg)
++	return succeeded(fmt.Sprintf("https://%s routed by Gateway %s to Service %s/%s", hostname, gw, route.Namespace, workload.ServiceName))
+ }
+ 
+ // findParentStatus returns the status the expected Gateway controller
+@@ -209,8 +206,14 @@ func findParentStatus(parents []gatewayv1.RouteParentStatus, gw workload.Gateway
+ // Fields the API server or a newer Gateway API version may add or default
+ // (timeouts, retry, session persistence, useDefaultGateways) do not count
+ // as drift, so a converged route is never rewritten in a loop.
++//
++// Inside the compared fields, values the API server fills in by default
++// (parentRef group and kind, backendRef group, kind and weight, the default
++// path match, match types) are normalized on both sides first, so a
++// server-defaulted route and a desired route that leaves them unset compare
++// equal (final review W-09). Neither input is modified.
+ func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
+-	if !equality.Semantic.DeepEqual(have.ParentRefs, want.ParentRefs) ||
++	if !equality.Semantic.DeepEqual(normalizedParentRefs(have.ParentRefs), normalizedParentRefs(want.ParentRefs)) ||
+ 		!equality.Semantic.DeepEqual(have.Hostnames, want.Hostnames) ||
+ 		len(have.Rules) != len(want.Rules) {
+ 		return false
+@@ -219,9 +222,9 @@ func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
+ 	for i := range want.Rules {
+ 		h, w := have.Rules[i], want.Rules[i]
+ 
+-		sameRule := equality.Semantic.DeepEqual(h.Matches, w.Matches) &&
++		sameRule := equality.Semantic.DeepEqual(normalizedMatches(h.Matches), normalizedMatches(w.Matches)) &&
+ 			equality.Semantic.DeepEqual(h.Filters, w.Filters) &&
+-			equality.Semantic.DeepEqual(h.BackendRefs, w.BackendRefs)
++			equality.Semantic.DeepEqual(normalizedBackendRefs(h.BackendRefs), normalizedBackendRefs(w.BackendRefs))
+ 		if !sameRule {
+ 			return false
+ 		}
+@@ -230,6 +233,110 @@ func routeSpecInSync(have, want *gatewayv1.HTTPRouteSpec) bool {
+ 	return true
+ }
+ 
++// Gateway API v1 defaults (kubebuilder:default markers of the CRDs).
++const (
++	defaultParentKind  gatewayv1.Kind = "Gateway"
++	defaultBackendKind gatewayv1.Kind = "Service"
++	defaultPathValue                  = "/"
++	defaultWeight      int32          = 1
++)
++
++// normalizedParentRefs returns copies of refs with group and kind defaulted.
++func normalizedParentRefs(refs []gatewayv1.ParentReference) []gatewayv1.ParentReference {
++	out := make([]gatewayv1.ParentReference, len(refs))
++
++	for i := range refs {
++		ref := *refs[i].DeepCopy()
++		if ref.Group == nil {
++			ref.Group = ptr.To(gatewayv1.Group(gatewayv1.GroupName))
++		}
++
++		if ref.Kind == nil {
++			ref.Kind = ptr.To(defaultParentKind)
++		}
++
++		out[i] = ref
++	}
++
++	return out
++}
++
++// normalizedMatches returns copies of matches with the server defaults
++// applied: no matches means one PathPrefix "/" match, a match without a
++// path gets that path, and path, header and query parameter match types
++// default to PathPrefix and Exact.
++func normalizedMatches(matches []gatewayv1.HTTPRouteMatch) []gatewayv1.HTTPRouteMatch {
++	if len(matches) == 0 {
++		return []gatewayv1.HTTPRouteMatch{{Path: defaultPathMatch()}}
++	}
++
++	out := make([]gatewayv1.HTTPRouteMatch, len(matches))
++
++	for i := range matches {
++		m := *matches[i].DeepCopy()
++
++		if m.Path == nil {
++			m.Path = defaultPathMatch()
++		} else {
++			if m.Path.Type == nil {
++				m.Path.Type = ptr.To(gatewayv1.PathMatchPathPrefix)
++			}
++
++			if m.Path.Value == nil {
++				m.Path.Value = ptr.To(defaultPathValue)
++			}
++		}
++
++		for j := range m.Headers {
++			if m.Headers[j].Type == nil {
++				m.Headers[j].Type = ptr.To(gatewayv1.HeaderMatchExact)
++			}
++		}
++
++		for j := range m.QueryParams {
++			if m.QueryParams[j].Type == nil {
++				m.QueryParams[j].Type = ptr.To(gatewayv1.QueryParamMatchExact)
++			}
++		}
++
++		out[i] = m
++	}
++
++	return out
++}
++
++func defaultPathMatch() *gatewayv1.HTTPPathMatch {
++	return &gatewayv1.HTTPPathMatch{
++		Type:  ptr.To(gatewayv1.PathMatchPathPrefix),
++		Value: ptr.To(defaultPathValue),
++	}
++}
++
++// normalizedBackendRefs returns copies of refs with group (core), kind
++// (Service) and weight (1) defaulted.
++func normalizedBackendRefs(refs []gatewayv1.HTTPBackendRef) []gatewayv1.HTTPBackendRef {
++	out := make([]gatewayv1.HTTPBackendRef, len(refs))
++
++	for i := range refs {
++		ref := *refs[i].DeepCopy()
++		if ref.Group == nil {
++			ref.Group = ptr.To(gatewayv1.Group(""))
++		}
++
++		if ref.Kind == nil {
++			ref.Kind = ptr.To(defaultBackendKind)
++		}
++
++		if ref.Weight == nil {
++			ref.Weight = ptr.To(defaultWeight)
++		}
++
++		out[i] = ref
++	}
++
++	return out
++}
++
+ func truncate(s string, n int) string {
+ 	if len(s) <= n {
+ 		return s
+diff --git a/controlplane/internal/controller/route_discovery.go b/controlplane/internal/controller/route_discovery.go
+new file mode 100644
+index 00000000..1d8d746a
+--- /dev/null
++++ b/controlplane/internal/controller/route_discovery.go
+@@ -0,0 +1,138 @@
++package controller
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"time"
++
++	"k8s.io/apimachinery/pkg/api/meta"
++	"sigs.k8s.io/controller-runtime/pkg/cache"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/controller"
++	"sigs.k8s.io/controller-runtime/pkg/handler"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++	"sigs.k8s.io/controller-runtime/pkg/source"
++	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++)
++
++// DefaultGatewayAPIRecheck is how often a Tenant waiting for the Gateway
++// API is reconciled again while the API is absent. Each recheck costs one
++// discovery request, and only while the API is missing (D-02).
++const DefaultGatewayAPIRecheck = 30 * time.Second
++
++// routeWatch starts the HTTPRoute watch once the Gateway API is served. It
++// exists only when the controller was set up without the watch (the
++// Gateway API was missing at operator start); once started it is never
++// consulted again.
++//
++// Late discovery (D-02): the manager's dynamic RESTMapper re-reads API
++// discovery when a group is not known, so asking it for the HTTPRoute
++// mapping on every reconcile that finds the API absent notices CRDs
++// installed after start. The informer is created by the manager's cache,
++// whose default label selector already restricts it to operator-managed
++// objects (cmd/operator).
++type routeWatch struct {
++	mapper meta.RESTMapper
++	start  func() error
++
++	mu      sync.Mutex
++	started bool
++}
++
++// newRouteWatch prepares the deferred HTTPRoute watch of ctrl.
++func newRouteWatch(mapper meta.RESTMapper, informers cache.Cache, ctrl controller.Controller) *routeWatch {
++	return &routeWatch{
++		mapper: mapper,
++		start: func() error {
++			return ctrl.Watch(source.Kind[client.Object](informers, &gatewayv1.HTTPRoute{},
++				handler.EnqueueRequestsFromMapFunc(tenantForObject)))
++		},
++	}
++}
++
++// isStarted reports whether the HTTPRoute watch is running.
++func (w *routeWatch) isStarted() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++
++	return w.started
++}
++
++// ensure discovers the Gateway API and starts the watch when it is served.
++// available is false while HTTPRoute is not served. Concurrent reconciles
++// start the watch at most once.
++func (w *routeWatch) ensure() (available bool, err error) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++
++	if w.started {
++		return true, nil
++	}
++
++	_, err = w.mapper.RESTMapping(HTTPRouteGroupKind, gatewayv1.GroupVersion.Version)
++	switch {
++	case meta.IsNoMatchError(err):
++		return false, nil
++	case err != nil:
++		return false, fmt.Errorf("discover %s: %w", gatewayv1.GroupVersion, err)
++	}
++
++	if err := w.start(); err != nil {
++		return false, fmt.Errorf("start HTTPRoute watch: %w", err)
++	}
++
++	w.started = true
++
++	return true, nil
++}
++
++// ensureRouteWatch reports whether the route stage may go on. Without a
++// deferred watch (the watch was registered at setup, or a test drives the
++// reconciler directly) it always may; otherwise the Gateway API is
++// re-discovered unless DisableGatewayAPIRediscovery is set.
++func (r *TenantReconciler) ensureRouteWatch(ctx context.Context) (stageResult, bool) {
++	if r.routeWatch == nil || r.routeWatch.isStarted() {
++		return stageResult{}, true
++	}
++
++	if r.DisableGatewayAPIRediscovery {
++		return gatewayAPIUnavailable(r.gatewayAPIRecheck()), false
++	}
++
++	available, err := r.routeWatch.ensure()
++	switch {
++	case err != nil:
++		return apiError("discover the Gateway API", err), false
++	case !available:
++		return gatewayAPIUnavailable(r.gatewayAPIRecheck()), false
++	}
++
++	logf.FromContext(ctx).Info("Gateway API discovered after start; watching HTTPRoutes",
++		"groupVersion", gatewayv1.GroupVersion.String())
++
++	return stageResult{}, true
++}
++
++// gatewayAPIRecheck is GatewayAPIRecheck or DefaultGatewayAPIRecheck.
++func (r *TenantReconciler) gatewayAPIRecheck() time.Duration {
++	if r.GatewayAPIRecheck > 0 {
++		return r.GatewayAPIRecheck
++	}
++
++	return DefaultGatewayAPIRecheck
++}
++
++// gatewayAPIUnavailable is RouteReady while HTTPRoute is not served. It is
++// rechecked after requeue rather than treated as permanent: the API can be
++// installed at any time.
++func gatewayAPIUnavailable(after time.Duration) stageResult {
++	return stageResult{
++		reason: tenancyv1alpha1.ReasonGatewayAPIUnavailable,
++		message: fmt.Sprintf("the Gateway API (%s, %s) is not installed; install it with Envoy Gateway",
++			HTTPRouteGroupKind, gatewayv1.GroupVersion),
++		requeueAfter: after,
++	}
++}
+diff --git a/controlplane/internal/controller/suspend.go b/controlplane/internal/controller/suspend.go
+new file mode 100644
+index 00000000..838922ef
+--- /dev/null
++++ b/controlplane/internal/controller/suspend.go
+@@ -0,0 +1,111 @@
++package controller
++
++import (
++	"context"
++	"fmt"
++
++	appsv1 "k8s.io/api/apps/v1"
++	"k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// Suspend and resume (tenant-suspend-resume, tenant-instance "Suspend and
++// resume").
++//
++// While spec.suspend is true and the Tenant is not being deleted:
++//   - the namespace, address, database and route stages converge as usual,
++//     so Secrets, the allocation and the route are kept (the Gateway
++//     answers without a backend);
++//   - the instance stage renders the Deployment with 0 replicas and reports
++//     InstanceReady=False/Suspended, which is not a stage failure;
++//   - the admin-key and pre-auth stages, which need a running instance, are
++//     not run at all: no key is checked, minted, rotated or expired, and
++//     their conditions are never set to a failure reason;
++//   - Suspended=True/Suspended and Ready=False/Suspended.
++//
++// Clearing spec.suspend renders 1 replica on the same PVC; once the
++// Deployment is available the key stages verify the stored keys under the
++// existing rules, so a stored key that is still valid is kept and nothing
++// is minted. A deleting Tenant never reaches the stages (Reconcile hands it
++// to reconcileDelete first), so spec.suspend cannot scale it back up.
++
++// The Suspended=False reason after spec.suspend is cleared is
++// tenancyv1alpha1.ReasonResumed. The condition is only written for a Tenant
++// that has been suspended, so tenants that never were carry no Suspended
++// condition.
++
++// isSuspended reports whether spec.suspend applies: deletion takes
++// precedence over it.
++func isSuspended(tenant *tenancyv1alpha1.Tenant) bool {
++	return tenant.Spec.Suspend && tenant.DeletionTimestamp.IsZero()
++}
++
++// suspendedInstance is the instance stage result for a suspended tenant
++// whose Deployment has been converged to 0 replicas. It is not a failure:
++// runStages goes on to the route stage.
++func suspendedInstance(namespace string, d *appsv1.Deployment) stageResult {
++	return stageResult{
++		reason: tenancyv1alpha1.ReasonSuspended,
++		message: fmt.Sprintf("Deployment %s/%s scaled to 0 replicas while spec.suspend is true (%d running); PVC, Secrets and database are kept",
++			namespace, workload.DeploymentName, d.Status.Replicas),
++		suspended: true,
++	}
++}
++
++// reportSuspension writes the Suspended condition: True while suspended,
++// False/Resumed once a previously suspended Tenant is resumed.
++func (r *TenantReconciler) reportSuspension(tenant *tenancyv1alpha1.Tenant, suspended bool) {
++	if suspended {
++		r.setCondition(tenant, tenancyv1alpha1.ConditionSuspended, metav1.ConditionTrue, tenancyv1alpha1.ReasonSuspended,
++			"spec.suspend is true: the instance is scaled to 0 and relay admission is denied; all data is kept")
++
++		return
++	}
++
++	if meta.FindStatusCondition(tenant.Status.Conditions, tenancyv1alpha1.ConditionSuspended) != nil {
++		r.setCondition(tenant, tenancyv1alpha1.ConditionSuspended, metav1.ConditionFalse, tenancyv1alpha1.ReasonResumed,
++			"spec.suspend is false: the instance runs with 1 replica")
++	}
++}
++
++// skipWhileSuspended records a stage that needs a running instance and was
++// not run. A True condition keeps its last value (the stored key was valid
++// when last checked and is checked again on resume); anything else becomes
++// Unknown/Suspended, so the condition never carries a failure reason while
++// the tenant is suspended.
++func (r *TenantReconciler) skipWhileSuspended(tenant *tenancyv1alpha1.Tenant, condType string) {
++	if meta.IsStatusConditionTrue(tenant.Status.Conditions, condType) {
++		return
++	}
++
++	r.setCondition(tenant, condType, metav1.ConditionUnknown, tenancyv1alpha1.ReasonSuspended,
++		"not checked while spec.suspend is true: this stage needs a running instance")
++}
++
++// scaleDownSuspended is the fallback when an earlier stage failed before
++// the instance stage could render 0 replicas: suspend still stops the
++// instance. It acts only when NamespaceReady is True: the namespace stage
++// runs first on every reconcile, so True means it has just proved the
++// namespace belongs to this Tenant.
++func (r *TenantReconciler) scaleDownSuspended(ctx context.Context, tenant *tenancyv1alpha1.Tenant) error {
++	if !meta.IsStatusConditionTrue(tenant.Status.Conditions, tenancyv1alpha1.ConditionNamespaceReady) {
++		return nil
++	}
++
++	namespace := r.identifiers(tenant.Name).Namespace
++
++	scaled, err := r.scaleDeploymentToZero(ctx, namespace)
++	if err != nil {
++		return fmt.Errorf("suspend: %w", err)
++	}
++
++	if scaled {
++		logf.FromContext(ctx).Info("scaled suspended tenant to 0 before its instance stage", "namespace", namespace)
++	}
++
++	return nil
++}

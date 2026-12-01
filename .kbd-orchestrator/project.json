@@ -1,0 +1,159 @@
+{
+  "name": "headscale",
+  "description": "Open-source, self-hosted implementation of the Tailscale control server written in Go (single tailnet per instance).",
+  "activePhase": "tenant-lifecycle-hardening",
+  "worktreeRoot": "${HOME}/.claude/worktrees",
+  "maxChildDepth": 4,
+  "ux_profile": "advanced",
+  "__ux_profile_note": "advanced → kbd-status is dense by default; beginner → kbd-status --explain is on by default (expands decision-log entries + next-and-why narrative). Verbosity only — never gates information.",
+  "specBackend": "openspec",
+  "spec_paths": [
+    "openspec/specs/**/*.md"
+  ],
+  "openspec_available": true,
+  "openspec_tools": [
+    "codex",
+    "claude",
+    "minimax-code",
+    "kimi",
+    "zed",
+    "opencode",
+    "qwen"
+  ],
+  "constraint_file": ".kbd-orchestrator/constraints.md",
+  "stack": {
+    "language": "go",
+    "go_directive": "1.27.3",
+    "toolchain_source": "nix develop (pins the exact CI toolchain; recommended, not mandatory)",
+    "databases": [
+      "sqlite",
+      "postgres"
+    ]
+  },
+  "build_health_command": "go build ./...",
+  "test_command": "go test ./...",
+  "race_test_command": "CGO_ENABLED=1 go test -race ./...",
+  "lint_command": "golangci-lint run --timeout 10m",
+  "format_command": "make fmt",
+  "generate_command": "make generate",
+  "integration_test_command": "go run ./cmd/hi run \"<TestName>\"",
+  "__integration_test_note": "Read cmd/hi/README.md and integration/README.md in full before any hi invocation; run `go run ./cmd/hi doctor` first.",
+  "dev_command": "go run ./cmd/dev",
+  "preferred_planning_agent": "claude-code",
+  "preferred_execution_agents": [
+    "claude-code",
+    "codex",
+    "opencode",
+    "kimi-code",
+    "minimax-code",
+    "qwen-code",
+    "zed"
+  ],
+  "model_policy": {
+    "registry": {
+      "small": {
+        "local": "Qwen3.5-9B-Q8_0",
+        "t4": "Qwen3.5-9B-Q8_0",
+        "l4": "Qwen3.5-9B-Q8_0"
+      },
+      "medium": {
+        "local": null,
+        "t4": "Qwen3.5-27B-Q4",
+        "l4": "Qwen3.5-35B-A3B-Q4"
+      },
+      "frontier": {
+        "local": "claude-sonnet-4-6",
+        "t4": "claude-sonnet-4-6",
+        "l4": "claude-sonnet-4-6"
+      }
+    },
+    "phases": {
+      "kbd-assess": "frontier",
+      "kbd-plan": "frontier",
+      "kbd-status": "small",
+      "kbd-reflect": "frontier",
+      "opsx-new": "small",
+      "opsx-apply-low": "small",
+      "opsx-apply-medium": "medium",
+      "opsx-apply-high": "frontier",
+      "opsx-verify": "medium",
+      "opsx-archive": "small",
+      "refiner-iterate": "small",
+      "refiner-evaluate": "medium",
+      "evolver-assess": "frontier",
+      "evolver-analyze": "frontier",
+      "evolver-plan": "frontier",
+      "evolver-execute-low": "small",
+      "evolver-execute-medium": "medium",
+      "evolver-execute-high": "frontier",
+      "evolver-reflect": "frontier",
+      "evolver-status": "small",
+      "creator-specify": "frontier",
+      "creator-plan": "frontier",
+      "creator-execute": "tiered",
+      "creator-reflect": "frontier",
+      "creator-persist": "small"
+    },
+    "active_environment": "local"
+  },
+  "agents_config": {
+    "claude-code": {
+      "entry": "/opsx:* commands and .claude/skills (note: .claude/ is gitignored in this repo)",
+      "strengths": [
+        "planning",
+        "multi-file features",
+        "reviews"
+      ]
+    },
+    "codex": {
+      "entry": "OpenAI Codex CLI / app — $openspec-* skills in .agents/skills",
+      "strengths": [
+        "parallel isolated tasks via git worktrees"
+      ]
+    },
+    "opencode": {
+      "entry": "OpenCode CLI — /opsx-* commands in .opencode/commands",
+      "strengths": [
+        "quick targeted edits",
+        "file patches"
+      ]
+    },
+    "kimi-code": {
+      "entry": "Kimi Code CLI — /skill:openspec-* in .kimi-code/skills",
+      "strengths": [
+        "focused implementation"
+      ]
+    },
+    "minimax-code": {
+      "entry": "MiniMax Code — /openspec-* skills installed globally in ~/.minimax/skills",
+      "strengths": [
+        "focused implementation"
+      ]
+    },
+    "qwen-code": {
+      "entry": "Qwen Code CLI — /opsx-* commands in .qwen/commands",
+      "strengths": [
+        "focused implementation"
+      ]
+    },
+    "zed": {
+      "entry": "Zed Agent — /openspec-* skills in .agents/skills (shared with Codex)",
+      "strengths": [
+        "in-editor edits"
+      ]
+    }
+  },
+  "focus_project_path": "/Volumes/T7/Projects/references/headscale",
+  "workspace": {
+    "workspace_file": null,
+    "folders": [
+      {
+        "path": "/Volumes/T7/Projects/references/headscale",
+        "role": "focus",
+        "purpose": "Active project — all KBD operations target this directory",
+        "write_access": true
+      }
+    ]
+  },
+  "updatedAt": "2026-11-09T23:04:30Z"
+}

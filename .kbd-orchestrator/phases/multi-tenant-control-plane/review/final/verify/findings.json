@@ -1,0 +1,48 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/verify/fanout.go",
+      "claim": "A tenant admit already queued when the overall deadline fires can be discarded, producing a fail-closed deny instead of the required any-admit-wins decision.",
+      "evidence": "In fanOut, the select handles an admit only through `case res := <-results`, while `case <-ctx.Done()` immediately charges every unreceived target as a timeout and sets `received = len(targets)`. When both a buffered admit and ctx.Done are ready, Go selects pseudo-randomly, so the timeout branch can win and ignore that admit. This violates the Fan-out decision requirement and its \"Admit plus timeout\" scenario.",
+      "suggested_fix": "Centralize result processing and, on ctx.Done, non-blockingly drain all already-buffered results before constructing the timeout decision; return an admit if any drained result is OutcomeAdmit."
+    },
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/verify/protocol.go",
+      "claim": "parseResponse accepts trailing JSON values, allowing a malformed tenant response to be treated as an admit rather than a failure.",
+      "evidence": "parseResponse calls `dec.Decode(&fields)` only once and never verifies EOF. Consequently, a body such as `{\"Allow\":true}{\"Allow\":false}` decodes the first object and returns true, despite the function's contract that anything not precisely the admit response is malformed and the caller fails closed.",
+      "suggested_fix": "Decode the single response with json.Unmarshal, or perform a second decoder Decode and require io.EOF before accepting Allow."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/verify/fanout.go",
+      "claim": "TenantCalls undercounts tenant calls whenever a decision returns before every result is received.",
+      "evidence": "`f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()` runs only in the receiver loop. An early OutcomeAdmit returns immediately, and the ctx.Done branch stops receiving results; calls cancelled during the subsequent wg.Wait therefore send results that are never counted. Calls outstanding at an overall timeout are likewise absent from the timeout outcome series, contrary to Metrics' statement that TenantCalls counts individual tenant calls by outcome.",
+      "suggested_fix": "Increment TenantCalls in each worker immediately after f.call returns, rather than in the decision receiver, ensuring exactly one observation per completed call."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/verify/fanout.go",
+      "claim": "The new verify package has no tests for its required concurrency, caching, ordering, and observability behavior.",
+      "evidence": "The diff adds only implementation files and no *_test.go files. The H2 remediation explicitly requires TestFanout_GlobalInflightDeniesImmediately, TestFanout_PerSourceRateLimited, TestFanout_TargetOrderShuffled, and TestConfigValidate_NewBounds; M1 and M5 require cache-bound and per-tenant-admit tests. The `tests-for-new-features` warning constraint also requires tests for new behavior.",
+      "suggested_fix": "Add the named tests plus table-driven protocol and fan-out decision tests, including a deterministic buffered-admit-versus-deadline regression test."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

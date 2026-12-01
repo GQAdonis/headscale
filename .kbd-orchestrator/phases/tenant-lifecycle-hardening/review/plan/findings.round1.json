@@ -1,0 +1,57 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "plan.md",
+      "claim": "G-04 is not fully covered because per-change refine/validate QA is not scheduled and debt item D-05 has no implementation or disposition.",
+      "evidence": "G-04 explicitly requires \"refine-validate QA per change\", but the plan only says \"openspec validate --strict gates emission\" and COMMANDS TO RUN contains seven `/opsx:new` commands, with no refine/validate gate for each created change. The plan accounts for D-01 through D-04 and D-06 through D-09, but never mentions D-05 despite the assessment reporting nine debt items.",
+      "suggested_fix": "Add explicit refine and validate steps, with recorded results, for every OpenSpec change before implementation; assign D-05 to an owner task with acceptance evidence or record a signed exclusion."
+    },
+    {
+      "severity": "CRITICAL",
+      "file": "plan.md",
+      "claim": "The documentation change is scheduled before the boundary evidence on which its completion depends.",
+      "evidence": "Change 7 says \"Depends on: lifecycle-acceptance (the docs cite boundary evidence)\", task 7.2 requires verification \"against the code and the boundary evidence\", and its model row lists \"boundary evidence\" as a prerequisite. EXECUTION ROUND ORDER nevertheless places \"Round 6: lifecycle-operator-docs\" before \"Boundary (single run, VLBV)\".",
+      "suggested_fix": "Run the boundary before the documentation round, or limit Round 6 to drafting and move all evidence citations and task 7.2 verification to a post-boundary task before final review and archive."
+    },
+    {
+      "severity": "CRITICAL",
+      "file": "plan.md",
+      "claim": "The plan unlawfully waives a blocking test constraint for D-07.",
+      "evidence": "The debt disposition states that if `tscli` is unavailable, \"it is recorded BLOCKED (environment) and does not fail the phase\", and the boundary packet repeats that `TestAPIv2/TSCLI` may be BLOCKED. The constraints define `tests-pass` (`go test ./...`) as blocking and preventing archiving until resolved; no operator decision or constraint amendment authorizes this exception.",
+      "suggested_fix": "Remove the no-fail waiver: an environment-blocked required test must leave the phase BLOCKED until `go test ./...` can run successfully, or the project constraint must be explicitly amended outside this plan."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "Task 2.2's flag-validation acceptance criterion contradicts the permitted zero value for prefix quarantine.",
+      "evidence": "Task 2.1 requires `--deletion-grace-period` to be \"> 0\" but `--prefix-quarantine` to be \"\u2265 0\"; task 2.2 then requests \"unit tests for flag validation (0 and negative refused)\" without distinguishing the flags. Task 3.1 also explicitly uses \"quarantine 0\" as a valid test configuration.",
+      "suggested_fix": "Specify separate cases: grace-period zero and negative values are rejected; quarantine negative values are rejected and quarantine zero is accepted."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "The execution order can archive with stale acceptance evidence if the final cross-model review requires any implementation fix.",
+      "evidence": "The order is \"Boundary (single run, VLBV), then the final cross-model diff review, then verify/archive.\" A full boundary rerun is explicitly required only \"after task 6.4 remediation\", which occurs before that final review. There is no remediation-and-rerun path after final-review findings, although G-05 requires all scenarios to pass on the final code and REG requires them to pass in the same run.",
+      "suggested_fix": "Move the final diff review before the boundary, or add a mandatory post-review remediation loop that refreshes all affected evidence and reruns the complete scenario set before verify/archive."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "The signed-contract step depends on a missing script and provides no executable fallback.",
+      "evidence": "Contract binding states that the digest \"is recorded by `kbd-contract-adopt.sh`\", while `cited_paths` reports \"MISSING  kbd-contract-adopt.sh\". No repository location, installation step, or alternative adoption mechanism is supplied.",
+      "suggested_fix": "Identify an existing managed-runner executable or absolute path for contract adoption, or add a setup/fallback procedure before the signed boundary contract is adopted."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  }
+}

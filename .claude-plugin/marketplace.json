@@ -1,0 +1,55 @@
+{
+  "name": "headscale",
+  "owner": {
+    "name": "GQAdonis",
+    "url": "https://github.com/GQAdonis"
+  },
+  "metadata": {
+    "description": "Agent skills, commands and an MCP server for administering headscale and its multi-tenant control plane.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "headscale-admin",
+      "source": "./agent-skills/headscale-admin",
+      "description": "Administer any headscale server from an AI agent: users, devices, keys, access policy, routes and exit nodes, DNS, relays, OIDC, upgrades, and the Tailscale-compatible API. Covers servers before 0.30 and the current release.",
+      "category": "devops",
+      "keywords": [
+        "headscale",
+        "tailscale",
+        "vpn",
+        "wireguard",
+        "mesh",
+        "networking",
+        "devops"
+      ]
+    },
+    {
+      "name": "headscale-tenancy",
+      "source": "./agent-skills/headscale-tenancy",
+      "description": "Run the headscale multi-tenant control plane on Kubernetes from an AI agent: create a tenant, join devices, suspend, upgrade and delete tenants, operate the shared relay, and diagnose failures.",
+      "category": "devops",
+      "keywords": [
+        "headscale",
+        "tailscale",
+        "multi-tenant",
+        "kubernetes",
+        "operator",
+        "vpn",
+        "devops"
+      ]
+    },
+    {
+      "name": "headscale-mcp",
+      "source": "./agent-skills/headscale-mcp",
+      "description": "Registers the headscale-mcp server, which gives an agent typed tools for headscale and for Tenant objects. Install the headscale-mcp binary first; the skills in the other two plugins work without it.",
+      "category": "devops",
+      "keywords": [
+        "headscale",
+        "mcp",
+        "tailscale",
+        "kubernetes"
+      ]
+    }
+  ]
+}

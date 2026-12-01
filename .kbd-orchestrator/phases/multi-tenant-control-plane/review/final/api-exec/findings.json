@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/api/v1alpha1/tenant_types.go",
+      "line": 244,
+      "claim": "The new v1alpha1 package cannot compile because Tenant and TenantList are registered as runtime.Object values without DeepCopyObject implementations.",
+      "evidence": "The hunk ends with `SchemeBuilder.Register(&Tenant{}, &TenantList{})`, but the diff adds no `zz_generated.deepcopy.go` or manual DeepCopyObject methods. controller-runtime's scheme registration requires runtime.Object, which includes DeepCopyObject; embedding metav1.TypeMeta and metav1.ObjectMeta does not provide it. This violates the blocking `controlplane-build-passes` constraint (`cd controlplane && go build ./... && go vet ./...`).",
+      "suggested_fix": "Run controller-gen object generation for ./api/v1alpha1 and include the resulting deepcopy source in the completed change, keeping generated output in the required separate commit."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/podexec/exec.go",
+      "line": 119,
+      "claim": "The security-sensitive exec fallback and response-handling code has no regression tests, including the fallback test that the source comment claims already pins the behavior.",
+      "evidence": "The diff adds no `_test.go` files, while the shouldFallback comment explicitly says `TestShouldFallback_WebSocketUpgradeRefused pins this`. The fallback is required for bootstrap under the B1 create-only pods/exec RBAC, and the new headscaleapi body-limit and no-redirect behavior is likewise untested, contrary to the `tests-for-new-features` warning constraint.",
+      "suggested_fix": "Add TestShouldFallback_WebSocketUpgradeRefused using the actual k8s.io/streaming error types, an executor-level test proving WebSocket authorization failure reaches SPDY, LimitedBuffer overflow tests, and headscaleapi tests for exact-limit/over-limit bodies, redirect refusal, and secret-free errors."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

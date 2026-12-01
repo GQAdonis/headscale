@@ -1,0 +1,34 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/api/v1alpha1/tenant_types.go",
+      "claim": "The Tenant API changes are not accompanied by regenerated CRD and DeepCopy output, so the shipped admission schema will not default or validate the new fields and `make verify-generated` will fail.",
+      "evidence": "The hunk adds `spec.suspend` with a default, `spec.headscaleImage` with CEL validation, and pointer-valued `status.purgeAfter`. The Makefile identifies `./api` and `$(DEPLOY_DIR)/base/crd` as generated paths, but the diff contains neither `controlplane/api/v1alpha1/zz_generated.deepcopy.go` nor any `deploy/base/crd` change. Consequently the existing CRD cannot satisfy the suspend-default and image-rejection scenarios, while the existing generated DeepCopy code cannot deep-copy `PurgeAfter`; regeneration will produce a diff detected by the updated `verify-generated` target.",
+      "suggested_fix": "Run `make generate manifests` from `controlplane/`, commit the resulting DeepCopy, CRD, and any RBAC output in the required separate generated commit, then verify that `make verify-generated` succeeds on a clean checkout."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/cmd/operator/main.go",
+      "claim": "The new lifecycle, API-key-expiration, allowlist, cache, and readiness logic has no test changes in the packet despite multiple new boundary conditions and acceptance scenarios.",
+      "evidence": "The diff adds `parseHeadscaleDuration`, `validateAPIKeyExpiration`, `parseAllowedImageRepositories`, lifecycle range validation, and new readiness/cache helpers, but contains no `_test.go` file. The acceptance criteria specifically require zero and negative grace periods, negative and zero quarantine, and zero API-key expiration behavior; the `tests-for-new-features` warning constraint also requires tests for new behaviour.",
+      "suggested_fix": "Add table-driven unit tests for duration syntax, zero/negative values, overflow, defaults, and allowlist parsing, plus focused tests for readiness and cache selection and envtest coverage for CRD defaulting and image admission rejection."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

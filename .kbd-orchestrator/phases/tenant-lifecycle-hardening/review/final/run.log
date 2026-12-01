@@ -1,0 +1,20 @@
+[controller-delete-1] judge=k3.1-pro-highspeed verdict=BLOCK CRITICAL=1,WARNING=1 syco=[adv-gate] PASS (score=0.0803571417927742, strictness=strict)
+[controller-delete-2] judge=k3.1-pro-highspeed verdict=BLOCK CRITICAL=1,WARNING=1 syco=[adv-gate] PASS (score=0.0, strictness=strict)
+[controller-rest-1] DISPATCH-FAILED rc=3 [judge]        body: {"error":{"message":"server error: error code: 524\n","type":"ServerError","param":null,"code":null}} / [judge]       packet size — unavailable (exit 3)
+[controller-rest-2] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[pgprovision-1] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[pgprovision-2] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[ipam-1] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[verify-1] DISPATCH-FAILED rc=3 [judge]       Review remains pending; refusing to claim independent judgment. / [judge]       packet size — unavailable (exit 3)
+[workload-hsconfig-podexec-1] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[cmd-api-1] DISPATCH-FAILED rc=3 [judge]       Review remains pending; refusing to claim independent judgment. / [judge]       packet size — unavailable (exit 3)
+[deploy-ci-1] DISPATCH-FAILED rc=3 [judge]       Review remains pending; refusing to claim independent judgment. / [judge]       packet size — unavailable (exit 3)
+[e2e-harness-1] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[e2e-harness-2] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[e2e-harness-3] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[e2e-harness-4] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[e2e-harness-5] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[d06-cmd-1] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[d06-workload-hsconfig-1] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+[d06-workload-hsconfig-2] DISPATCH-FAILED rc=2 [judge]       Review remains pending; refusing to claim independent judgment. / [judge] ERROR: unusable judge output
+FINAL-REVIEW-DONE

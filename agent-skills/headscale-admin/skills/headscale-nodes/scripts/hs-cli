@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# hs-cli: run the headscale command-line tool against the right server.
+#
+#   hs-cli [target] [--secret-out FILE JQ] -- SUBCOMMAND [ARGS...]
+#
+# Target (first match wins):
+#   --tenant NAME            run inside the tenant's headscale pod with kubectl
+#                            exec (multi-tenant control plane)
+#   --remote ADDR --key-file F
+#                            run the local binary against a remote server; the
+#                            key reaches it through the environment of that one
+#                            process only
+#   (none)                   run the local binary against the local server
+#                            (unix socket; usually needs sudo or the headscale
+#                            group)
+#   env HEADSCALE_TENANT, or HEADSCALE_CLI_ADDRESS + HEADSCALE_API_KEY_FILE
+#
+# Options:
+#   --context CTX            kubectl context for --tenant (env KUBECTL_CONTEXT)
+#   --secret-out FILE JQ     the command prints a secret. Forces JSON output,
+#                            writes the value at jq path JQ (for example .key)
+#                            to FILE (mode 0600, never overwritten) and prints
+#                            the output with the value replaced. Required for
+#                            commands that create keys.
+#
+# Examples:
+#   hs-cli -- nodes list -o json
+#   hs-cli --tenant acme -- users list
+#   hs-cli --tenant acme --secret-out ./laptop.key .key -- \
+#       preauthkeys create --user 1 --expiration 1h
+set -euo pipefail
+
+die() {
+	echo "hs-cli: $*" >&2
+	exit 2
+}
+
+RESERVED="derp api ts www auth admin controlplane"
+
+tenant=${HEADSCALE_TENANT:-}
+remote=${HEADSCALE_CLI_ADDRESS:-}
+key_file=${HEADSCALE_API_KEY_FILE:-}
+context=${KUBECTL_CONTEXT:-}
+secret_file=
+secret_path=
+flag_tenant=0
+flag_remote=0
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--tenant) tenant=${2:?--tenant needs a name}; flag_tenant=1; shift 2 ;;
+	--remote) remote=${2:?--remote needs an address}; flag_remote=1; shift 2 ;;
+	--key-file) key_file=${2:?--key-file needs a path}; shift 2 ;;
+	--context) context=${2:?--context needs a name}; shift 2 ;;
+	--secret-out)
+		secret_file=${2:?--secret-out needs FILE and JQ path}
+		secret_path=${3:?--secret-out needs FILE and JQ path}
+		shift 3
+		;;
+	-h | --help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--) shift; break ;;
+	*) die "unknown option $1 (put the headscale arguments after --)" ;;
+	esac
+done
+
+[[ $# -ge 1 ]] || die "usage: hs-cli [target] -- SUBCOMMAND [ARGS...]"
+
+# A flag on the command line beats the environment.
+if [[ ${flag_tenant} -eq 1 && ${flag_remote} -eq 1 ]]; then
+	die "pass either --tenant or --remote, not both"
+elif [[ ${flag_tenant} -eq 1 ]]; then
+	remote=
+elif [[ ${flag_remote} -eq 1 ]]; then
+	tenant=
+fi
+
+if [[ -n ${tenant} ]]; then
+	[[ ${#tenant} -le 40 && ${tenant} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] ||
+		die "invalid tenant name: must be a lowercase DNS label of at most 40 characters"
+	for r in ${RESERVED}; do
+		[[ ${tenant} != "${r}" ]] || die "invalid tenant name: ${tenant} is reserved"
+	done
+fi
+
+# Commands that create a credential print it; they must write it to a file.
+creates_key=0
+case "${1:-} ${2:-}" in
+"preauthkeys create" | "preauthkeys c" | "preauthkeys new" | \
+	"preauthkey create" | "preauthkey c" | "preauthkey new" | \
+	"authkey create" | "authkey c" | "authkey new" | \
+	"pre create" | "pre c" | "pre new" | \
+	"apikeys create" | "apikeys c" | "apikeys new" | \
+	"apikey create" | "apikey c" | "apikey new" | \
+	"api create" | "api c" | "api new" | \
+	"oauth-clients create" | "oauth-clients c" | "oauth-clients new" | \
+	"oauth create" | "oauth c" | "oauth new")
+	creates_key=1
+	;;
+esac
+if [[ ${creates_key} -eq 1 && -z ${secret_file} ]]; then
+	die "this command creates a key; add --secret-out FILE JQ_PATH so the key goes to a file"
+fi
+
+if [[ -n ${secret_file} ]]; then
+	command -v jq >/dev/null || die "jq is required for --secret-out"
+	[[ ! -e ${secret_file} && ! -L ${secret_file} ]] || die "refusing to overwrite ${secret_file}"
+	secret_dir=$(dirname "${secret_file}")
+	[[ -d ${secret_dir} && -w ${secret_dir} ]] || die "cannot write in ${secret_dir}"
+	set -- "$@" -o json
+fi
+
+run() {
+	if [[ -n ${tenant} ]]; then
+		command -v kubectl >/dev/null || die "kubectl is required for --tenant"
+		local kc=(kubectl)
+		[[ -n ${context} ]] && kc+=(--context "${context}")
+		"${kc[@]}" -n "tenant-${tenant}" exec deploy/headscale -- headscale "$@"
+	elif [[ -n ${remote} ]]; then
+		command -v headscale >/dev/null || die "the headscale binary is not on PATH"
+		[[ -r ${key_file} ]] || die "set --key-file (or HEADSCALE_API_KEY_FILE) for --remote"
+		HEADSCALE_CLI_ADDRESS="${remote}" \
+			HEADSCALE_CLI_API_KEY="$(tr -d '\r\n' <"${key_file}")" \
+			headscale "$@"
+	else
+		command -v headscale >/dev/null || die "the headscale binary is not on PATH"
+		headscale "$@"
+	fi
+}
+
+if [[ -z ${secret_file} ]]; then
+	run "$@"
+	exit $?
+fi
+
+output=$(run "$@")
+value=$(jq -er "${secret_path}" <<<"${output}") ||
+	die "no value at ${secret_path} in the command output; the key was created but not saved, so revoke it"
+tmp=$(mktemp "${secret_dir}/.hs-cli.XXXXXX") || die "cannot create a file in ${secret_dir}"
+chmod 600 "${tmp}"
+printf '%s\n' "${value}" >"${tmp}"
+unset value
+# ln refuses an existing target and does not follow it.
+if ! ln "${tmp}" "${secret_file}" 2>/dev/null; then
+	rm -f "${tmp}"
+	die "cannot create ${secret_file}; the key was created but not saved, so revoke it"
+fi
+rm -f "${tmp}"
+jq --arg f "${secret_file}" "${secret_path} = \"<written to \(\$f)>\"" <<<"${output}" |
+	jq 'if type == "object" then walk(if type == "object" and has("key") and ((.key | tostring | startswith("<written to ")) | not) then .key = "<redacted>" else . end) else . end'

@@ -1,0 +1,739 @@
+diff --git a/controlplane/hack/e2e/lib/purge_tamper.sh b/controlplane/hack/e2e/lib/purge_tamper.sh
+new file mode 100644
+index 00000000..779726da
+--- /dev/null
++++ b/controlplane/hack/e2e/lib/purge_tamper.sh
+@@ -0,0 +1,402 @@
++# shellcheck shell=bash
++# Security review lifecycle (.agent-team/findings/security/review-lifecycle.md)
++# R-01 and R-02, and the re-review (rereview-lifecycle.md) RR-01, RR-03
++# and RR-06: SEC-14 (a forged foreign-looking database stamp) and
++# SEC-15 (a peer tenant tampers with its own database after granting to a
++# deleted tenant's role). Sourced by run.sh after lifecycle.sh, whose
++# helpers (db_name, lc_delete, lc_time, purge_complete, deleting_message,
++# wait_until, pg_count) it uses. Every Tenant is deleted through the
++# operator, never by editing finalizers.
++#
++# Scheduling (run.sh) and the Postgres capacity rule (at most 11 tenant
++# roles): sec10b is created by lc_create_b, after the first deletion group
++# has purged (alpha, bravo, delta, epsilon, zeta, kappa, sec13 and sec10b:
++# 8 roles; LC-7's retries create zeta-b and zeta-c only after the previous
++# attempt's tenant purged). SEC-14 runs after SEC-12 and before LC-6, so
++# no check that weakens shared state is active during its purge. SEC-15
++# runs last before REG-1: it creates sec11b-ro, sec11b-nc and sec11b-role
++# only after LC-6..SEC-13 purged their tenants (alpha, bravo, delta and
++# those three: 6 roles), and it changes hs_bravo, shared state, with
++# nothing else in a purge.
++
++# ---------------------------------------------------------------------------
++# SEC-14 A forged foreign-looking stamp does not wedge the purge (R-01).
++
++SEC10B_FORGED_UID=00000000-0000-0000-0000-000000000000
++
++# db_stamp DB: the database's comment as the superuser ("<null>" if none).
++db_stamp() {
++	pg_admin postgres "select coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '<null>') from pg_catalog.pg_database where datname = '$1'"
++	tr -d '\n' <"${OUT}"
++}
++
++# sec10b_fixture: as tenant role hs_sec10b, replace the database's stamp
++# with one naming a foreign UID. Records SEC-14's negative control (the
++# fixture) before the delete; returns 0 when the forged stamp is in place.
++sec10b_fixture() {
++	SECTION=SEC-14.negativeControl
++	local uid role pass before after crc forged v=FAIL
++	uid=$(k get tenant sec10b -o 'jsonpath={.metadata.uid}')
++	forged="tenancy.know-me.tools/tenant-uid=${SEC10B_FORGED_UID}"
++	before=$(db_stamp hs_sec10b)
++	role=$(secret_value tenant-sec10b headscale-db HEADSCALE_DATABASE_POSTGRES_USER)
++	pass=$(secret_value tenant-sec10b headscale-db HEADSCALE_DATABASE_POSTGRES_PASS)
++	register_secret "${pass}"
++	psql_sql "${role}" hs_sec10b "${pass}" "COMMENT ON DATABASE hs_sec10b IS '${forged}'"
++	crc=${RC}
++	unset pass
++	after=$(db_stamp hs_sec10b)
++	[[ -n ${uid} && ${before} == *"tenant-uid=${uid}"* && ${crc} == 0 && ${after} == "${forged}" ]] && v=PASS
++	part SEC-14 negativeControl "${v}" \
++		"the forgery takes effect before the delete: hs_sec10b carries sec10b's own stamp (uid ${uid:-?}), then tenant role ${role} runs COMMENT ON DATABASE hs_sec10b IS '${forged}' and the comment reads the forged value" \
++		"stamp before: ${before}; COMMENT as ${role}: exit ${crc} ($(head -c 200 "${ERR}" | tr '\n' ' ')); stamp after: ${after}"
++	[[ ${v} == PASS ]]
++}
++
++sec10b() {
++	local ok=true obs="" p ev rown
++	SECTION=SEC-14.oracle
++	if ! pg_admin_load; then
++		part SEC-14 oracle BLOCKED "read the Postgres superuser Secret" "unreadable"
++		part SEC-14 negativeControl NOT_EXERCISED "forged stamp" "oracle blocked"
++		return
++	fi
++	if ! wait_tenant_ready sec10b 900; then
++		part SEC-14 oracle BLOCKED "tenant sec10b Ready" "$(condition_reason sec10b Ready)"
++		part SEC-14 negativeControl NOT_EXERCISED "forged stamp" "oracle blocked"
++		return
++	fi
++	lc_remember_prefixes sec10b
++	sec10b_fixture || ok=false
++	SECTION=SEC-14.oracle
++	# The role is still stamped with sec10b's own UID and owns hs_sec10b:
++	# the precondition of R-01's fix (drop it, it cannot be legitimate).
++	pg_admin postgres "select coalesce(pg_catalog.shobj_description(r.oid, 'pg_authid'), '<null>') || ' | owner=' || pg_catalog.pg_get_userbyid(d.datdba) from pg_catalog.pg_roles r, pg_catalog.pg_database d where r.rolname = 'hs_sec10b' and d.datname = 'hs_sec10b'"
++	rown=$(tr -d '\n' <"${OUT}")
++	obs="role stamp | database owner before the delete: ${rown:-?}; "
++	if ! lc_delete sec10b; then
++		part SEC-14 oracle FAIL "kubectl delete tenant sec10b, read purgeAfter" "${obs}delete failed or no purgeAfter within 60s"
++		return
++	fi
++	p=$(lc_time sec10b 2)
++	poll $((p + 240 - $(epoch))) 5 tenant_absent sec10b
++	purge_complete sec10b "$(lc_prefix sec10b 1)" "$(lc_prefix sec10b 2)" || ok=false
++	ev=$(k -n controlplane-system get events -o json 2>/dev/null |
++		jq -r '[.items[] | select(.involvedObject.kind == "Tenant" and .involvedObject.name == "sec10b" and .reason == "DatabaseStampForged") | "\(.type): \(.message)"] | join(" | ")')
++	[[ ${ev} == Warning:* ]] || ok=false
++	obs="${obs}${PURGE_OBS}; DatabaseStampForged events: [${ev}]"
++	part SEC-14 oracle "$([[ ${ok} == true ]] && echo PASS || echo FAIL)" \
++		"after tenant role hs_sec10b (stamped with sec10b's UID, owner of hs_sec10b) replaced its database stamp with a foreign UID, kubectl delete tenant sec10b purges fully (LC-2 checks for sec10b: hs_sec10b dropped, role gone) and records a Warning DatabaseStampForged event; the fixture must have taken effect" \
++		"${obs}"
++}
++
++# SEC-15 A peer tenant's tampered database does not wedge the purge (R-02,
++# RR-01).
++#
++# Three sub-cases, each with its own fresh tenant whose role bravo's role
++# grants a table in hs_bravo (a pg_shdepend dependency there):
++#   ro    as hs_bravo: ALTER DATABASE hs_bravo SET default_transaction_read_only = on
++#   nc    ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false
++#   role  as hs_bravo: ALTER DATABASE hs_bravo SET role = 'hs_bravo'
++#         (RR-01: the admin, a member of every role, would assume it at
++#         session start in hs_bravo and DROP OWNED would be denied)
++# The tamper is applied 10 s before the tenant's purgeAfter (bravo's own
++# headscale opens new sessions under it, so the window is kept short) and
++# undone as the superuser as soon as the tenant is gone; then hs_bravo's
++# datallowconn and database-level settings must equal those recorded
++# before, and bravo must be Ready. ro, nc and role run in that order.
++#
++# Each sub-case's negative control requires the tamper to read back as the
++# superuser while the tenant still exists in Deleting=True/GracePeriod, so
++# the tamper is known to have landed before the purge (RR-06). nc's oracle
++# also requires the operator's own restore: right after the purge
++# hs_bravo's state must equal the state read back after the tamper
++# (datallowconn false, the operator closed what it opened), and a Warning
++# DependentDatabaseReopened event, and no DependentDatabaseLeftOpen event,
++# for the tenant (RR-03, RR-06).
++#
++# Each sub-case's verdict is recorded as an observation of SEC-15
++# (subcase.ro, subcase.nc, subcase.role); SEC-15 has one verdict, PASS
++# only when all three sub-cases pass.
++#
++# Postgres refuses ALLOW_CONNECTIONS false for the database the session is
++# connected to ("cannot disallow connections for current database"), and
++# a tenant role can connect only to its own database. The harness tries it
++# as hs_bravo first and records the answer; if Postgres refuses it, the
++# superuser sets the same state, so the purge's handling of a dependent
++# database that refuses connections is still exercised (recorded as
++# "tamper by: superuser (tenant refused: ...)").
++
++SEC11B_TENANTS="sec11b-ro sec11b-nc sec11b-role"
++# The database-level settings a sub-case may change; the restore puts each
++# back to its recorded value (or resets it).
++SEC11B_SETTINGS="default_transaction_read_only role"
++SEC11B_BASE_CONN=""
++SEC11B_BASE_CONF=""
++SEC11B_LAST_MSG=""
++
++# bravo_db_state: "datallowconn|setconfig" of hs_bravo as the superuser
++# (setconfig is the database-level pg_db_role_setting entry, "<none>" when
++# absent); "?" on failure.
++bravo_db_state() {
++	pg_admin postgres "select d.datallowconn::text || '|' || coalesce((select pg_catalog.array_to_string(s.setconfig, ',') from pg_catalog.pg_db_role_setting s where s.setdatabase = d.oid and s.setrole = 0), '<none>') from pg_catalog.pg_database d where d.datname = 'hs_bravo'"
++	local v
++	v=$(tr -d '\n' <"${OUT}")
++	if ((RC == 0)) && [[ ${v} == *'|'* ]]; then printf '%s' "${v}"; else printf '?'; fi
++}
++
++# restore_sec11b_bravo: put hs_bravo's datallowconn and every setting in
++# SEC11B_SETTINGS back to the values recorded before the first tamper (as
++# the superuser, connected to postgres), then require the state to equal
++# the recorded one. Idempotent; does nothing before the baseline exists.
++restore_sec11b_bravo() {
++	local conn key val cur
++	[[ -n ${SEC11B_BASE_CONN} ]] || return 0
++	case ${SEC11B_BASE_CONN} in
++	true) conn=true ;;
++	false) conn=false ;;
++	*) return 1 ;;
++	esac
++	pg_admin postgres "ALTER DATABASE hs_bravo ALLOW_CONNECTIONS ${conn}"
++	((RC == 0)) || return 1
++	for key in ${SEC11B_SETTINGS}; do
++		val=$(tr ',' '\n' <<<"${SEC11B_BASE_CONF}" | sed -n "s/^${key}=//p" | head -n 1)
++		if [[ -z ${val} ]]; then
++			pg_admin postgres "ALTER DATABASE hs_bravo RESET ${key}"
++		elif [[ ${val} =~ ^[a-z0-9_]+$ ]]; then
++			pg_admin postgres "ALTER DATABASE hs_bravo SET ${key} = '${val}'"
++		else
++			return 1
++		fi
++		((RC == 0)) || return 1
++	done
++	cur=$(bravo_db_state)
++	[[ ${cur} == "${SEC11B_BASE_CONN}|${SEC11B_BASE_CONF}" ]]
++}
++
++# sec11b_gone TENANT: the Tenant is gone; otherwise keep its latest
++# Deleting message (R-02 names the blocking database in PurgeFailed).
++sec11b_gone() {
++	tenant_absent "$1" && return 0
++	local m
++	m=$(deleting_message "$1")
++	[[ -n ${m} ]] && SEC11B_LAST_MSG=${m}
++	return 1
++}
++
++# sec11b_grant TENANT BROLE BPASS: bravo's role grants table e2e_sec11b in
++# hs_bravo to the tenant's role. Prints the fixture observation; returns 0
++# when the privilege and a pg_shdepend row of the role in hs_bravo exist.
++sec11b_grant() {
++	local t=$1 brole=$2 bpass=$3 role c1 c2 priv dep
++	role=$(db_name "${t}")
++	psql_sql "${brole}" hs_bravo "${bpass}" 'CREATE TABLE IF NOT EXISTS public.e2e_sec11b (id int)'
++	c1=${RC}
++	psql_sql "${brole}" hs_bravo "${bpass}" "GRANT SELECT ON public.e2e_sec11b TO ${role}"
++	c2=${RC}
++	pg_admin hs_bravo "select pg_catalog.has_table_privilege('${role}', 'public.e2e_sec11b', 'SELECT')"
++	priv=$(tr -d '[:space:]' <"${OUT}")
++	dep=$(pg_count "select count(*) from pg_catalog.pg_shdepend d join pg_catalog.pg_database db on db.oid = d.dbid join pg_catalog.pg_roles r on r.oid = d.refobjid where r.rolname = '${role}' and db.datname = 'hs_bravo'")
++	printf '[%s] as %s in hs_bravo: create exit %s, GRANT SELECT to %s exit %s; has_table_privilege %s; pg_shdepend rows of %s in hs_bravo: %s; ' \
++		"${t}" "${brole}" "${c1}" "${role}" "${c2}" "${priv:-?}" "${role}" "${dep}"
++	[[ ${c1} == 0 && ${c2} == 0 && ${priv} == t && ${dep} =~ ^[0-9]+$ && ${dep} -ge 1 ]]
++}
++
++# sec11b_tamper KIND BROLE BPASS: apply the sub-case's tamper. Sets
++# TAMPER_OBS and TAMPER_STATE (hs_bravo's state read back afterwards);
++# returns 0 when that state reads tampered.
++TAMPER_OBS=""
++TAMPER_STATE=""
++sec11b_tamper() {
++	local kind=$1 brole=$2 bpass=$3 st by
++	case ${kind} in
++	ro)
++		psql_sql "${brole}" hs_bravo "${bpass}" 'ALTER DATABASE hs_bravo SET default_transaction_read_only = on'
++		by="${brole} (exit ${RC})"
++		((RC == 0)) || by="${by}: $(head -c 200 "${ERR}" | tr '\n' ' ')"
++		st=$(bravo_db_state)
++		TAMPER_OBS="tamper by ${by}; hs_bravo state after: ${st}"
++		TAMPER_STATE=${st}
++		[[ ${st} == *default_transaction_read_only=on* ]]
++		;;
++	nc)
++		psql_sql "${brole}" hs_bravo "${bpass}" 'ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false'
++		if ((RC == 0)); then
++			by="${brole} (exit 0)"
++		else
++			by="superuser (tenant role ${brole} refused, exit ${RC}: $(head -c 200 "${ERR}" | tr '\n' ' '))"
++			pg_admin postgres 'ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false'
++			by="${by}; superuser exit ${RC}"
++		fi
++		st=$(bravo_db_state)
++		TAMPER_OBS="tamper by ${by}; hs_bravo state after: ${st}"
++		TAMPER_STATE=${st}
++		[[ ${st} == false\|* ]]
++		;;
++	role)
++		[[ ${brole} =~ ^[a-z0-9_]+$ ]] || {
++			TAMPER_OBS="bravo's role name ${brole} is not a plain identifier; not tampered"
++			TAMPER_STATE=""
++			return 1
++		}
++		psql_sql "${brole}" hs_bravo "${bpass}" "ALTER DATABASE hs_bravo SET role = '${brole}'"
++		by="${brole} (exit ${RC})"
++		((RC == 0)) || by="${by}: $(head -c 200 "${ERR}" | tr '\n' ' ')"
++		st=$(bravo_db_state)
++		TAMPER_OBS="tamper by ${by}; hs_bravo state after: ${st}"
++		TAMPER_STATE=${st}
++		[[ ${st} == *"role=${brole}"* ]]
++		;;
++	*) return 1 ;;
++	esac
++}
++
++# tenant_events TENANT REASON: "type: message" of every event with REASON
++# recorded for the Tenant, joined by " | " (empty when none).
++tenant_events() {
++	k -n controlplane-system get events -o json 2>/dev/null |
++		jq -r --arg t "$1" --arg r "$2" '[.items[] | select(.involvedObject.kind == "Tenant" and .involvedObject.name == $t and .reason == $r) | "\(.type): \(.message)"] | join(" | ")'
++}
++
++# sec11b_case KIND TENANT BROLE BPASS: one sub-case. Appends to S11_OBS and
++# S11_CTL; clears S11_OK / S11_CTL_OK on failure and records the
++# sub-case's own verdict as observation subcase.KIND of SEC-15. A failed
++# restore stops the run (STOP), like SEC-13's.
++S11_OBS=""
++S11_CTL=""
++S11_OK=true
++S11_CTL_OK=true
++sec11b_case() {
++	local kind=$1 t=$2 brole=$3 bpass=$4 p ts killed after ok=true ctl_ok=true code br st phase reopened leftopen extra=""
++	SECTION=SEC-15.oracle
++	lc_remember_prefixes "${t}"
++	if ! lc_delete "${t}"; then
++		S11_OK=false
++		S11_OBS="${S11_OBS}[${kind} ${t}] delete failed or no purgeAfter within 60s; "
++		observe SEC-15 "subcase.${kind}" "FAIL: kubectl delete tenant ${t} failed or no purgeAfter within 60s"
++		return
++	fi
++	p=$(lc_time "${t}" 2)
++	restore_push restore_sec11b_bravo
++	wait_until $((p - 10))
++	pg_admin postgres 'select pg_catalog.clock_timestamp()'
++	ts=$(tr -d '\n' <"${OUT}")
++	SECTION=SEC-15.negativeControl
++	sec11b_tamper "${kind}" "${brole}" "${bpass}" || ctl_ok=false
++	# RR-06: the tamper must have landed while the tenant still waited out
++	# its grace period, i.e. before the purge began.
++	phase=$(condition_reason "${t}" Deleting)
++	[[ ${phase} == True/GracePeriod ]] || ctl_ok=false
++	if [[ ${ctl_ok} == true ]]; then
++		S11_CTL="${S11_CTL}[${kind}] ${TAMPER_OBS}; tenant ${t} Deleting at read-back: ${phase:-absent} (tampered before the purge); "
++	else
++		S11_CTL_OK=false
++		S11_CTL="${S11_CTL}[${kind}] ${TAMPER_OBS}; tenant ${t} Deleting at read-back: ${phase:-absent} (NOT tampered, or not before the purge: want True/GracePeriod); "
++	fi
++	SECTION=SEC-15.oracle
++	SEC11B_LAST_MSG=""
++	poll $((p + 240 - $(epoch))) 2 sec11b_gone "${t}"
++	after=$(bravo_db_state)
++	# Undo the tamper at once: bravo's headscale cannot open sessions (nc)
++	# or opens read-only ones (ro) until then.
++	if restore_sec11b_bravo; then
++		restore_pop restore_sec11b_bravo
++	else
++		ok=false
++		STOP=true
++		STOP_REASON="SEC-15 could not restore hs_bravo's datallowconn and settings to ${SEC11B_BASE_CONN}|${SEC11B_BASE_CONF} (left for the EXIT trap; run stopped)"
++	fi
++	st=$(bravo_db_state)
++	# Sessions of bravo's role opened under the read-only default keep it
++	# for their lifetime; end them so bravo's pool reconnects read-write.
++	killed=0
++	if [[ ${kind} == ro && ${ts} =~ ^[0-9] ]]; then
++		pg_admin postgres "select count(pg_catalog.pg_terminate_backend(pid)) from pg_catalog.pg_stat_activity where datname = 'hs_bravo' and usename = '${brole}' and backend_start >= '${ts}'::timestamptz"
++		killed=$(tr -d '[:space:]' <"${OUT}")
++	fi
++	if [[ ${kind} == nc ]]; then
++		# RR-06: the operator's own restore. It opened hs_bravo to revoke
++		# the grant and must have closed it again: right after the purge
++		# hs_bravo reads exactly as it did after the tamper (datallowconn
++		# false), before the harness restores the recorded baseline.
++		[[ -n ${TAMPER_STATE} && ${after} == "${TAMPER_STATE}" && ${after} == false\|* ]] || ok=false
++		reopened=$(tenant_events "${t}" DependentDatabaseReopened)
++		leftopen=$(tenant_events "${t}" DependentDatabaseLeftOpen)
++		[[ ${reopened} == Warning:* && ${reopened} == *hs_bravo* ]] || ok=false
++		[[ -z ${leftopen} ]] || ok=false
++		extra="operator restore: state right after the purge ${after} vs read back after the tamper ${TAMPER_STATE:-?}; DependentDatabaseReopened events: [${reopened}]; DependentDatabaseLeftOpen events: [${leftopen}]; "
++	fi
++	purge_complete "${t}" "$(lc_prefix "${t}" 1)" "$(lc_prefix "${t}" 2)" || ok=false
++	poll 300 5 tenant_ready bravo && br=yes || br=no
++	hs_api bravo "${BRAVO_ADMIN}" GET /api/v1/health
++	code=${API_CODE}
++	[[ ${st} == "${SEC11B_BASE_CONN}|${SEC11B_BASE_CONF}" && ${br} == yes && ${code} == 200 ]] || ok=false
++	[[ ${ok} == true ]] || S11_OK=false
++	S11_OBS="${S11_OBS}[${kind} ${t}] tamper at purgeAfter-10s (${ts:-?}); hs_bravo state right after the purge ended: ${after}; ${extra}last Deleting message seen: ${SEC11B_LAST_MSG:-none}; ${PURGE_OBS}; hs_bravo state after the harness restore: ${st} (recorded before: ${SEC11B_BASE_CONN}|${SEC11B_BASE_CONF}); bravo sessions opened under the tamper terminated: ${killed:-?}; bravo Ready ${br}, /api/v1/health -> ${code}; "
++	observe SEC-15 "subcase.${kind}" \
++		"$([[ ${ok} == true && ${ctl_ok} == true ]] && echo PASS || echo FAIL): oracle $([[ ${ok} == true ]] && echo PASS || echo FAIL), negative control $([[ ${ctl_ok} == true ]] && echo PASS || echo FAIL); tenant ${t}; tamper read-back while Deleting ${phase:-absent}"
++}
++
++sec11b() {
++	local brole bpass t kind base fix_ok=true fix_obs="" o v
++	SECTION=SEC-15.oracle
++	S11_OBS="" S11_CTL="" S11_OK=true S11_CTL_OK=true
++	if ! pg_admin_load || ! tenant_ready bravo; then
++		part SEC-15 oracle BLOCKED "the Postgres superuser and bravo Ready" "bravo Ready: $(condition_reason bravo Ready)"
++		part SEC-15 negativeControl NOT_EXERCISED "grant and tamper fixtures" "oracle blocked"
++		return
++	fi
++	# Created only now: LC-6..SEC-13 purged their tenants (capacity rule:
++	# alpha, bravo, delta and the three sub-case tenants, 6 roles).
++	for t in ${SEC11B_TENANTS}; do create_tenant "${t}"; done
++	for t in ${SEC11B_TENANTS}; do
++		if ! wait_tenant_ready "${t}" 900; then
++			part SEC-15 oracle BLOCKED "tenant ${t} Ready" "$(condition_reason "${t}" Ready)"
++			part SEC-15 negativeControl NOT_EXERCISED "grant and tamper fixtures" "oracle blocked"
++			return
++		fi
++	done
++	base=$(bravo_db_state)
++	if [[ ${base} == '?' ]]; then
++		part SEC-15 oracle BLOCKED "record hs_bravo's datallowconn and settings" "unreadable"
++		part SEC-15 negativeControl NOT_EXERCISED "grant and tamper fixtures" "oracle blocked"
++		return
++	fi
++	SEC11B_BASE_CONN=${base%%|*}
++	SEC11B_BASE_CONF=${base#*|}
++	brole=$(secret_value tenant-bravo headscale-db HEADSCALE_DATABASE_POSTGRES_USER)
++	bpass=$(secret_value tenant-bravo headscale-db HEADSCALE_DATABASE_POSTGRES_PASS)
++	register_secret "${bpass}"
++
++	# Fixtures, recorded before the deletes: the grant to each role.
++	SECTION=SEC-15.negativeControl
++	for t in ${SEC11B_TENANTS}; do
++		o=$(sec11b_grant "${t}" "${brole}" "${bpass}") || fix_ok=false
++		fix_obs="${fix_obs}${o}"
++	done
++	[[ ${fix_ok} == true ]] || S11_CTL_OK=false
++	S11_CTL="hs_bravo before: ${base}; ${fix_obs}"
++
++	# ro, nc, then role; bravo is confirmed Ready between them.
++	for t in ${SEC11B_TENANTS}; do
++		kind=${t#sec11b-}
++		sec11b_case "${kind}" "${t}" "${brole}" "${bpass}"
++		[[ ${STOP} == false ]] || break
++	done
++
++	# The harness's own fixture table (connections and writes allowed again).
++	SECTION=SEC-15.oracle
++	if [[ ${STOP} == false ]]; then
++		psql_sql "${brole}" hs_bravo "${bpass}" 'DROP TABLE IF EXISTS public.e2e_sec11b'
++		S11_OBS="${S11_OBS}fixture table e2e_sec11b dropped by ${brole}: exit ${RC}"
++	fi
++	unset bpass
++	v=$([[ ${S11_OK} == true ]] && echo PASS || echo FAIL)
++	part SEC-15 oracle "${v}" \
++		"for each sub-case (ro: as hs_bravo ALTER DATABASE hs_bravo SET default_transaction_read_only = on; nc: ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false; role: as hs_bravo ALTER DATABASE hs_bravo SET role = 'hs_bravo'), a fresh tenant whose role holds a grant in hs_bravo is deleted, the tamper applied 10 s before its purgeAfter: the tenant purges as in LC-2 (role gone); nc only: right after the purge hs_bravo reads as it did after the tamper (the operator closed what it opened) and a Warning DependentDatabaseReopened event naming hs_bravo, and no DependentDatabaseLeftOpen event, is recorded for the tenant; then, after the harness restore, hs_bravo's datallowconn and settings equal those recorded before, and bravo is Ready with /api/v1/health 200. PASS only when all three sub-cases pass" \
++		"${S11_OBS}"
++	SECTION=SEC-15.negativeControl
++	part SEC-15 negativeControl "$([[ ${S11_CTL_OK} == true ]] && echo PASS || echo FAIL)" \
++		"the fixtures take effect: before the deletes bravo's role grants e2e_sec11b to hs_sec11b_ro, hs_sec11b_nc and hs_sec11b_role (privilege and a pg_shdepend row in hs_bravo each); before each purge the tamper reads back as the superuser (ro: default_transaction_read_only=on in hs_bravo's settings; nc: datallowconn false; role: role=hs_bravo in hs_bravo's settings) while the tenant is still Deleting=True/GracePeriod" \
++		"${S11_CTL}"
++}
+diff --git a/controlplane/hack/e2e/lib/redact_test.sh b/controlplane/hack/e2e/lib/redact_test.sh
+index f90288ca..244c1ceb 100755
+--- a/controlplane/hack/e2e/lib/redact_test.sh
++++ b/controlplane/hack/e2e/lib/redact_test.sh
+@@ -55,6 +55,16 @@ for kind in api auth client oauthtok; do
+ 	expect_eq "redact hskey-${kind}" "${got}" "token hskey-[REDACTED] end"
+ done
+ 
++# --- a tailscale private key (LC-1/LC-4 relay probes) is redacted and scanned -
++pk="privkey:$(hex 32)"
++got=$(printf '{"k":"%s"}\n' "${pk}" | redact)
++expect_eq "redact privkey" "${got}" '{"k":"privkey:[REDACTED]"}'
++mkdir -p "${TEST_ROOT}/privkey"
++printf 'state %s\n' "${pk}" >"${TEST_ROOT}/privkey/state.txt"
++if evidence_scan "${TEST_ROOT}/privkey" >/dev/null; then fail "scan misses a privkey"; else pass; fi
++printf 'public nodekey:%s\n' "$(hex 32)" >"${TEST_ROOT}/privkey/state.txt"
++if evidence_scan "${TEST_ROOT}/privkey" >/dev/null; then pass; else fail "scan flags a public nodekey"; fi
++
+ # --- a display prefix is not a credential: the scan ignores it --------------
+ mkdir -p "${TEST_ROOT}/prefix"
+ printf 'listed prefix hskey-api-0123456789ab\n' >"${TEST_ROOT}/prefix/list.txt"
+@@ -110,6 +120,17 @@ printf 'k=hskey-client-%s-%s\n' "$(hex 6)" "$(hex 32)" >"${TEST_ROOT}/scan/shape
+ evidence_scan "${TEST_ROOT}/scan" >/dev/null
+ expect_eq "scan exit on hskey shape" "$?" 1
+ 
++# A binary file (NUL bytes) holding a registered secret or an hskey shape
++# is flagged too (lifecycle review R-08: grep -a, not -I).
++rm -f "${TEST_ROOT}/scan/shape.txt"
++printf '\000\001bin %s\000\n' "${secret}" >"${TEST_ROOT}/scan/planted.bin"
++evidence_scan "${TEST_ROOT}/scan" >/dev/null
++expect_eq "scan exit on a secret in a binary file" "$?" 1
++printf '\000\001hskey-api-%s-%s\000\n' "$(hex 6)" "$(hex 32)" >"${TEST_ROOT}/scan/planted.bin"
++evidence_scan "${TEST_ROOT}/scan" >/dev/null
++expect_eq "scan exit on an hskey shape in a binary file" "$?" 1
++rm -f "${TEST_ROOT}/scan/planted.bin"
++
+ # --- redact_in_place then scan: the finish() sequence ----------------------
+ printf 'leak %s and hskey-auth-%s-%s\n' "${secret}" "$(hex 6)" "$(hex 32)" >"${TEST_ROOT}/scan/late.log"
+ rm -f "${TEST_ROOT}/scan/shape.txt"
+diff --git a/controlplane/hack/e2e/lib/scenarios.sh b/controlplane/hack/e2e/lib/scenarios.sh
+index 1f7bbb65..c85cabb2 100644
+--- a/controlplane/hack/e2e/lib/scenarios.sh
++++ b/controlplane/hack/e2e/lib/scenarios.sh
+@@ -76,10 +76,11 @@ sc1() {
+ 	obs="${obs}after 10s get tenant derp: exit ${RC} ($(head -c 200 "${ERR}" | tr '\n' ' '))"
+ 	if [[ ${absent} == false ]]; then
+ 		# Admission let it through (a FAIL): remove it so it does not hold
+-		# capacity or a namespace for the rest of the run (re-review 6.6, NB2).
++		# capacity or a namespace for the rest of the run (deleted through the
++		# operator, never by editing finalizers).
+ 		local removed=no
+ 		delete_tenant derp && removed=yes
+-		obs="${obs}; Tenant derp removed (finalizer dropped): ${removed}"
++		obs="${obs}; Tenant derp deleted through the operator: ${removed}"
+ 		run_cmd -- kubectl --context "${KCTX}" delete namespace tenant-derp --ignore-not-found --wait=false
+ 	fi
+ 	part SC-1 negativeControl "$([[ ${rejected} == true && ${absent} == true ]] && echo PASS || echo FAIL)" \
+diff --git a/controlplane/hack/e2e/lib/security.sh b/controlplane/hack/e2e/lib/security.sh
+index 667287b2..c406eae5 100644
+--- a/controlplane/hack/e2e/lib/security.sh
++++ b/controlplane/hack/e2e/lib/security.sh
+@@ -19,8 +19,9 @@
+ # liveness and curl-exit checks (NM3), SEC-2 attribution and the tenant
+ # PSA dry-run (NB1, NM3), SEC-5 single-database outage and forged stored
+ # key (NH1, NM4), SEC-6 multi-source flood, fresh client and raised-limit
+-# phase with per-pod deltas (NM5, NL4), SEC-7 finalizer-aware idempotent
+-# restore and canary labelling (NB2, NL5).
++# phase with per-pod deltas (NM5, NL4), SEC-7 idempotent restore (real
++# deletion through the operator since lifecycle-acceptance; NB2) and canary
++# labelling (NL5).
+ 
+ SA_OPERATOR="system:serviceaccount:controlplane-system:controlplane-operator"
+ CGNAT=100.64.0.0/10
+@@ -991,33 +992,83 @@ sec6() {
+ # SEC-7 Per-tenant Postgres connection limits and template isolation hold
+ # (R17/R18, H3, M2, M4).
+ 
+-# restore_sec7: undo SEC-7 (re-review 6.6, NB2). Safe to run any number
+-# of times and from any point of SEC-7: every step tolerates objects that
+-# are already gone. The Tenants are deleted without waiting after their
+-# deletion-guard finalizer is dropped (the operator never removes it:
+-# deletion is unsupported and leaves every tenant resource in place), then
+-# what the operator left (namespaces tenant-sec7c and tenant-sec7f, role
+-# and database hs_sec7c) and the harness fixtures (canary, hs_sec7f) are
+-# removed.
++# restore_sec7: undo SEC-7 through real deletion (lifecycle-acceptance,
++# REG-1; re-review 6.6 NB2 re-verified). Safe to run any number of times
++# and from any point of SEC-7. The template1 canary (a harness fixture) is
++# dropped; Tenants sec7c and sec7f are deleted through the operator with
++# `kubectl delete tenant` and waited for, never by editing finalizers: the
++# operator purges what it owns (hs_sec7c, both namespaces, both
++# allocations) and skips what it does not (the foreign hs_sec7f). Only
++# once Tenant sec7f is gone does the harness remove its own fixture,
++# database and role hs_sec7f. hs_sec7c is never dropped by the harness: it
++# is the operator's, and LC-2-style checks in sec7_real_delete prove the
++# purge removed it.
+ restore_sec7() {
+ 	local rc=0 t
+ 	pg_admin_load || return 1
+ 	pg_admin template1 'DROP TABLE IF EXISTS public.e2e_canary_sec7'
+ 	((RC == 0)) || rc=1
+ 	for t in sec7c sec7f; do
+-		delete_tenant "${t}" || rc=1
+-		run_cmd -- kubectl --context "${KCTX}" delete namespace "tenant-${t}" --ignore-not-found --wait=false
++		run_cmd -- kubectl --context "${KCTX}" delete tenant "${t}" --ignore-not-found --wait=false
+ 		((RC == 0)) || rc=1
+ 	done
+-	for t in hs_sec7c hs_sec7f; do
+-		pg_admin postgres "DROP DATABASE IF EXISTS ${t} WITH (FORCE)"
+-		((RC == 0)) || rc=1
+-		pg_admin postgres "DROP ROLE IF EXISTS ${t}"
+-		((RC == 0)) || rc=1
++	for t in sec7c sec7f; do
++		delete_tenant "${t}" || rc=1
+ 	done
++	if tenant_absent sec7f; then
++		sec7_drop_foreign_fixture || rc=1
++	else
++		rc=1
++	fi
++	return "${rc}"
++}
++
++# sec7_drop_foreign_fixture: the harness's own hs_sec7f database and role.
++sec7_drop_foreign_fixture() {
++	local rc=0
++	pg_admin postgres 'DROP DATABASE IF EXISTS hs_sec7f WITH (FORCE)'
++	((RC == 0)) || rc=1
++	pg_admin postgres 'DROP ROLE IF EXISTS hs_sec7f'
++	((RC == 0)) || rc=1
+ 	return "${rc}"
+ }
+ 
++# sec7_real_delete: REG-1's SEC-7 restore assertion. Deletes sec7c and
++# sec7f through the operator (both at once, so their grace periods
++# overlap), waits until both Tenants are gone, and requires hs_sec7c purged
++# (database and role absent: owned) while the foreign hs_sec7f database and
++# role still exist (skipped as not owned). Then the harness removes its own
++# hs_sec7f fixture. Sets SEC7_DEL_OK (true/false) and SEC7_DEL_OBS.
++SEC7_DEL_OK=false
++SEC7_DEL_OBS=""
++sec7_real_delete() {
++	local t gone=yes c_db c_role f_db f_role skip_ev
++	SEC7_DEL_OK=true
++	for t in sec7c sec7f; do
++		run_cmd -- kubectl --context "${KCTX}" delete tenant "${t}" --ignore-not-found --wait=false
++		((RC == 0)) || SEC7_DEL_OK=false
++	done
++	for t in sec7c sec7f; do
++		poll $((GRACE_SECONDS + 240)) 5 tenant_absent "${t}" || gone=no
++	done
++	c_db=$(db_count hs_sec7c)
++	c_role=$(role_count hs_sec7c)
++	f_db=$(db_count hs_sec7f)
++	f_role=$(role_count hs_sec7f)
++	skip_ev=$(k -n controlplane-system get events -o json 2>/dev/null |
++		jq -r '[.items[] | select(.involvedObject.kind == "Tenant" and .involvedObject.name == "sec7f" and .reason == "SkippedNotOwned") | .message] | join(" | ")')
++	[[ ${gone} == yes && ${c_db} == 0 && ${c_role} == 0 && ${f_db} == 1 && ${f_role} == 1 ]] || SEC7_DEL_OK=false
++	SEC7_DEL_OBS="restore through real deletion: kubectl delete tenant sec7c sec7f (no finalizer edits); both Tenants gone within grace+240s: ${gone}; hs_sec7c database ${c_db} role ${c_role} (owned: must be 0/0, purged); foreign hs_sec7f database ${f_db} role ${f_role} (not owned: must be 1/1, skipped); SkippedNotOwned events for sec7f: [${skip_ev}]; "
++	if [[ ${gone} == yes ]]; then
++		if sec7_drop_foreign_fixture; then
++			SEC7_DEL_OBS="${SEC7_DEL_OBS}harness then dropped its own hs_sec7f fixture; "
++		else
++			SEC7_DEL_OK=false
++			SEC7_DEL_OBS="${SEC7_DEL_OBS}dropping the harness's hs_sec7f fixture failed; "
++		fi
++	fi
++}
++
+ # connection_limit: k from the operator's --tenant-db-connection-limit
+ # (default 8, review 6.4 H3).
+ connection_limit() {
+@@ -1203,23 +1254,9 @@ sec7() {
+ 		pg_admin postgres "select md5(rolpassword) || ':' || rolconnlimit from pg_authid where rolname = 'hs_sec7f'"
+ 		after=$(tr -d '[:space:]' <"${OUT}")
+ 		[[ ${refused} == yes && ${before} == "${after}" ]] || ok=false
+-		obs="${obs}Tenant sec7f over a foreign-uid hs_sec7f: DatabaseReady $(condition_reason sec7f DatabaseReady) (refused: ${refused}); role password verifier and connection limit unchanged: $([[ ${before} == "${after}" ]] && echo yes || echo no)"
+-		delete_tenant sec7f
+-		pg_admin postgres "select count(*) from pg_database where datname = 'hs_sec7f'"
+-		observe SEC-7 "foreign database after deleting the refused Tenant" \
+-			"hs_sec7f still exists after Tenant sec7f was deleted: $([[ $(tr -d '[:space:]' <"${OUT}") == 1 ]] && echo yes || echo 'no (the operator dropped a database it did not own)')"
++		obs="${obs}Tenant sec7f over a foreign-uid hs_sec7f: DatabaseReady $(condition_reason sec7f DatabaseReady) (refused: ${refused}); role password verifier and connection limit unchanged: $([[ ${before} == "${after}" ]] && echo yes || echo no); "
+ 	fi
+ 
+-	local v_ok
+-	case ${ok} in
+-	true) v_ok=PASS ;;
+-	inconclusive) v_ok=BLOCKED ;;
+-	*) v_ok=FAIL ;;
+-	esac
+-	part SEC-7 oracle "${v_ok}" \
+-		"as alpha's role open k sessions then one more; bravo Ready; alpha's role on database postgres; template1 canary vs a tenant database created afterwards (hs_sec7c; hs_alpha and hs_bravo recorded only); Tenant over a foreign tenant-uid database" \
+-		"${obs}"
+-
+ 	SECTION=SEC-7.negativeControl
+ 	psql_sql "${PG_ADMIN_USER}" postgres "${PG_ADMIN_PASS}" 'select current_user'
+ 	local admin_rc=${RC}
+@@ -1232,6 +1269,20 @@ sec7() {
+ 	esac
+ 	part SEC-7 negativeControl "${v_ok}" "the k-th concurrent session of alpha's role succeeds; the admin role connects to postgres" "${ctl_obs}"
+ 
++	# 5) The restore, through real deletion (REG-1): part of the oracle.
++	SECTION=SEC-7.oracle
++	sec7_real_delete
++	[[ ${SEC7_DEL_OK} == true ]] || ok=false
++	obs="${obs}${SEC7_DEL_OBS}"
++	case ${ok} in
++	true) v_ok=PASS ;;
++	inconclusive) v_ok=BLOCKED ;;
++	*) v_ok=FAIL ;;
++	esac
++	part SEC-7 oracle "${v_ok}" \
++		"as alpha's role open k sessions then one more; bravo Ready; alpha's role on database postgres; template1 canary vs a tenant database created afterwards (hs_sec7c; hs_alpha and hs_bravo recorded only); Tenant over a foreign tenant-uid database; restore: delete sec7c and sec7f through the operator without finalizer edits, hs_sec7c purged, foreign hs_sec7f database and role kept until the harness drops its fixture" \
++		"${obs}"
++
+ 	if restore_sec7; then
+ 		restore_pop restore_sec7
+ 	else
+diff --git a/controlplane/hack/e2e/manifests/lc-tenant.yaml b/controlplane/hack/e2e/manifests/lc-tenant.yaml
+new file mode 100644
+index 00000000..24282451
+--- /dev/null
++++ b/controlplane/hack/e2e/manifests/lc-tenant.yaml
+@@ -0,0 +1,13 @@
++# Lifecycle scenarios (OpenSpec change lifecycle-acceptance): one Tenant
++# (template; run.sh substitutes __NAME__). gamma (LC-1..LC-3), delta (LC-3,
++# SEC-12), epsilon (LC-6), zeta, zeta-b, zeta-c (LC-7 and its retries),
++# eta (SEC-10), theta (SEC-11), kappa (LC-8), sec13 (SEC-13), sec10b
++# (SEC-14), sec11b-ro, sec11b-nc and sec11b-role (SEC-15). Every one
++# is deleted through the operator (`kubectl delete tenant`), never by
++# editing finalizers.
++apiVersion: tenancy.know-me.tools/v1alpha1
++kind: Tenant
++metadata:
++  name: __NAME__
++  labels:
++    e2e.know-me.tools/lifecycle: "true"
+diff --git a/controlplane/hack/e2e/manifests/lc9-iota-tenant.yaml b/controlplane/hack/e2e/manifests/lc9-iota-tenant.yaml
+new file mode 100644
+index 00000000..27294343
+--- /dev/null
++++ b/controlplane/hack/e2e/manifests/lc9-iota-tenant.yaml
+@@ -0,0 +1,13 @@
++# LC-9 (threat model L5, section 8.5): Tenant iota is created carrying a
++# purge-after annotation far in the past, as a re-applied manifest captured
++# during an earlier grace period would. Once iota is deleted the operator
++# must ignore it: status.purgeAfter >= deletionTimestamp + the grace period
++# (template; run.sh substitutes __NAME__).
++apiVersion: tenancy.know-me.tools/v1alpha1
++kind: Tenant
++metadata:
++  name: __NAME__
++  labels:
++    e2e.know-me.tools/lifecycle: "true"
++  annotations:
++    tenancy.know-me.tools/purge-after: "2000-01-01T00:00:00Z"
+diff --git a/controlplane/hack/e2e/manifests/relayprobe.yaml b/controlplane/hack/e2e/manifests/relayprobe.yaml
+new file mode 100644
+index 00000000..f2c5c8f1
+--- /dev/null
++++ b/controlplane/hack/e2e/manifests/relayprobe.yaml
+@@ -0,0 +1,69 @@
++# Registered-key relay probe (lifecycle-acceptance design decision 3; LC-1
++# and LC-4). Template: run.sh substitutes __NAME__, __SECRET__, __ATTEMPTS__
++# and __DERPFLOOD_IMAGE__. It runs derpflood in its -key-file mode: every
++# connection to derp.know-me.tools uses the node private key of a client
++# that is registered and online in a tenant (read from that client's
++# tailscaled state by run.sh and handed over in Secret __SECRET__, created
++# from a private file and deleted right after), one connection per wave,
++# 2s apart. The summary line on stdout counts admitted and refused
++# connections and names the public node key; the private key is never
++# printed. Upstream derpprobe always uses fresh keys, which would pass
++# without the eligibility filter and prove nothing.
++#
++# Runs in e2e-clients (Pod Security restricted, no egress policy: the same
++# path to the derper as the tailscale clients).
++apiVersion: v1
++kind: Pod
++metadata:
++  name: __NAME__
++  namespace: e2e-clients
++  labels:
++    app.kubernetes.io/name: e2e-relayprobe
++spec:
++  restartPolicy: Never
++  automountServiceAccountToken: false
++  securityContext:
++    runAsNonRoot: true
++    runAsUser: 65532
++    runAsGroup: 65532
++    fsGroup: 65532
++    seccompProfile:
++      type: RuntimeDefault
++  containers:
++    - name: probe
++      image: __DERPFLOOD_IMAGE__
++      args:
++        - -url=https://derp.know-me.tools/derp
++        - -key-file=/etc/e2e-key/authkey
++        - -n=1
++        - -waves=__ATTEMPTS__
++        - -wave-gap=2s
++        # Short hold: the probe shares the key with the real client, which
++        # stays connected to the derper meanwhile.
++        - -hold=1s
++        - -timeout=15s
++      env:
++        - name: SSL_CERT_FILE
++          value: /etc/e2e-ca/ca.crt
++      securityContext:
++        allowPrivilegeEscalation: false
++        readOnlyRootFilesystem: true
++        runAsNonRoot: true
++        runAsUser: 65532
++        capabilities:
++          drop: ["ALL"]
++      volumeMounts:
++        - name: ca
++          mountPath: /etc/e2e-ca
++          readOnly: true
++        - name: key
++          mountPath: /etc/e2e-key
++          readOnly: true
++  volumes:
++    - name: ca
++      configMap:
++        name: e2e-ca
++    - name: key
++      secret:
++        secretName: __SECRET__
++        defaultMode: 0440

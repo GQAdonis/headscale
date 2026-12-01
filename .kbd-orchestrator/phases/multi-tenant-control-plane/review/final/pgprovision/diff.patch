@@ -1,0 +1,952 @@
+diff --git a/controlplane/internal/pgprovision/admin.go b/controlplane/internal/pgprovision/admin.go
+new file mode 100644
+index 00000000..09b12580
+--- /dev/null
++++ b/controlplane/internal/pgprovision/admin.go
+@@ -0,0 +1,185 @@
++// Package pgprovision creates one Postgres login role and one database per
++// tenant on a shared, operator-supplied server (decision 3a).
++//
++// Security properties, in order of importance:
++//
++//   - Identifiers are validated against IdentifierPattern before any SQL
++//     runs, and are always quoted with pgx.Identifier.Sanitize.
++//   - The tenant password never travels to the server: the provisioner sends
++//     a SCRAM-SHA-256 verifier computed client side, passed as a literal
++//     through pgx's own client-side quoting (simple protocol), never by string
++//     formatting. A server with log_statement=ddl therefore logs only the
++//     verifier.
++//   - Errors never carry the admin or tenant password: the connection string
++//     is built without the password, and any error whose text contains
++//     credential material is replaced by a generic one.
++//
++// The package does not log.
++package pgprovision
++
++import (
++	"errors"
++	"fmt"
++	"net"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++
++	"github.com/jackc/pgx/v5"
++)
++
++// Keys of the operator-supplied admin Secret. Only host, user and password
++// are required.
++//
++//nolint:gosec // G101: Secret key names, not credentials.
++const (
++	AdminKeyHost     = "host"
++	AdminKeyPort     = "port"
++	AdminKeyUser     = "user"
++	AdminKeyPassword = "password"
++	AdminKeySSLMode  = "sslmode"
++	AdminKeyDBName   = "dbname"
++)
++
++// Defaults for optional admin Secret keys.
++const (
++	DefaultPort    = 5432
++	DefaultSSLMode = "require"
++	DefaultDBName  = "postgres"
++)
++
++const (
++	connectTimeoutSeconds = "10"
++	applicationName       = "headscale-controlplane"
++	redacted              = "[REDACTED]"
++
++	// Server-side bounds on every statement the provisioner runs (security
++	// review 6.4, N1): a stuck lock or a slow server cannot pin a reconcile
++	// worker. Sent as startup parameters, so they hold for the whole
++	// session.
++	statementTimeout = "30s"
++	lockTimeout      = "10s"
++)
++
++// sslModes are the libpq sslmode values pgx accepts.
++var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
++
++// ErrAdminSecretInvalid reports an admin Secret that is missing required
++// keys or holds malformed values. Its message names keys, never values.
++var ErrAdminSecretInvalid = errors.New("postgres admin secret is invalid")
++
++// Password is a credential. Its String and GoString methods redact it, so
++// formatting a struct that holds one (%v, %+v, %#v) does not leak it.
++type Password string
++
++// String implements fmt.Stringer.
++func (Password) String() string { return redacted }
++
++// GoString implements fmt.GoStringer.
++func (Password) GoString() string { return redacted }
++
++// AdminConfig holds the admin connection settings read from the admin
++// Secret.
++type AdminConfig struct {
++	Host     string
++	Port     int
++	User     string
++	Password Password
++	// SSLMode is a libpq sslmode value.
++	SSLMode string
++	// DBName is the maintenance database the provisioner connects to.
++	DBName string
++}
++
++// ParseAdminSecret builds an AdminConfig from admin Secret data. Values
++// other than the password are trimmed of surrounding whitespace.
++func ParseAdminSecret(data map[string][]byte) (AdminConfig, error) {
++	value := func(key string) string { return strings.TrimSpace(string(data[key])) }
++
++	cfg := AdminConfig{
++		Host:     value(AdminKeyHost),
++		Port:     DefaultPort,
++		User:     value(AdminKeyUser),
++		Password: Password(data[AdminKeyPassword]),
++		SSLMode:  DefaultSSLMode,
++		DBName:   DefaultDBName,
++	}
++
++	var missing []string
++
++	for key, v := range map[string]string{AdminKeyHost: cfg.Host, AdminKeyUser: cfg.User, AdminKeyPassword: string(cfg.Password)} {
++		if v == "" {
++			missing = append(missing, key)
++		}
++	}
++
++	if len(missing) > 0 {
++		slices.Sort(missing)
++
++		return AdminConfig{}, fmt.Errorf("%w: missing or empty keys %s", ErrAdminSecretInvalid, strings.Join(missing, ", "))
++	}
++
++	if raw := value(AdminKeyPort); raw != "" {
++		port, err := strconv.Atoi(raw)
++		if err != nil || port < 1 || port > 65535 {
++			return AdminConfig{}, fmt.Errorf("%w: key %s is not a TCP port", ErrAdminSecretInvalid, AdminKeyPort)
++		}
++
++		cfg.Port = port
++	}
++
++	if raw := value(AdminKeySSLMode); raw != "" {
++		if !slices.Contains(sslModes, raw) {
++			return AdminConfig{}, fmt.Errorf("%w: key %s must be one of %s",
++				ErrAdminSecretInvalid, AdminKeySSLMode, strings.Join(sslModes, ", "))
++		}
++
++		cfg.SSLMode = raw
++	}
++
++	if raw := value(AdminKeyDBName); raw != "" {
++		cfg.DBName = raw
++	}
++
++	return cfg, nil
++}
++
++// Address returns host:port.
++func (c AdminConfig) Address() string {
++	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
++}
++
++// connConfig returns a pgx configuration for user/password on database at
++// the admin server's address. The password is set on the parsed config, not
++// placed in the connection string, so parse errors cannot echo it.
++func (c AdminConfig) connConfig(user string, password Password, database string) (*pgx.ConnConfig, error) {
++	query := url.Values{}
++	query.Set("sslmode", c.SSLMode)
++	query.Set("connect_timeout", connectTimeoutSeconds)
++	query.Set("application_name", applicationName)
++
++	u := url.URL{
++		Scheme:   "postgres",
++		User:     url.User(user),
++		Host:     c.Address(),
++		Path:     "/" + database,
++		RawQuery: query.Encode(),
++	}
++
++	cfg, err := pgx.ParseConfig(u.String())
++	if err != nil {
++		return nil, fmt.Errorf("parse connection settings for %s: %w", c.Address(), err)
++	}
++
++	cfg.Password = string(password)
++	cfg.RuntimeParams["statement_timeout"] = statementTimeout
++	cfg.RuntimeParams["lock_timeout"] = lockTimeout
++
++	return cfg, nil
++}
++
++// adminConnConfig connects as the admin role to database.
++func (c AdminConfig) adminConnConfig(database string) (*pgx.ConnConfig, error) {
++	return c.connConfig(c.User, c.Password, database)
++}
+diff --git a/controlplane/internal/pgprovision/credentials.go b/controlplane/internal/pgprovision/credentials.go
+new file mode 100644
+index 00000000..acd34106
+--- /dev/null
++++ b/controlplane/internal/pgprovision/credentials.go
+@@ -0,0 +1,107 @@
++package pgprovision
++
++import (
++	"crypto/hmac"
++	"crypto/pbkdf2"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"regexp"
++)
++
++// IdentifierPattern is the only shape a role or database name may take.
++// Tenant names are DNS labels of at most 40 characters, so hs_<name> with
++// hyphens mapped to underscores always matches.
++var IdentifierPattern = regexp.MustCompile(`^hs_[a-z0-9_]{1,40}$`)
++
++// passwordBytes is the entropy of a generated password (spec: at least 32
++// bytes).
++const passwordBytes = 32
++
++// MinPasswordLength is the length of a generated password: 32 bytes in
++// unpadded base64url.
++var MinPasswordLength = base64.RawURLEncoding.EncodedLen(passwordBytes)
++
++// passwordPattern accepts only what GeneratePassword emits. Restricting the
++// alphabet to ASCII makes SASLprep normalisation the identity, which the
++// client-side SCRAM verifier relies on.
++var passwordPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
++
++// SCRAM-SHA-256 parameters, matching PostgreSQL's defaults.
++const (
++	scramIterations = 4096
++	scramSaltBytes  = 16
++)
++
++// Errors for inputs the provisioner refuses before running any SQL.
++var (
++	ErrInvalidIdentifier = errors.New("invalid postgres identifier")
++	ErrInvalidPassword   = errors.New("invalid tenant password")
++)
++
++// ValidateIdentifier reports whether name may be used as a role or database
++// name.
++func ValidateIdentifier(name string) error {
++	if !IdentifierPattern.MatchString(name) {
++		return fmt.Errorf("%w: %q does not match %s", ErrInvalidIdentifier, name, IdentifierPattern)
++	}
++
++	return nil
++}
++
++// GeneratePassword returns 32 bytes from crypto/rand as unpadded base64url.
++func GeneratePassword() string {
++	buf := make([]byte, passwordBytes)
++	// crypto/rand.Read never returns an error since Go 1.24; it aborts the
++	// program if the system source fails.
++	_, _ = rand.Read(buf)
++
++	return base64.RawURLEncoding.EncodeToString(buf)
++}
++
++// ValidatePassword reports whether password has the length and alphabet of a
++// generated password. It never includes the password in its error.
++func ValidatePassword(password string) error {
++	if len(password) < MinPasswordLength || !passwordPattern.MatchString(password) {
++		return fmt.Errorf("%w: need at least %d base64url characters", ErrInvalidPassword, MinPasswordLength)
++	}
++
++	return nil
++}
++
++// scramVerifier returns the SCRAM-SHA-256 verifier PostgreSQL stores in
++// pg_authid.rolpassword for password, with a random salt. PostgreSQL
++// accepts a verifier in CREATE/ALTER ROLE ... PASSWORD and stores it as is.
++func scramVerifier(password string) (string, error) {
++	salt := make([]byte, scramSaltBytes)
++	_, _ = rand.Read(salt)
++
++	return scramVerifierWithSalt(password, salt, scramIterations)
++}
++
++// scramVerifierWithSalt implements RFC 5802/7677 key derivation in
++// PostgreSQL's storage format:
++// SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>.
++func scramVerifierWithSalt(password string, salt []byte, iterations int) (string, error) {
++	salted, err := pbkdf2.Key(sha256.New, password, salt, iterations, sha256.Size)
++	if err != nil {
++		return "", fmt.Errorf("derive scram salted password: %w", err)
++	}
++
++	clientKey := hmacSHA256(salted, "Client Key")
++	storedKey := sha256.Sum256(clientKey)
++	serverKey := hmacSHA256(salted, "Server Key")
++
++	b64 := base64.StdEncoding.EncodeToString
++
++	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", iterations, b64(salt), b64(storedKey[:]), b64(serverKey)), nil
++}
++
++func hmacSHA256(key []byte, msg string) []byte {
++	mac := hmac.New(sha256.New, key)
++	mac.Write([]byte(msg))
++
++	return mac.Sum(nil)
++}
+diff --git a/controlplane/internal/pgprovision/ownership.go b/controlplane/internal/pgprovision/ownership.go
+new file mode 100644
+index 00000000..d6af2177
+--- /dev/null
++++ b/controlplane/internal/pgprovision/ownership.go
+@@ -0,0 +1,199 @@
++package pgprovision
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"regexp"
++)
++
++// Security review 6.4, M4 and H3: a tenant role and database are bound to
++// the Tenant object (by UID) that created them, and each tenant role holds
++// a bounded share of the server's connections.
++//
++// Re-review 6.6, NM1: CREATE DATABASE cannot run in a transaction, so the
++// database stamp can be lost if the operator is interrupted between CREATE
++// DATABASE and COMMENT ON DATABASE. The role is therefore stamped first, in
++// the same transaction that creates it, and an unstamped database is
++// accepted (and then stamped) only when it is owned by a role carrying this
++// Tenant's UID. See ownership rules in checkOwnership.
++
++// OwnerCommentPrefix starts the role and database comment that records the
++// owning Tenant UID:
++// COMMENT ON ROLE|DATABASE hs_<t> IS 'tenancy.know-me.tools/tenant-uid=<uid>'.
++const OwnerCommentPrefix = "tenancy.know-me.tools/tenant-uid="
++
++// Connection budget per tenant role (CONNECTION LIMIT).
++const (
++	// DefaultConnectionLimit is --tenant-db-connection-limit's default.
++	DefaultConnectionLimit = 8
++	// MinConnectionLimit leaves headscale at least one pooled connection
++	// (the pool is rendered as limit-1, see hsconfig).
++	MinConnectionLimit = 2
++	// capacityHeadroom is kept free for the admin role and maintenance on
++	// top of superuser_reserved_connections.
++	capacityHeadroom = 5
++)
++
++// Errors for databases and roles the provisioner refuses to touch. Both are
++// permanent: only an operator action resolves them.
++var (
++	// ErrForeignDatabase means role or database hs_<t> exists but is not
++	// provably this Tenant's (stamped with another UID, or unstamped in a
++	// way checkOwnership cannot attribute: left over from a deleted Tenant
++	// of the same name, created by someone else, or created by an operator
++	// version that did not stamp). Nothing is modified.
++	ErrForeignDatabase = errors.New("database or role belongs to another tenant object")
++	// ErrCapacity means creating one more tenant role would let tenant
++	// connection limits exceed the server's max_connections budget.
++	ErrCapacity = errors.New("postgres connection capacity exhausted")
++	// ErrInvalidOwner means the owner UID is not a UUID.
++	ErrInvalidOwner = errors.New("invalid tenant owner uid")
++	// ErrInvalidConnectionLimit means the connection limit is below
++	// MinConnectionLimit.
++	ErrInvalidConnectionLimit = errors.New("invalid tenant connection limit")
++)
++
++// uidPattern is a Kubernetes object UID (RFC 4122 text form, lowercase).
++var uidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
++
++// ValidateOwnerUID reports whether uid may be stamped on a database. The
++// value is a Kubernetes UID, so it is not secret and may be quoted.
++func ValidateOwnerUID(uid string) error {
++	if !uidPattern.MatchString(uid) {
++		return fmt.Errorf("%w: %q is not a UUID", ErrInvalidOwner, uid)
++	}
++
++	return nil
++}
++
++// ValidateConnectionLimit reports whether limit is a usable per-role
++// connection limit.
++func ValidateConnectionLimit(limit int) error {
++	if limit < MinConnectionLimit {
++		return fmt.Errorf("%w: %d is below %d", ErrInvalidConnectionLimit, limit, MinConnectionLimit)
++	}
++
++	return nil
++}
++
++// OwnerComment is the database comment that binds it to ownerUID.
++func OwnerComment(ownerUID string) string {
++	return OwnerCommentPrefix + ownerUID
++}
++
++// databaseInfo is what the provisioner needs to know about hs_<t>.
++type databaseInfo struct {
++	exists  bool
++	owner   string
++	comment string
++}
++
++func lookupDatabase(ctx context.Context, c conn, name string) (databaseInfo, error) {
++	var info databaseInfo
++
++	err := c.QueryRow(ctx,
++		`SELECT pg_catalog.pg_get_userbyid(datdba),
++		        COALESCE(pg_catalog.shobj_description(oid, 'pg_database'), '')
++		   FROM pg_catalog.pg_database WHERE datname = $1`,
++		name,
++	).Scan(&info.owner, &info.comment)
++
++	switch {
++	case isNoRows(err):
++		return databaseInfo{}, nil
++	case err != nil:
++		return databaseInfo{}, fmt.Errorf("look up database: %w", err)
++	}
++
++	info.exists = true
++
++	return info, nil
++}
++
++// checkOwnership decides, before anything is modified, whether role and
++// database name may be reconciled for ownerUID. want is OwnerComment(ownerUID).
++//
++//   - A role stamped with any other value is refused.
++//   - A database stamped with another value is refused.
++//   - A database stamped want is accepted; an unstamped role next to it is
++//     this Tenant's (created before roles were stamped) and is stamped by
++//     ensureRole.
++//   - An unstamped database is accepted only when it is owned by the role
++//     and the role is stamped want: the role is stamped in the transaction
++//     that creates it, so this is an interrupted create by this Tenant (or a
++//     pre-stamp database whose role an operator stamped by hand, see the
++//     upgrade notes in deploy/base/README.md). ensureDatabase then stamps it.
++//   - No database: an existing unstamped role is refused (it cannot be
++//     attributed to this Tenant, and reconciling it would reset its
++//     password).
++func checkOwnership(role roleInfo, db databaseInfo, name, ownerUID string) error {
++	want := OwnerComment(ownerUID)
++	roleOurs := role.exists && role.comment == want
++
++	if role.exists && role.comment != "" && !roleOurs {
++		return fmt.Errorf("%w: role %s is not stamped %s", ErrForeignDatabase, name, want)
++	}
++
++	switch {
++	case !db.exists:
++		if role.exists && !roleOurs {
++			return fmt.Errorf("%w: role %s exists without stamp %s and has no database", ErrForeignDatabase, name, want)
++		}
++	case db.comment == want:
++	case db.comment == "":
++		if !roleOurs || db.owner != name {
++			return fmt.Errorf("%w: database %s is not stamped and is not owned by role %s stamped %s",
++				ErrForeignDatabase, name, name, want)
++		}
++	default:
++		return fmt.Errorf("%w: database %s is not stamped %s", ErrForeignDatabase, name, want)
++	}
++
++	return nil
++}
++
++// stampOwner records ownerUID on the database. COMMENT takes no bind
++// parameters; the validated UID is passed as a literal through pgx's
++// client-side quoting (simple protocol), like the role password.
++func stampOwner(ctx context.Context, c conn, ident, ownerUID string) error {
++	if _, err := c.Exec(ctx, "COMMENT ON DATABASE "+ident+" IS $1", queryExecModeSimple, OwnerComment(ownerUID)); err != nil {
++		return fmt.Errorf("stamp database owner uid: %w", err)
++	}
++
++	return nil
++}
++
++// stampRole records ownerUID on the role, quoted like stampOwner.
++func stampRole(ctx context.Context, c conn, ident, ownerUID string) error {
++	if _, err := c.Exec(ctx, "COMMENT ON ROLE "+ident+" IS $1", queryExecModeSimple, OwnerComment(ownerUID)); err != nil {
++		return fmt.Errorf("stamp role owner uid: %w", err)
++	}
++
++	return nil
++}
++
++// checkCapacity refuses to create one more tenant role when every tenant
++// role (hs_*) using its full connection limit, plus the new one, would not
++// fit in max_connections minus the superuser reservation and a headroom.
++func checkCapacity(ctx context.Context, c conn, limit int) error {
++	var maxConns, reserved, roles int
++
++	err := c.QueryRow(ctx,
++		`SELECT current_setting('max_connections')::int,
++		        current_setting('superuser_reserved_connections')::int,
++		        (SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname LIKE 'hs\_%')`,
++	).Scan(&maxConns, &reserved, &roles)
++	if err != nil {
++		return fmt.Errorf("read connection capacity: %w", err)
++	}
++
++	budget := maxConns - reserved - capacityHeadroom
++	if (roles+1)*limit > budget {
++		return fmt.Errorf("%w: %d tenant roles plus one at CONNECTION LIMIT %d exceed %d usable connections "+
++			"(max_connections %d - superuser_reserved_connections %d - headroom %d)",
++			ErrCapacity, roles, limit, budget, maxConns, reserved, capacityHeadroom)
++	}
++
++	return nil
++}
+diff --git a/controlplane/internal/pgprovision/provisioner.go b/controlplane/internal/pgprovision/provisioner.go
+new file mode 100644
+index 00000000..9baed174
+--- /dev/null
++++ b/controlplane/internal/pgprovision/provisioner.go
+@@ -0,0 +1,437 @@
++package pgprovision
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
++)
++
++// roleAttributes are asserted on every tenant role: it may log in and
++// nothing else (spec: no superuser, create-database or create-role).
++const roleAttributes = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
++
++// PostgreSQL SQLSTATE codes handled explicitly.
++const (
++	sqlStateDuplicateObject   = "42710" // CREATE ROLE raced with another creator
++	sqlStateDuplicateDatabase = "42P04" // CREATE DATABASE raced with another creator
++)
++
++// closeTimeout bounds the graceful close of the admin connection.
++const closeTimeout = 5 * time.Second
++
++// conn is the subset of *pgx.Conn the provisioner uses.
++type conn interface {
++	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
++	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
++	Close(ctx context.Context) error
++}
++
++// dialFunc opens a connection.
++type dialFunc func(ctx context.Context, cfg *pgx.ConnConfig) (conn, error)
++
++func dialPgx(ctx context.Context, cfg *pgx.ConnConfig) (conn, error) {
++	c, err := pgx.ConnectConfig(ctx, cfg)
++	if err != nil {
++		return nil, err // wrapped and scrubbed by the caller
++	}
++
++	return c, nil
++}
++
++// queryExecModeSimple makes pgx quote arguments client side, for DDL that
++// cannot take bind parameters.
++const queryExecModeSimple = pgx.QueryExecModeSimpleProtocol
++
++// maintenanceDatabase is the default maintenance database. Its PUBLIC
++// CONNECT/TEMPORARY grants are revoked only when the admin Secret's dbname
++// is this one (M2); with any other dbname the revocation is skipped and the
++// controller logs that at V(1).
++const maintenanceDatabase = DefaultDBName
++
++// Provisioner ensures tenant roles and databases on one server. It opens a
++// connection per Ensure call and holds no state between calls, so a
++// Provisioner may be built per reconcile from the current admin Secret.
++type Provisioner struct {
++	admin           AdminConfig
++	dial            dialFunc
++	connectionLimit int
++}
++
++// Option configures a Provisioner.
++type Option func(*Provisioner)
++
++// WithConnectionLimit sets the CONNECTION LIMIT asserted on tenant roles;
++// values below MinConnectionLimit are refused by Ensure.
++func WithConnectionLimit(limit int) Option {
++	return func(p *Provisioner) { p.connectionLimit = limit }
++}
++
++// New returns a Provisioner for the server described by admin. The tenant
++// connection limit defaults to DefaultConnectionLimit.
++func New(admin AdminConfig, opts ...Option) *Provisioner {
++	p := &Provisioner{admin: admin, dial: dialPgx, connectionLimit: DefaultConnectionLimit}
++	for _, opt := range opts {
++		opt(p)
++	}
++
++	return p
++}
++
++// Ensure makes role and database name exist, with the role owning the
++// database, holding only LOGIN with a bounded CONNECTION LIMIT,
++// authenticating with password, and being the only non-admin role allowed
++// to connect. The database is created from template0 and stamped with
++// ownerUID (the Tenant UID).
++//
++// Order matters (security review 6.4, M4; re-review 6.6, NM1): the role
++// and database are looked up and attributed to ownerUID (checkOwnership)
++// before anything is modified, so a reused tenant name cannot reset the
++// previous owner's role password; refusals are ErrForeignDatabase. A new
++// role is created and stamped with ownerUID in one transaction, and only
++// if the server's connection budget has room for it (ErrCapacity). The
++// database is created and then stamped; if that is interrupted, the next
++// Ensure accepts the unstamped database because its owner role carries
++// ownerUID, and stamps it.
++//
++// It is idempotent: on an existing role it re-asserts the attributes, the
++// connection limit and the password; on an existing database it re-asserts
++// ownership and the CONNECT restriction.
++//
++// name, password, ownerUID and the connection limit are validated before
++// any connection is made.
++func (p *Provisioner) Ensure(ctx context.Context, name, password, ownerUID string) error {
++	if err := p.validate(name, password, ownerUID); err != nil {
++		return err
++	}
++
++	verifier, err := scramVerifier(password)
++	if err != nil {
++		return err
++	}
++
++	// scrub replaces any error that quotes credential material.
++	scrub := func(op string, err error) error {
++		return scrubbed(op, err, password, verifier, string(p.admin.Password))
++	}
++
++	cfg, err := p.admin.adminConnConfig(p.admin.DBName)
++	if err != nil {
++		return scrub("build admin connection", err)
++	}
++
++	c, err := p.dial(ctx, cfg)
++	if err != nil {
++		return scrub("connect to postgres "+p.admin.Address()+" as admin", err)
++	}
++
++	defer func() {
++		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
++		defer cancel()
++
++		_ = c.Close(closeCtx) // the connection is discarded either way
++	}()
++
++	ident := pgx.Identifier{name}.Sanitize()
++
++	db, err := lookupDatabase(ctx, c, name)
++	if err != nil {
++		return scrub("ensure database "+name, err)
++	}
++
++	role, err := lookupRole(ctx, c, name)
++	if err != nil {
++		return scrub("ensure role "+name, err)
++	}
++
++	if err := checkOwnership(role, db, name, ownerUID); err != nil {
++		return err
++	}
++
++	spec := roleSpec{name: name, ident: ident, verifier: verifier, limit: p.connectionLimit, ownerUID: ownerUID}
++	if err := ensureRole(ctx, c, role, spec); err != nil {
++		return scrub("ensure role "+name, err)
++	}
++
++	if err := ensureDatabase(ctx, c, db, name, ident, ownerUID); err != nil {
++		return scrub("ensure database "+name, err)
++	}
++
++	if err := restrictConnect(ctx, c, ident, p.admin.DBName == maintenanceDatabase); err != nil {
++		return scrub("restrict connect on database "+name, err)
++	}
++
++	return nil
++}
++
++func (p *Provisioner) validate(name, password, ownerUID string) error {
++	if err := ValidateIdentifier(name); err != nil {
++		return err
++	}
++
++	if err := ValidatePassword(password); err != nil {
++		return err
++	}
++
++	if err := ValidateOwnerUID(ownerUID); err != nil {
++		return err
++	}
++
++	return ValidateConnectionLimit(p.connectionLimit)
++}
++
++// roleInfo is what the provisioner needs to know about a tenant role.
++type roleInfo struct {
++	exists         bool
++	extraPrivilege bool
++	connLimit      int
++	comment        string
++}
++
++func lookupRole(ctx context.Context, c conn, name string) (roleInfo, error) {
++	var info roleInfo
++
++	err := c.QueryRow(ctx,
++		`SELECT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolcanlogin),
++		        rolconnlimit,
++		        COALESCE(pg_catalog.shobj_description(oid, 'pg_authid'), '')
++		   FROM pg_catalog.pg_roles WHERE rolname = $1`,
++		name,
++	).Scan(&info.extraPrivilege, &info.connLimit, &info.comment)
++
++	switch {
++	case isNoRows(err):
++		return roleInfo{}, nil
++	case err != nil:
++		return roleInfo{}, fmt.Errorf("look up role: %w", err)
++	}
++
++	info.exists = true
++
++	return info, nil
++}
++
++// roleSpec is the desired state of a tenant role.
++type roleSpec struct {
++	name     string
++	ident    string // name, quoted as an identifier
++	verifier string // SCRAM verifier, never the password
++	limit    int
++	ownerUID string
++}
++
++// ensureRole creates the role (stamped with the owner UID in the same
++// transaction) or re-asserts its stamp, attributes, connection limit and
++// password. role is the lookup checkOwnership accepted. The verifier is
++// passed as a parameter in simple-protocol mode, so pgx quotes it as a
++// literal client side; DDL cannot take bind parameters. limit is a
++// validated integer formatted with %d, never user text.
++func ensureRole(ctx context.Context, c conn, role roleInfo, spec roleSpec) error {
++	if !role.exists {
++		if err := checkCapacity(ctx, c, spec.limit); err != nil {
++			return err
++		}
++
++		created, err := createStampedRole(ctx, c, spec)
++		if err != nil || created {
++			return err
++		}
++
++		// Created concurrently: only a creator stamping the same UID wins.
++		if role, err = lookupRole(ctx, c, spec.name); err != nil {
++			return err
++		}
++
++		if role.comment != OwnerComment(spec.ownerUID) {
++			return fmt.Errorf("%w: role %s was created concurrently without stamp %s",
++				ErrForeignDatabase, spec.name, OwnerComment(spec.ownerUID))
++		}
++	}
++
++	// An unstamped role is accepted only next to a database stamped with
++	// this UID (checkOwnership); bind it to the Tenant now.
++	if role.comment == "" {
++		if err := stampRole(ctx, c, spec.ident, spec.ownerUID); err != nil {
++			return err
++		}
++	}
++
++	if role.extraPrivilege {
++		if _, err := c.Exec(ctx, "ALTER ROLE "+spec.ident+" WITH "+roleAttributes); err != nil {
++			return fmt.Errorf("reset role attributes: %w", err)
++		}
++	}
++
++	if role.connLimit != spec.limit {
++		if _, err := c.Exec(ctx, fmt.Sprintf("ALTER ROLE %s WITH CONNECTION LIMIT %d", spec.ident, spec.limit)); err != nil {
++			return fmt.Errorf("reset role connection limit: %w", err)
++		}
++	}
++
++	if _, err := c.Exec(ctx, "ALTER ROLE "+spec.ident+" WITH PASSWORD $1", queryExecModeSimple, spec.verifier); err != nil {
++		return fmt.Errorf("set role password: %w", err)
++	}
++
++	return nil
++}
++
++// createStampedRole runs CREATE ROLE and COMMENT ON ROLE in one
++// transaction, so a role never exists without its owner stamp (NM1). It
++// reports created=false, err=nil when another creator won the race
++// (duplicate_object); the transaction is then rolled back.
++func createStampedRole(ctx context.Context, c conn, spec roleSpec) (created bool, err error) {
++	if _, err := c.Exec(ctx, "BEGIN"); err != nil {
++		return false, fmt.Errorf("begin create role: %w", err)
++	}
++
++	defer func() {
++		if created {
++			return
++		}
++
++		// A failed ROLLBACK leaves the connection unusable; the next
++		// statement on it fails and Ensure discards the connection, so the
++		// rollback error itself adds nothing.
++		_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
++	}()
++
++	_, err = c.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH %s CONNECTION LIMIT %d PASSWORD $1", spec.ident, roleAttributes, spec.limit),
++		queryExecModeSimple, spec.verifier)
++
++	switch {
++	case hasSQLState(err, sqlStateDuplicateObject):
++		return false, nil
++	case err != nil:
++		return false, fmt.Errorf("create role: %w", err)
++	}
++
++	if err := stampRole(ctx, c, spec.ident, spec.ownerUID); err != nil {
++		return false, err
++	}
++
++	if _, err := c.Exec(ctx, "COMMIT"); err != nil {
++		return false, fmt.Errorf("commit create role: %w", err)
++	}
++
++	return true, nil
++}
++
++// ensureDatabase creates the database from template0 (never template1,
++// which a non-superuser could have planted objects in on PostgreSQL 14 and
++// older; security review 6.4, M2), owned by the role, and stamps it with
++// ownerUID; or, for an existing database accepted by checkOwnership, stamps
++// it if the stamp was lost (NM1) and re-asserts the owner. CREATE DATABASE
++// has no IF NOT EXISTS and cannot run in a transaction, so the catalog was
++// checked first and a concurrent duplicate is re-checked. It never changes
++// datallowconn (ALLOW_CONNECTIONS).
++func ensureDatabase(ctx context.Context, c conn, db databaseInfo, name, ident, ownerUID string) error {
++	if !db.exists {
++		_, err := c.Exec(ctx, "CREATE DATABASE "+ident+" OWNER "+ident+" TEMPLATE template0")
++		if err == nil {
++			return stampOwner(ctx, c, ident, ownerUID)
++		}
++
++		if !hasSQLState(err, sqlStateDuplicateDatabase) {
++			return fmt.Errorf("create database: %w", err)
++		}
++
++		// Created concurrently: it must be attributable to this Tenant. The
++		// role is this Tenant's by now (ensureRole ran).
++		if db, err = lookupDatabase(ctx, c, name); err != nil {
++			return err
++		}
++
++		ours := roleInfo{exists: true, comment: OwnerComment(ownerUID)}
++		if err := checkOwnership(ours, db, name, ownerUID); err != nil {
++			return err
++		}
++	}
++
++	if db.comment == "" {
++		if err := stampOwner(ctx, c, ident, ownerUID); err != nil {
++			return err
++		}
++	}
++
++	if db.owner == name {
++		return nil
++	}
++
++	if _, err := c.Exec(ctx, "ALTER DATABASE "+ident+" OWNER TO "+ident); err != nil {
++		return fmt.Errorf("set database owner: %w", err)
++	}
++
++	return nil
++}
++
++// restrictConnect removes PUBLIC's default CONNECT and TEMPORARY privileges
++// so no other tenant role can open the database, then grants CONNECT to the
++// owning role explicitly. Superusers bypass privilege checks, so the admin
++// role can still connect.
++//
++// With revokeMaintenance it also revokes PUBLIC's CONNECT and TEMPORARY on
++// the maintenance database postgres and CONNECT on template1 (M2), so a
++// tenant role can open no database but its own. Shared catalogs (role and
++// database names) stay readable from inside the tenant's own database;
++// that residual visibility is documented, not prevented.
++//
++// Every statement is idempotent.
++func restrictConnect(ctx context.Context, c conn, ident string, revokeMaintenance bool) error {
++	statements := []string{
++		"REVOKE CONNECT, TEMPORARY ON DATABASE " + ident + " FROM PUBLIC",
++		"GRANT CONNECT ON DATABASE " + ident + " TO " + ident,
++	}
++
++	if revokeMaintenance {
++		statements = append(statements,
++			"REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC",
++			"REVOKE CONNECT ON DATABASE template1 FROM PUBLIC",
++		)
++	}
++
++	for _, stmt := range statements {
++		if _, err := c.Exec(ctx, stmt); err != nil {
++			return fmt.Errorf("%s: %w", stmt, err)
++		}
++	}
++
++	return nil
++}
++
++func isNoRows(err error) bool {
++	return errors.Is(err, pgx.ErrNoRows)
++}
++
++func hasSQLState(err error, code string) bool {
++	var pgErr *pgconn.PgError
++
++	return errors.As(err, &pgErr) && pgErr.Code == code
++}
++
++// errCredentialInError replaces an error whose text contained credential
++// material.
++var errCredentialInError = errors.New("error text withheld because it contained credential material")
++
++// scrubbed wraps err with op unless its text contains any of secrets, in
++// which case the original error is dropped entirely (its chain could be
++// formatted later) and only its SQLSTATE, if any, is kept.
++func scrubbed(op string, err error, secrets ...string) error {
++	msg := err.Error()
++
++	for _, s := range secrets {
++		if s != "" && strings.Contains(msg, s) {
++			var pgErr *pgconn.PgError
++			if errors.As(err, &pgErr) {
++				return fmt.Errorf("%s: SQLSTATE %s: %w", op, pgErr.Code, errCredentialInError)
++			}
++
++			return fmt.Errorf("%s: %w", op, errCredentialInError)
++		}
++	}
++
++	return fmt.Errorf("%s: %w", op, err)
++}

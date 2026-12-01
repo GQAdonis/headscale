@@ -1,0 +1,34 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/hsconfig/safety.go",
+      "claim": "CheckServerURL accepts userinfo and other non-origin URL components, allowing credentials or an unusable server_url to be rendered into the tenant ConfigMap.",
+      "evidence": "The only URL checks are `err != nil || u.Scheme != \"https\" || u.Hostname() == \"\"`. `config.go:newServerConfig` subsequently serializes `strings.TrimRight(p.ServerURL, \"/\")` unchanged otherwise. For example, with base domain `ts.example.com`, `https://user:password@tenant.example.com` passes validation and writes the password into `server_url`, contradicting the package statement that rendered files hold no credentials and the Params contract of `https://<tenant>.<base domain>`. Paths, queries, and fragments are likewise accepted.",
+      "suggested_fix": "Reject `u.User != nil`, queries, fragments, and paths other than empty or `/`; then render a normalized origin URL rather than the original input."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/hsconfig/config.go",
+      "claim": "The diff supplies no tests for any of its new rendering, validation, workload, or image-allowlist behavior, contrary to the tests-for-new-features constraint.",
+      "evidence": "The change adds only `config.go`, `derp.go`, `derpcheck.go`, `safety.go`, `deployment.go`, `httproute.go`, and `image.go`; there is no `*_test.go` hunk. The `tests-for-new-features` constraint requires tests for new behaviour.",
+      "suggested_fix": "Add table-driven tests for URL and prefix validation, config and DERP rendering, DERP oracle failure cases, repository/tag/digest parsing and allowlist path boundaries, config hashing, suspended replicas, and Deployment/HTTPRoute security and wiring invariants."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

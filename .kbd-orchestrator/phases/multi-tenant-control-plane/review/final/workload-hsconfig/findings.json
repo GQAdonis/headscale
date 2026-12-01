@@ -1,0 +1,42 @@
+{
+  "verdict": "PASS",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/hsconfig/derpcheck.go",
+      "line": 61,
+      "claim": "SC-7 DERP oracle treats a missing derp.urls key like an empty list (false negative); the renderer always emits urls: [].",
+      "evidence": "URLs decoded as []string; Enabled uses *bool.",
+      "suggested_fix": "Decode urls as *[]string and require the key; add fixture."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/hsconfig/safety.go",
+      "line": 56,
+      "claim": "CheckServerURL/Render accept empty or non-canonical base domains (case, trailing dot).",
+      "evidence": "case-sensitive comparison; MagicDNSBaseDomain not validated in Render; inputs are operator-derived.",
+      "suggested_fix": "Validate lowercase DNS-1123 base domain; normalize before comparing."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/workload/networkpolicy.go",
+      "line": 104,
+      "claim": "Validate accepts empty PodLabels for gateway/operator peers and tenant-prefixed peer namespaces (flag misconfiguration widens the allow policy).",
+      "evidence": "PodSelector only when labels non-empty; defaults correct.",
+      "suggested_fix": "Require non-empty labels; reject tenant- prefixed peer namespaces."
+    },
+    {
+      "severity": "SUGGESTION",
+      "file": "controlplane/internal/ipam/allocator.go",
+      "line": 126,
+      "claim": "Retry backoff ignores ctx cancellation.",
+      "evidence": "retry.OnError without context.",
+      "suggested_fix": "wait.ExponentialBackoffWithContext."
+    }
+  ],
+  "mode": "diff",
+  "judge_model": "anthropic/claude-opus-5-5 (fresh-context subagent)",
+  "isolation_mode": "harness-native",
+  "producer_model": "claude-opus-5-5",
+  "cross_model_check": "same-family (fallback after Kimi 504/empty x2 and MiniMax-M3 unusable/timeout x2)"
+}

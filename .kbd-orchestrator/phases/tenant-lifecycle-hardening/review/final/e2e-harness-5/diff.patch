@@ -1,0 +1,398 @@
+diff --git a/controlplane/hack/e2e/run.sh b/controlplane/hack/e2e/run.sh
+index 95a6799b..c45db9be 100755
+--- a/controlplane/hack/e2e/run.sh
++++ b/controlplane/hack/e2e/run.sh
+@@ -1,9 +1,10 @@
+ #!/usr/bin/env bash
+-# End-to-end tenant-isolation harness (OpenSpec change
+-# tenant-isolation-acceptance, tasks 6.1 and 6.2). Read README.md first.
++# End-to-end tenant-isolation and lifecycle harness (OpenSpec changes
++# tenant-isolation-acceptance, tasks 6.1/6.2/6.5, and lifecycle-acceptance,
++# task 6.2). Read README.md first.
+ #
+-#   bash controlplane/hack/e2e/run.sh --cluster mtcp-e2e \
+-#     --evidence .kbd-orchestrator/phases/multi-tenant-control-plane/evidence/e2e.json
++#   bash controlplane/hack/e2e/run.sh --cluster tlh-e2e \
++#     --evidence .kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/<UTC stamp>/e2e.json
+ #
+ # Brings up a fresh k3d cluster with a k3d-managed registry bound to
+ # 127.0.0.1, builds the headscale, operator, derper, derpprobe and derpflood
+@@ -11,15 +12,20 @@
+ # equal the registry's), installs cert-manager and Envoy Gateway at their
+ # pinned versions, runs the /ts2021 spike, applies deploy/overlays/dev
+ # through a generated digest-pinning overlay, creates tenants alpha and
+-# bravo, joins DERP-only tailscale clients and runs SC-1..SC-11 and the
+-# security checks SEC-1..SEC-8 (task 6.5, security review 6.4), each with
+-# its oracle and negative control.
++# bravo (then gamma), joins DERP-only tailscale clients and runs SC-1..SC-11,
++# the security checks SEC-1..SEC-8 (task 6.5, security review 6.4), the
++# lifecycle scenarios LC-1..LC-9, SEC-9..SEC-13, SEC-14, SEC-15 and REG-1
++# (lifecycle-acceptance; SEC-14/SEC-15 from review-lifecycle.md R-01/R-02 and
++# rereview-lifecycle.md RR-01/RR-06),
++# each with its oracle and negative control.
+ #
+-# Evidence: the directory of --evidence is the evidence root. Each run
+-# writes a NEW folder <root>/<UTC timestamp>/ (e2e.json, README.md, logs,
+-# spike evidence, the generated overlay) and never touches earlier folders;
+-# the exact --evidence path is then refreshed as a copy of this run's
+-# e2e.json (a pointer to the latest run).
++# Evidence: when the directory of --evidence is a UTC stamp
++# (YYYYMMDDTHHMMSSZ), that directory is this run's folder: it must not
++# exist yet (or be empty), and e2e.json and README.md are written into it.
++# Otherwise the directory of --evidence is the evidence root: each run
++# writes a NEW folder <root>/<UTC timestamp>/ and the exact --evidence path
++# is refreshed as a copy of this run's e2e.json (a pointer to the latest
++# run). Earlier folders are never touched.
+ #
+ # Exit status: 0 PASS, 1 FAIL, 2 BLOCKED (tooling or infrastructure
+ # unavailable, spike failed, budget exhausted), 3 usage error.
+@@ -32,9 +38,11 @@ usage() {
+ 	cat <<'EOF'
+ usage: run.sh [--cluster NAME] [--evidence PATH] [--keep] [--k3s-image REF] [--registry-port PORT]
+ 
+-  --cluster NAME        k3d cluster name (default mtcp-e2e)
+-  --evidence PATH       evidence pointer file; its directory is the evidence root
+-                        (default .kbd-orchestrator/phases/multi-tenant-control-plane/evidence/e2e.json)
++  --cluster NAME        k3d cluster name (default tlh-e2e)
++  --evidence PATH       evidence file: <dir>/<UTC stamp>/e2e.json writes the run into that new
++                        folder; any other <dir>/<file> makes <dir> the evidence root and <file>
++                        a pointer to the latest run
++                        (default .kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/<now>/e2e.json)
+   --keep                keep the cluster and registry after the run
+   --k3s-image REF       k3s node image (default pinned in lib/bringup.sh, Kubernetes 1.35)
+   --registry-port PORT  host port of the k3d registry (default 5111)
+@@ -52,9 +60,14 @@ REPO=$(cd "${E2E_DIR}/../../.." && pwd)
+ . "${E2E_DIR}/lib/scenarios.sh"
+ # shellcheck source=lib/security.sh
+ . "${E2E_DIR}/lib/security.sh"
+-
+-CLUSTER=mtcp-e2e
+-EVIDENCE="${REPO}/.kbd-orchestrator/phases/multi-tenant-control-plane/evidence/e2e.json"
++# shellcheck source=lib/lifecycle.sh
++. "${E2E_DIR}/lib/lifecycle.sh"
++# shellcheck source=lib/purge_tamper.sh
++. "${E2E_DIR}/lib/purge_tamper.sh"
++
++PHASE=tenant-lifecycle-hardening
++CLUSTER=tlh-e2e
++EVIDENCE="${REPO}/.kbd-orchestrator/phases/${PHASE}/evidence/$(date -u +%Y%m%dT%H%M%SZ)/e2e.json"
+ KEEP=false
+ K3S_IMAGE=${K3S_IMAGE_DEFAULT}
+ REGISTRY_PORT=5111
+@@ -80,19 +93,44 @@ case ${EVIDENCE} in /*) ;; *) EVIDENCE="${PWD}/${EVIDENCE}" ;; esac
+ 
+ KCTX="k3d-${CLUSTER}"
+ REGISTRY_NAME="${CLUSTER}-registry.localhost"
+-DNS_TENANTS="alpha bravo"
++# gamma: the tenant LC-1..LC-3 delete (gamma-c1 joins it at bring-up).
++DNS_TENANTS="alpha bravo gamma"
+ SC_IDS="SC-1 SC-2 SC-3 SC-4 SC-5 SC-6 SC-7 SC-8 SC-9 SC-10 SC-11"
+-SEC_IDS="SEC-1 SEC-2 SEC-3 SEC-4 SEC-5 SEC-6 SEC-7 SEC-8"
++SEC_IDS="SEC-1 SEC-2 SEC-3 SEC-4 SEC-5 SEC-6 SEC-7 SEC-8 SEC-9 SEC-10 SEC-11 SEC-12 SEC-13 SEC-14 SEC-15"
++# LC-1..LC-7 and SEC-9 are contract scenarios; LC-8, LC-9 and SEC-10..SEC-13
++# are the threat-model section 8.5 checks (signed amendment); SEC-14 and
++# SEC-15 come from the lifecycle security review (R-01, R-02; SEC-15's role
++# sub-case from the re-review, RR-01). IDs match ^[A-Z]+-[0-9]+$.
++LC_IDS="LC-1 LC-2 LC-3 LC-4 LC-5 LC-6 LC-7 LC-8 LC-9"
++REG_IDS="REG-1"
++ALL_IDS="${SC_IDS} ${SEC_IDS} ${LC_IDS} ${REG_IDS}"
++
++# Lifecycle flags of the e2e operator (lifecycle-acceptance design decision
++# 2), applied by the generated overlay.
++E2E_DELETION_GRACE=90s
++GRACE_SECONDS=90
++E2E_PREFIX_QUARANTINE=720h
+ 
+ # --- evidence folder: new per run, never overwritten -------------------------
+ EVIDENCE_ROOT=$(dirname "${EVIDENCE}")
+-RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
+-RUN_DIR="${EVIDENCE_ROOT}/${RUN_ID}"
+-n=1
+-while [[ -e ${RUN_DIR} ]]; do
+-	RUN_DIR="${EVIDENCE_ROOT}/${RUN_ID}-${n}"
+-	n=$((n + 1))
+-done
++STAMPED=false
++if [[ $(basename "${EVIDENCE_ROOT}") =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
++	# --evidence <dir>/<UTC stamp>/e2e.json: that folder is this run's.
++	if [[ -e ${EVIDENCE_ROOT} && -n $(ls -A "${EVIDENCE_ROOT}" 2>/dev/null) ]]; then
++		echo "evidence folder ${EVIDENCE_ROOT} exists and is not empty; earlier evidence is never rewritten" >&2
++		exit 3
++	fi
++	STAMPED=true
++	RUN_DIR=${EVIDENCE_ROOT}
++else
++	RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
++	RUN_DIR="${EVIDENCE_ROOT}/${RUN_ID}"
++	n=1
++	while [[ -e ${RUN_DIR} ]]; do
++		RUN_DIR="${EVIDENCE_ROOT}/${RUN_ID}-${n}"
++		n=$((n + 1))
++	done
++fi
+ RUN_ID=$(basename "${RUN_DIR}")
+ mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/scenarios"
+ : >"${RUN_DIR}/commands.jsonl"
+@@ -108,14 +146,14 @@ chmod 600 "${WORK}/secrets"
+ : >"${WORK}/restores"
+ 
+ STARTED_AT=$(now)
+-HEADSCALE_REF="" OPERATOR_REF="" DERPER_REF="" DERPPROBE_REF="" DERPFLOOD_REF="" TAILSCALE_IMAGE="" CURL_IMAGE=""
++HEADSCALE_REF="" HEADSCALE2_REF="" OPERATOR_REF="" DERPER_REF="" DERPPROBE_REF="" DERPFLOOD_REF="" TAILSCALE_IMAGE="" CURL_IMAGE=""
+ ASSERT="${WORK}/bin/assert"
+ CHECKDERPMAP="${WORK}/bin/checkderpmap"
+ CLUSTER_CREATED=false
+ 
+ # --- freshness keys (adopted contract evidenceInvalidation) ------------------
+ freshness() {
+-	local contract="${REPO}/.kbd-orchestrator/phases/multi-tenant-control-plane/adopted-contract.json"
++	local contract="${REPO}/.kbd-orchestrator/phases/${PHASE}/adopted-contract.json"
+ 	local recorded="" recomputed="" plan_rev=""
+ 	if [[ -f ${contract} ]]; then
+ 		recorded=$(jq -r '.identity.contractDigest // ""' "${contract}")
+@@ -174,7 +212,7 @@ collect_cluster_facts() {
+ 	save_log tenant-alpha deployment/headscale headscale-alpha.log
+ 	save_log tenant-bravo deployment/headscale headscale-bravo.log
+ 	local p
+-	for p in alpha-c1 alpha-c2 bravo-c1 bravo-c2; do save_log e2e-clients "pod/${p}" "${p}.log"; done
++	for p in alpha-c1 alpha-c2 bravo-c1 bravo-c2 gamma-c1; do save_log e2e-clients "pod/${p}" "${p}.log"; done
+ 	k get pods -A -o json 2>/dev/null |
+ 		jq '[.items[] | .metadata.namespace as $ns | .status.containerStatuses[]? | {namespace: $ns, image, imageID}] | unique_by(.image)' \
+ 			>"${RUN_DIR}/images-running.json" 2>/dev/null || true
+@@ -206,7 +244,10 @@ cleanup_cluster() {
+ 
+ overall_verdict() {
+ 	local s v fail=false blocked=false incomplete=false
+-	for s in ${SC_IDS} ${SEC_IDS}; do
++	# Every scenario, earlier and lifecycle alike, must PASS in this run
++	# (spec "Final run covers every scenario"); INCONCLUSIVE counts as
++	# incomplete (BLOCKED), never as PASS.
++	for s in ${ALL_IDS}; do
+ 		v=$(jq -r .verdict "${RUN_DIR}/scenarios/${s}.json" 2>/dev/null || echo MISSING)
+ 		case ${v} in
+ 		PASS) ;;
+@@ -270,39 +311,64 @@ scan_run_dir() {
+ }
+ 
+ write_readme() {
++	local s verdicts="" pointer
++	for s in ${ALL_IDS}; do
++		verdicts="${verdicts}- ${s}: $(jq -r '.verdict // "NOT_EXERCISED"' "${RUN_DIR}/scenarios/${s}.json" 2>/dev/null || echo NOT_EXERCISED)
++"
++	done
++	if [[ ${STAMPED} == true ]]; then
++		pointer=" Its path was given by --evidence."
++	else
++		pointer=" The file $(basename "${EVIDENCE}") in the parent directory is a copy of this run's e2e.json, refreshed by every run as a pointer to the latest one."
++	fi
+ 	cat >"${RUN_DIR}/README.md" <<EOF
+ # e2e run ${RUN_ID}
+ 
+-Tenant-isolation acceptance run (OpenSpec change
+-\`tenant-isolation-acceptance\`, tasks 6.1/6.2/6.5), produced by
++Tenant-isolation and lifecycle acceptance run (OpenSpec changes
++\`tenant-isolation-acceptance\`, tasks 6.1/6.2/6.5, and
++\`lifecycle-acceptance\`, task 6.2), produced by
+ \`controlplane/hack/e2e/run.sh\`.
+ 
+ - Overall verdict: **${OVERALL}**${OVERALL_REASON:+ (${OVERALL_REASON})}
+ - Started ${STARTED_AT}, finished $(now); cluster \`${CLUSTER}\`; keep=${KEEP}
++- Operator flags of the run: \`--deletion-grace-period=${E2E_DELETION_GRACE}\`,
++  \`--prefix-quarantine=${E2E_PREFIX_QUARANTINE}\`, two replicas.
+ - \`e2e.json\` is the evidence record: freshness keys, tool and component
+-  versions, image digests (local push digest and registry digest), bring-up
+-  steps, the spike verdict, SC-1..SC-11 and SEC-1..SEC-8 (oracle, negative
+-  control, verdict, observations, every command with argv, exit code and
+-  redacted stdout/stderr excerpts), the restores run at exit, the evidence
+-  scan and the cleanup result.
+-
+-This folder is written once and never overwritten. The file
+-\`$(basename "${EVIDENCE}")\` in the parent directory is a copy of this run's
+-\`e2e.json\`, refreshed by every run as a pointer to the latest one; earlier
+-runs stay in their own dated folders.
++  versions, image digests (local push digest and registry digest, both
++  headscale builds), bring-up steps, the spike verdict, every scenario
++  (SC-1..SC-11, SEC-1..SEC-13, SEC-14, SEC-15, LC-1..LC-9, REG-1: oracle, negative control,
++  verdict, observations, every command with argv, exit code and redacted
++  stdout/stderr excerpts), the restores run at exit, the evidence scan, the
++  Tenant teardown through the operator and the cleanup result.
++- Overall PASS requires every scenario to PASS in this run; INCONCLUSIVE
++  (LC-1 and LC-4 when not every operator replica admitted the probed key
++  before the transition; LC-7 when every leader kill missed the window) is
++  never PASS. DB-1..DB-3 run as separate boundary-packet commands; the phase
++  verdict combines them with this verdict in boundary-results.json.
++
++Scenario verdicts:
++
++${verdicts}
++This folder is written once and never overwritten.${pointer} Earlier runs
++stay in their own dated folders.
+ 
+ Contents: \`scenarios/\` (per-scenario records), \`commands.jsonl\`,
+-\`steps.jsonl\`, \`logs/\` (redacted pod logs), \`spike-ts2021/\` (task 4.1
+-spike evidence), \`overlay/\` (the generated digest-pinning overlay and the
+-CoreDNS entries), \`dev-ca.crt\` (public CA certificate only), node-key
+-lists and status snapshots used by SC-4, node lists used by SC-9.
+-
+-No credential is stored: API keys, pre-auth keys and database passwords
+-were held in memory or in a private temp directory, passed to pods on
++\`steps.jsonl\`, \`logs/\` (redacted pod and operator logs, relay probe
++summaries), \`spike-ts2021/\` (task 4.1 spike evidence), \`overlay/\` (the
++generated digest-pinning overlay and the CoreDNS entries), \`dev-ca.crt\`
++(public CA certificate only), node-key lists and status snapshots used by
++SC-4, node lists used by SC-9, LC-4 and LC-5, address ledger snapshots
++(\`ledger-*.json\`, \`lc3-*\`), \`lc6-egress-patch.json\` (the NetworkPolicy
++patch that blocked operator->Postgres egress), deployment image lists of
++LC-5.
++
++No credential is stored: API keys, pre-auth keys, database passwords and
++the registered node private keys of the relay probes (LC-1, LC-4) were
++held in memory or in a private temp directory, passed to pods on
+ stdin or through short-lived Secrets, and every recorded byte went through
+ redaction. At exit every file here was redacted once more in place and
+-scanned for every registered secret (plain and base64) and for hskey-shaped
+-strings: \`evidenceScan\` in \`e2e.json\` records the result (any hit is an
++scanned for every registered secret (plain and base64), hskey-shaped and
++privkey-shaped strings: \`evidenceScan\` in \`e2e.json\` records the result (any hit is an
+ overall FAIL).
+ EOF
+ }
+@@ -319,14 +385,27 @@ finish_restores() {
+ 	RESTORE_FAILED=false
+ 	run_pending_restores
+ 	# Key Secrets of the e2e clients never outlive the run, whatever path
+-	# ended it (they are labelled by key_secret).
++	# ended it: every Secret labelled by key_secret, then (security review
++	# lifecycle R-07) every e2e-clients Secret whose name ends in -key,
++	# labelled or not.
+ 	SECTION=restore
+ 	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete secret -l e2e.know-me.tools/key=true --ignore-not-found
+-	local del_rc=${RC} v=PASS
+-	[[ ${RESTORE_FAILED} == true || ${del_rc} != 0 ]] && v=FAIL
+-	RESTORES_JSON=$(jq -cn --arg v "${v}" --argjson delrc "${del_rc}" \
++	local del_rc=${RC} named_rc=0 names v=PASS
++	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients get secrets -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}'
++	if ((RC != 0)); then
++		named_rc=${RC}
++	else
++		names=$(grep -E -- '-key$' "${OUT}" | tr '\n' ' ')
++		if [[ -n ${names// /} ]]; then
++			# shellcheck disable=SC2086 # names is a deliberate word list of Secret names.
++			run_cmd -- kubectl --context "${KCTX}" -n e2e-clients delete secret ${names} --ignore-not-found
++			named_rc=${RC}
++		fi
++	fi
++	[[ ${RESTORE_FAILED} == true || ${del_rc} != 0 || ${named_rc} != 0 ]] && v=FAIL
++	RESTORES_JSON=$(jq -cn --arg v "${v}" --argjson delrc "${del_rc}" --argjson namedrc "${named_rc}" \
+ 		--slurpfile run <(jq -Rc . "${WORK}/restores-run") \
+-		'{verdict: $v, run: $run, keySecretsDeleted: ($delrc == 0)}')
++		'{verdict: $v, run: $run, keySecretsDeleted: ($delrc == 0 and $namedrc == 0)}')
+ }
+ 
+ finish() {
+@@ -336,8 +415,13 @@ finish() {
+ 	if [[ ${CLUSTER_CREATED} == true ]]; then
+ 		finish_restores
+ 		collect_cluster_facts
++		# Every Tenant left is deleted through the operator and waited for
++		# (never by editing finalizers) before the cluster goes.
++		if k get --raw /version >/dev/null 2>&1; then teardown_tenants; fi
+ 	fi
+ 	cleanup_cluster
++	CLEANUP_JSON=$(jq -c --argjson t "${TEARDOWN_JSON}" \
++		'. + {tenantTeardown: $t} | if $t.verdict == "FAIL" then .verdict = "FAIL" else . end' <<<"${CLEANUP_JSON}")
+ 	rm -rf "${E2E_DIR}/.work/${RUN_ID}"
+ 	[[ -f ${WORK}/freshness.json ]] || freshness
+ 	# Redact in place and scan before the record is assembled, so the scan
+@@ -351,7 +435,7 @@ finish() {
+ 
+ 	local scen="${WORK}/scenarios.jsonl" s
+ 	: >"${scen}"
+-	for s in ${SC_IDS} ${SEC_IDS}; do
++	for s in ${ALL_IDS}; do
+ 		if [[ -f ${RUN_DIR}/scenarios/${s}.json ]]; then
+ 			jq -c . "${RUN_DIR}/scenarios/${s}.json" >>"${scen}"
+ 		else
+@@ -373,6 +457,8 @@ finish() {
+ 		--slurpfile registry <(cat "${RUN_DIR}/registry-binding.json" 2>/dev/null || echo 'null') \
+ 		--slurpfile running <(cat "${RUN_DIR}/images-running.json" 2>/dev/null || echo 'null') \
+ 		--arg tailscale "${TAILSCALE_IMAGE}" --arg curl "${CURL_IMAGE}" \
++		--arg hs1 "${HEADSCALE_REF}" --arg hs2 "${HEADSCALE2_REF}" \
++		--arg grace "${E2E_DELETION_GRACE}" --arg quarantine "${E2E_PREFIX_QUARANTINE}" \
+ 		--arg certManager "${CERT_MANAGER_VERSION}" --arg envoyGateway "${ENVOY_GATEWAY_VERSION}" \
+ 		--slurpfile steps <(jq -s . "${RUN_DIR}/steps.jsonl") \
+ 		--arg bringup "${BRINGUP_VERDICT}" --arg bringupReason "${BRINGUP_REASON}" \
+@@ -385,12 +471,15 @@ finish() {
+ 		'{
+ 		  schemaVersion: 1,
+ 		  kind: "mtcp.e2e-evidence",
+-		  change: "tenant-isolation-acceptance",
++		  change: "lifecycle-acceptance",
++		  changes: ["tenant-isolation-acceptance", "lifecycle-acceptance"],
+ 		  runId: $runId, startedAt: $started, finishedAt: $finished,
+-		  statusVocabulary: ["PASS", "FAIL", "BLOCKED", "NOT_EXERCISED"],
++		  statusVocabulary: ["PASS", "FAIL", "BLOCKED", "NOT_EXERCISED", "INCONCLUSIVE"],
++		  operatorLifecycleFlags: {deletionGracePeriod: $grace, prefixQuarantine: $quarantine, replicas: 2},
+ 		  invocation: {argv: $argv, cluster: $cluster, evidence: $evidence, keep: $keep},
+ 		  freshnessKeys: ($fresh[0] + {
+ 		    images: {built: $built[0], upstream: $upstream[0], tailscaleClient: $tailscale, curl: $curl,
++		             headscaleDefault: $hs1, headscaleUpgrade: $hs2,
+ 		             k3sNode: {ref: $k3s, pinnedBy: "committed-digest"}, running: $running[0], registry: $registry[0]},
+ 		    versions: {certManager: $certManager, envoyGateway: $envoyGateway, kubernetes: $kver[0], helmReleases: $helm[0],
+ 		               k3d: ([$tools[0][] | select(.tool == "k3d") | .version][0] // null)}
+@@ -400,12 +489,16 @@ finish() {
+ 		    "operator started with --zap-log-level=debug (generated overlay) so /verify decisions are logged per node key (SC-7)",
+ 		    "images pinned by k3d registry digest through a generated overlay; committed overlays unchanged",
+ 		    "headscale-image set through configMapGenerator behavior: replace (immutable operator config) in the generated overlay",
+-		    "operator egress to the API server: NetworkPolicy controlplane-operator-apiserver-egress patched to the cluster kubernetes Service IP and endpoint IPs (replaces the dev overlay 0.0.0.0/0 on 443/6443)"
++		    "operator egress to the API server: NetworkPolicy controlplane-operator-apiserver-egress patched to the cluster kubernetes Service IP and endpoint IPs (replaces the dev overlay 0.0.0.0/0 on 443/6443)",
++		    "operator args --deletion-grace-period=90s and --prefix-quarantine=720h added by the generated overlay; --allowed-image-repositories left at its default (the repository of --headscale-image), which admits the second headscale build (same repository, tag e2e-b)",
++		    "relay probes of LC-1/LC-4 use the derpflood image in -key-file mode with a registered client'"'"'s node private key read from its tailscaled state (redacted, never stored)"
+ 		  ],
+ 		  bringup: {verdict: $bringup, reason: $bringupReason, steps: $steps[0]},
+ 		  spikeTs2021: {verdict: $spike, evidence: "spike-ts2021/"},
+ 		  scenarios: $scenarios[0],
+-		  securityChecks: {source: ".agent-team/findings/security/review-6.4.md", ids: ($scenarios[0] | map(select(.id | startswith("SEC-"))) | map(.id))},
++		  securityChecks: {source: ".agent-team/findings/security/review-6.4.md; threat-model.md section 8.5 (SEC-10..SEC-13); review-lifecycle.md R-01/R-02 (SEC-14, SEC-15); rereview-lifecycle.md RR-01/RR-06 (SEC-15)", ids: ($scenarios[0] | map(select(.id | startswith("SEC-"))) | map(.id))},
++		  lifecycle: {source: ".kbd-orchestrator/phases/tenant-lifecycle-hardening/plan.md Contract binding; threat-model.md section 8.5 (LC-8, LC-9)",
++		              ids: ($scenarios[0] | map(select(.id | startswith("LC-") or startswith("REG-"))) | map(.id))},
+ 		  restores: $restores,
+ 		  evidenceScan: $evidenceScan,
+ 		  cleanup: $cleanup,
+@@ -426,7 +519,7 @@ finish() {
+ 			"${RUN_DIR}/e2e.json" | redact >"${RUN_DIR}/e2e.json.tmp" && mv "${RUN_DIR}/e2e.json.tmp" "${RUN_DIR}/e2e.json"
+ 		write_readme
+ 	fi
+-	cp "${RUN_DIR}/e2e.json" "${EVIDENCE}"
++	if [[ ${STAMPED} != true ]]; then cp "${RUN_DIR}/e2e.json" "${EVIDENCE}"; fi
+ 	rm -rf "${WORK}"
+ 
+ 	log "overall ${OVERALL}${OVERALL_REASON:+: ${OVERALL_REASON}}; evidence ${RUN_DIR}/e2e.json (pointer ${EVIDENCE})"
+@@ -497,4 +590,27 @@ run_scenario SEC-5 "Admin keys are not minted on database failure; replaced keys
+ run_scenario SEC-6 "A /verify flood cannot deny service to other tenants (R14)" sec6
+ run_scenario SEC-7 "Per-tenant Postgres connection limits and template isolation hold (R17/R18)" sec7
+ run_scenario SEC-8 "Evidence contains no credential material (R10/R21)" sec8
++
++# Lifecycle (lifecycle-acceptance task 6.2; order and overlaps in
++# lib/lifecycle.sh). SEC-8 ran first so its event scan sees the topology of
++# the earlier phase; the exit scan covers everything.
++run_scenario SEC-9 "Operator namespace deletion is confined" sec9
++lc_prepare
++run_scenario LC-1 "Delete quiesces and holds data" lc1
++run_scenario LC-9 "The grace clock is not shortened by the purge-after annotation (L5)" lc9
++run_scenario LC-2 "Purge after grace releases everything" lc2
++run_scenario SEC-10 "A nulled database stamp does not wedge the purge (L3)" sec10
++run_scenario SEC-11 "A cross-database grant does not wedge the purge (L4)" sec11
++run_scenario LC-3 "Released prefixes are quarantined" lc3
++lc_create_b
++run_scenario LC-4 "Suspend denies, resume restores" lc4
++run_scenario LC-5 "Per-tenant upgrade rolls forward" lc5
++run_scenario SEC-12 "A non-allowlisted image override is refused (L14)" sec12
++run_scenario SEC-14 "A forged foreign-looking database stamp does not wedge the purge (R-01)" sec10b
++run_scenario LC-6 "Purge with Postgres unreachable never half-releases" lc6
++run_scenario LC-7 "Leader loss mid-purge releases exactly once" lc7
++run_scenario LC-8 "A malformed quarantine key holds the purge at the release step (L7)" lc8
++run_scenario SEC-13 "The purge does not delete a namespace without the guard binding (L2)" sec13
++run_scenario SEC-15 "A peer tenant's tampered database does not wedge the purge (R-02, RR-01)" sec11b
++run_scenario REG-1 "Previous scenarios still pass" reg1
+ exit 0

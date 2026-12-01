@@ -1,0 +1,21 @@
+{
+  "name": "headscale-tenancy",
+  "version": "0.1.0",
+  "description": "Run the headscale multi-tenant control plane on Kubernetes from an AI agent: create a tenant, join devices, suspend, upgrade and delete tenants, operate the shared relay, and diagnose failures.",
+  "author": {
+    "name": "GQAdonis",
+    "url": "https://github.com/GQAdonis"
+  },
+  "homepage": "https://github.com/GQAdonis/headscale/tree/main/agent-skills",
+  "repository": "https://github.com/GQAdonis/headscale",
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "headscale",
+    "tailscale",
+    "multi-tenant",
+    "kubernetes",
+    "operator",
+    "vpn",
+    "devops"
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "assessment.md",
+      "claim": "The adopted isolation acceptance criteria treat tailnet IPs as tenant-unique even though per-tenant prefix allocation is never assessed, making the netmap and reachability checks invalid when independent instances allocate overlapping addresses.",
+      "evidence": "The required checks say \"(3) X's netmap (`tailscale status --json`) contains no Y node keys or IPs\" and \"(4) an X client's attempt to reach Y's tailnet IP fails.\" Neither the per-tenant config analysis nor the open questions requires disjoint tenant prefixes. If X and Y assign the same IP, X's isolated netmap still contains Y's IP value, and the ping can reach an X node rather than testing a path to Y.",
+      "suggested_fix": "Assess and specify per-tenant prefix/IPAM behavior. Make netmap isolation assertions primarily node-key-based rather than raw-IP-based; either configure disjoint prefixes for a meaningful cross-tenant reachability test or define a different data-plane isolation check for overlapping-address configurations."
+    },
+    {
+      "severity": "WARNING",
+      "file": "assessment.md",
+      "claim": "G-05's shared-DERP requirement lacks the gap analysis needed to determine what the plan must deploy or configure.",
+      "evidence": "The assessment only says \"using external shared derpers avoids that\" and lists \"shared external DERP\" as the supported environment. It never establishes whether a shared DERP service already exists, whether `deploy/` must provide one, or how tenant instances receive its DERP-map, TLS, and authentication configuration; none of the open questions covers this. The supplied file tree also contains `Dockerfile.derper` and `derp-example.yaml`, but neither existing asset is evaluated.",
+      "suggested_fix": "Add an explicit shared-DERP implementation-status entry covering reuse of the existing derper assets, service ownership, per-tenant DERP configuration, TLS/authentication, and whether deployment is in scope; record any unresolved operator decision as an open question."
+    },
+    {
+      "severity": "WARNING",
+      "file": "assessment.md",
+      "claim": "The assessment cites a round-1 findings artifact that the packet explicitly reports as missing, so the claimed review closure is not auditable.",
+      "evidence": "The artifact states \"Findings: `review/assess/findings.json`\" and says all three findings were accepted and addressed, while `cited_paths` contains \"MISSING  review/assess/findings.json\". Only the pre-revision assessment is reported as existing.",
+      "suggested_fix": "Restore the findings JSON at the phase's review path or correct the reference, and ensure the recorded findings and their resolutions support the statement that all three were addressed."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

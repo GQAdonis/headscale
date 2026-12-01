@@ -1,0 +1,664 @@
+diff --git a/.github/workflows/controlplane.yml b/.github/workflows/controlplane.yml
+new file mode 100644
+index 00000000..f987c065
+--- /dev/null
++++ b/.github/workflows/controlplane.yml
+@@ -0,0 +1,119 @@
++# Module-scoped CI for the nested controlplane module and deploy/ (D-03).
++#
++# Root workflows run `go build ./...` / `go test ./...` from the repository
++# root, which never descends into controlplane/ (its own go.mod). This
++# workflow is the only CI that builds, vets, tests and lints the operator
++# and renders deploy/.
++#
++# Fork-only: this file is excluded when preparing upstream headscale pull
++# requests (operator decision 6). Replaces the former controlplane/ci/controlplane.yml.
++name: controlplane
++
++on:
++  push:
++    paths:
++      - "controlplane/**"
++      - "deploy/**"
++      - "gen/client/v1/**"
++      - ".github/workflows/controlplane.yml"
++  pull_request:
++    paths:
++      - "controlplane/**"
++      - "deploy/**"
++      - "gen/client/v1/**"
++      - ".github/workflows/controlplane.yml"
++
++permissions:
++  contents: read
++
++concurrency:
++  group: controlplane-${{ github.ref }}
++  cancel-in-progress: true
++
++defaults:
++  run:
++    working-directory: controlplane
++
++jobs:
++  go:
++    name: build, vet, test
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-go@v6
++        with:
++          # The Go version comes from the module's own go.mod.
++          go-version-file: controlplane/go.mod
++          cache-dependency-path: controlplane/go.sum
++
++      - name: go mod tidy is clean
++        run: go mod tidy && git diff --exit-code -- go.mod go.sum
++
++      - name: generated code and manifests are current (incl. untracked output)
++        run: make verify-generated
++
++      - name: build
++        run: go build ./...
++
++      - name: vet
++        run: go vet ./...
++
++      - name: import guard (controlplane-isolated-from-core)
++        run: ./hack/check-imports.sh
++
++      - name: test (unit + envtest)
++        run: make test
++
++      - name: postgres integration (ephemeral container; fails if Docker is missing)
++        run: make test-postgres
++
++      - name: race
++        run: make test-race
++
++  lint:
++    name: golangci-lint
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-go@v6
++        with:
++          go-version-file: controlplane/go.mod
++          cache-dependency-path: controlplane/go.sum
++      - uses: golangci/golangci-lint-action@v8
++        with:
++          version: v2.15.0
++          working-directory: controlplane
++          args: --timeout 5m
++
++  deploy:
++    name: kustomize render
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-go@v6
++        with:
++          go-version-file: controlplane/go.mod
++          cache-dependency-path: controlplane/go.sum
++
++      - name: install kustomize
++        run: |
++          GOBIN="${RUNNER_TEMP}/bin" go install sigs.k8s.io/kustomize/kustomize/v5@v5.7.1
++          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
++
++      - name: install PyYAML
++        run: python3 -m pip install --user pyyaml
++
++      - name: kustomize build every entry point
++        working-directory: .
++        run: |
++          set -euo pipefail
++          for d in deploy/base deploy/overlays/*/; do
++            echo "kustomize build ${d}"
++            kustomize build "${d}" >/dev/null
++          done
++
++      - name: rendered policy checks (deploy-renders, no-credentials-in-deploy)
++        run: ./hack/check-deploy.sh ../deploy
++
++      - name: ServiceMonitor relabel check and negative control (DB-1)
++        run: ./hack/check_monitoring_render.sh
+diff --git a/controlplane/hack/check_monitoring_render.sh b/controlplane/hack/check_monitoring_render.sh
+new file mode 100755
+index 00000000..62fb3eaa
+--- /dev/null
++++ b/controlplane/hack/check_monitoring_render.sh
+@@ -0,0 +1,106 @@
++#!/usr/bin/env bash
++# DB-1 (W-12): the tenant ServiceMonitor keeps tenant targets.
++#
++# The final relabel rule of every headscale-tenants endpoint must drop only
++# targets whose tenant label is empty. The Prometheus Operator omits an
++# empty `regex` from the relabel config it generates, and Prometheus then
++# defaults it to (.*), so a rule written with `regex: ""` (or none) drops
++# every target. This check asserts, on the rendered manifests, that the
++# final rule:
++#   - reads __meta_kubernetes_service_label_tenant and has action drop;
++#   - states a non-empty regex;
++#   - matches the empty value and no non-empty tenant value, evaluated
++#     fully anchored as Prometheus does (^(?:regex)$).
++#
++# It runs the check twice:
++#   1. on `kustomize build deploy/overlays/dev-monitoring`: must PASS;
++#   2. on controlplane/hack/fixtures/servicemonitor-prefix.yaml, the pre-fix
++#      ServiceMonitor: must FAIL (negative control: proves the check can
++#      detect the defect).
++# The script exits non-zero if either expectation is not met.
++#
++# Requires kustomize and python3 (with PyYAML) on PATH. Run from anywhere.
++set -euo pipefail
++
++here=$(cd "$(dirname "$0")" && pwd)
++repo=$(cd "${here}/../.." && pwd)
++overlay="${repo}/deploy/overlays/dev-monitoring"
++fixture="${here}/fixtures/servicemonitor-prefix.yaml"
++
++# check_relabel reads manifests on stdin and exits 0 only when every
++# headscale-tenants ServiceMonitor endpoint ends with a correct drop rule.
++read -r -d '' check_relabel <<'PY' || true
++import re
++import sys
++
++import yaml
++
++SOURCE = "__meta_kubernetes_service_label_tenant"
++NON_EMPTY_SAMPLES = ["alpha", "team-a", "a", " ", "tenant-x", "0"]
++
++
++def fail(msg):
++    print(f"FAIL: {msg}", file=sys.stderr)
++    sys.exit(1)
++
++
++monitors = [
++    doc
++    for doc in yaml.safe_load_all(sys.stdin)
++    if isinstance(doc, dict)
++    and doc.get("kind") == "ServiceMonitor"
++    and (doc.get("metadata") or {}).get("name") == "headscale-tenants"
++]
++if not monitors:
++    fail("no ServiceMonitor headscale-tenants rendered")
++
++for sm in monitors:
++    endpoints = (sm.get("spec") or {}).get("endpoints") or []
++    if not endpoints:
++        fail("ServiceMonitor headscale-tenants has no endpoints")
++    for i, ep in enumerate(endpoints):
++        rules = ep.get("relabelings") or []
++        if not rules:
++            fail(f"endpoint {i} has no relabelings")
++        last = rules[-1]
++        if last.get("sourceLabels") != [SOURCE]:
++            fail(f"endpoint {i}: final rule sourceLabels {last.get('sourceLabels')!r}, want [{SOURCE}]")
++        if str(last.get("action", "")).lower() != "drop":
++            fail(f"endpoint {i}: final rule action {last.get('action')!r}, want drop")
++        regex = last.get("regex")
++        if not isinstance(regex, str) or regex == "":
++            fail(f"endpoint {i}: final rule regex is {regex!r}; an omitted or empty regex "
++                 "is dropped by the Prometheus Operator and defaults to (.*), dropping every target")
++        try:
++            anchored = re.compile(f"^(?:{regex})$")
++        except re.error as err:
++            fail(f"endpoint {i}: regex {regex!r} does not compile: {err}")
++        if not anchored.match(""):
++            fail(f"endpoint {i}: regex {regex!r} does not match an empty tenant label")
++        for value in NON_EMPTY_SAMPLES:
++            if anchored.match(value):
++                fail(f"endpoint {i}: regex {regex!r} matches non-empty tenant {value!r}; it would drop tenant targets")
++
++print("ok: final relabel rule drops only targets with an empty tenant label")
++PY
++
++status=0
++
++echo "== kustomize build ${overlay#"${repo}/"} (must pass)"
++rendered=$(kustomize build "${overlay}")
++if python3 -c "${check_relabel}" <<<"${rendered}"; then
++	echo "PASS: rendered overlay keeps tenant targets"
++else
++	echo "ERROR: rendered overlay fails the relabel check" >&2
++	status=1
++fi
++
++echo "== ${fixture#"${repo}/"} (negative control, must fail)"
++if python3 -c "${check_relabel}" <"${fixture}"; then
++	echo "ERROR: the check accepted the pre-fix fixture; it cannot detect W-12" >&2
++	status=1
++else
++	echo "PASS: the check rejects the pre-fix fixture"
++fi
++
++exit "${status}"
+diff --git a/controlplane/hack/check_rendered.py b/controlplane/hack/check_rendered.py
+index 616d7fe5..0f06cdd9 100755
+--- a/controlplane/hack/check_rendered.py
++++ b/controlplane/hack/check_rendered.py
+@@ -29,6 +29,14 @@
+   tenant-namespace-identity (incl. the PSA pin, NB1),
+   controlplane-operator-rolebinding-scope and tenant-service-type (NM2) are
+   rendered, each with a Deny binding (and, as above, unnamespaced).
++- SEC-9 (release-tenant-resources): tenant-namespace-identity keeps
++  failurePolicy Fail and matches namespace DELETE, and its binding does not
++  narrow the operations it covers (no matchResources), so the operator's
++  namespace deletes are confined by the policy.
++- Threat model L2: the operator ClusterRole may only `get` the
++  ValidatingAdmissionPolicy and binding named tenant-namespace-identity
++  (it checks them before every namespace delete) and holds nothing else
++  in admissionregistration.k8s.io.
+ 
+ Usage: kustomize build deploy/base | check_rendered.py deploy/base
+ """
+@@ -157,6 +165,13 @@ def operator_clusterrole_violations(kind, name, doc):
+         for r in sorted(resources & READ_ONLY_CLUSTER_RESOURCES):
+             if verbs - READ_VERBS:
+                 problems.append(f"ClusterRole/{name}: grants {sorted(verbs - READ_VERBS)} on {r} cluster-wide (B1)")
++        if "admissionregistration.k8s.io" in (rule.get("apiGroups") or []):
++            if not resources <= NAMESPACE_GUARD_RESOURCES or verbs != {"get"} or \
++                    (rule.get("resourceNames") or []) != [NAMESPACE_POLICY]:
++                problems.append(
++                    f"ClusterRole/{name}: admissionregistration.k8s.io may only grant get on "
++                    f"{sorted(NAMESPACE_GUARD_RESOURCES)} named {NAMESPACE_POLICY} (L2), "
++                    f"got {sorted(verbs)} on {sorted(resources)} names {rule.get('resourceNames')}")
+     return problems
+ 
+ 
+@@ -212,6 +227,29 @@ def operator_namespace_violations(docs):
+         if d.get("kind") == "ValidatingAdmissionPolicyBinding" and d["metadata"].get("name") in REQUIRED_OPERATOR_POLICIES:
+             if "Deny" not in ((d.get("spec") or {}).get("validationActions") or []):
+                 problems.append(f"ValidatingAdmissionPolicyBinding/{d['metadata']['name']}: must use validationActions Deny")
++    problems.extend(namespace_delete_violations(docs))
++    return problems
++
++
++NAMESPACE_POLICY = "tenant-namespace-identity"
++NAMESPACE_GUARD_RESOURCES = {"validatingadmissionpolicies", "validatingadmissionpolicybindings"}
++
++
++def namespace_delete_violations(docs):
++    """SEC-9: the namespace identity policy fails closed and covers DELETE."""
++    problems = []
++    for d in docs:
++        name = d["metadata"].get("name")
++        spec = d.get("spec") or {}
++        if d.get("kind") == "ValidatingAdmissionPolicy" and name == NAMESPACE_POLICY:
++            if spec.get("failurePolicy") != "Fail":
++                problems.append(f"ValidatingAdmissionPolicy/{name}: must keep failurePolicy Fail (SEC-9)")
++            rules = (spec.get("matchConstraints") or {}).get("resourceRules") or []
++            if not any("namespaces" in (r.get("resources") or []) and "DELETE" in (r.get("operations") or []) for r in rules):
++                problems.append(f"ValidatingAdmissionPolicy/{name}: must match namespace DELETE (SEC-9)")
++        if d.get("kind") == "ValidatingAdmissionPolicyBinding" and name == NAMESPACE_POLICY:
++            if spec.get("matchResources"):
++                problems.append(f"ValidatingAdmissionPolicyBinding/{name}: must not narrow matchResources (SEC-9: it must cover namespace DELETE)")
+     return problems
+ 
+ 
+diff --git a/controlplane/hack/fixtures/ci-broken-on.yml b/controlplane/hack/fixtures/ci-broken-on.yml
+new file mode 100644
+index 00000000..79875c2c
+--- /dev/null
++++ b/controlplane/hack/fixtures/ci-broken-on.yml
+@@ -0,0 +1,126 @@
++# DB-3 negative control: a copy of .github/workflows/controlplane.yml whose
++# `on:` block is broken (an unknown event name, and a paths filter given as
++# a string instead of a list). actionlint MUST fail on this file:
++#   ! actionlint controlplane/hack/fixtures/ci-broken-on.yml
++# It lives outside .github/workflows so GitHub never runs it.
++# Module-scoped CI for the nested controlplane module and deploy/ (D-03).
++#
++# Root workflows run `go build ./...` / `go test ./...` from the repository
++# root, which never descends into controlplane/ (its own go.mod). This
++# workflow is the only CI that builds, vets, tests and lints the operator
++# and renders deploy/.
++#
++# Fork-only: this file is excluded when preparing upstream headscale pull
++# requests (operator decision 6). Replaces the former controlplane/ci/controlplane.yml.
++name: controlplane
++
++on:
++  pushh:
++    paths:
++      - "controlplane/**"
++      - "deploy/**"
++      - "gen/client/v1/**"
++      - ".github/workflows/controlplane.yml"
++  pull_request:
++    paths: "controlplane/**"
++  pull_request_target:
++    paths:
++      - "controlplane/**"
++      - "deploy/**"
++      - "gen/client/v1/**"
++      - ".github/workflows/controlplane.yml"
++
++permissions:
++  contents: read
++
++concurrency:
++  group: controlplane-${{ github.ref }}
++  cancel-in-progress: true
++
++defaults:
++  run:
++    working-directory: controlplane
++
++jobs:
++  go:
++    name: build, vet, test
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-go@v6
++        with:
++          # The Go version comes from the module's own go.mod.
++          go-version-file: controlplane/go.mod
++          cache-dependency-path: controlplane/go.sum
++
++      - name: go mod tidy is clean
++        run: go mod tidy && git diff --exit-code -- go.mod go.sum
++
++      - name: generated code and manifests are current (incl. untracked output)
++        run: make verify-generated
++
++      - name: build
++        run: go build ./...
++
++      - name: vet
++        run: go vet ./...
++
++      - name: import guard (controlplane-isolated-from-core)
++        run: ./hack/check-imports.sh
++
++      - name: test (unit + envtest)
++        run: make test
++
++      - name: postgres integration (ephemeral container; fails if Docker is missing)
++        run: make test-postgres
++
++      - name: race
++        run: make test-race
++
++  lint:
++    name: golangci-lint
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-go@v6
++        with:
++          go-version-file: controlplane/go.mod
++          cache-dependency-path: controlplane/go.sum
++      - uses: golangci/golangci-lint-action@v8
++        with:
++          version: v2.6
++          working-directory: controlplane
++          args: --timeout 5m
++
++  deploy:
++    name: kustomize render
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-go@v6
++        with:
++          go-version-file: controlplane/go.mod
++          cache-dependency-path: controlplane/go.sum
++
++      - name: install kustomize
++        run: |
++          GOBIN="${RUNNER_TEMP}/bin" go install sigs.k8s.io/kustomize/kustomize/v5@v5.7.1
++          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
++
++      - name: install PyYAML
++        run: python3 -m pip install --user pyyaml
++
++      - name: kustomize build every entry point
++        working-directory: .
++        run: |
++          set -euo pipefail
++          for d in deploy/base deploy/overlays/*/; do
++            echo "kustomize build ${d}"
++            kustomize build "${d}" >/dev/null
++          done
++
++      - name: rendered policy checks (deploy-renders, no-credentials-in-deploy)
++        run: ./hack/check-deploy.sh ../deploy
++
++      - name: ServiceMonitor relabel check and negative control (DB-1)
++        run: ./hack/check_monitoring_render.sh
+diff --git a/controlplane/hack/fixtures/servicemonitor-prefix.yaml b/controlplane/hack/fixtures/servicemonitor-prefix.yaml
+new file mode 100644
+index 00000000..145504dc
+--- /dev/null
++++ b/controlplane/hack/fixtures/servicemonitor-prefix.yaml
+@@ -0,0 +1,40 @@
++# DB-1 negative control (W-12): the ServiceMonitor as it was before the
++# fix. Its final relabel rule has an empty regex, which the Prometheus
++# Operator omits from the generated relabel config, so Prometheus defaults
++# it to (.*) and the rule drops every target. The render check
++# (controlplane/hack/check_monitoring_render.sh) must FAIL on this file.
++apiVersion: monitoring.coreos.com/v1
++kind: ServiceMonitor
++metadata:
++  name: headscale-tenants
++  # The operator namespace; namespaceSelector.any reaches every tenant.
++  namespace: controlplane-system
++  labels:
++    app.kubernetes.io/name: headscale-tenants
++spec:
++  namespaceSelector:
++    any: true
++  selector:
++    matchExpressions:
++      - key: app.kubernetes.io/name
++        operator: In
++        values: ["headscale"]
++      - key: tenant
++        operator: Exists
++      - key: tenancy.know-me.tools/tenant
++        operator: Exists
++  endpoints:
++    - port: metrics
++      path: /metrics
++      interval: 30s
++      scheme: http
++      relabelings:
++        # Every series carries the tenant it came from.
++        - sourceLabels: [__meta_kubernetes_service_label_tenant]
++          targetLabel: tenant
++          action: replace
++        # Drop targets whose tenant label is empty (defensive; the selector
++        # already requires the label).
++        - sourceLabels: [__meta_kubernetes_service_label_tenant]
++          regex: ""
++          action: drop
+diff --git a/deploy/base/README.md b/deploy/base/README.md
+index d12901a3..9621a6cd 100644
+--- a/deploy/base/README.md
++++ b/deploy/base/README.md
+@@ -48,9 +48,15 @@ upgrade until an administrator vouches for them once:
+ 2. Database (`DatabaseRefused`). Stamp the role; the operator then accepts
+    the unstamped database it owns and stamps that itself:
+ 
++   The role and database are named `hs_` plus the Tenant name with every
++   hyphen mapped to an underscore (`team-a` → `hs_team_a`), as
++   `internal/naming` derives them; the raw name would neither name the role
++   nor be valid unquoted SQL:
++
+    ```sh
++   db=hs_$(printf '%s' "$t" | tr '-' '_')
+    psql -h <postgres> -U <admin> -d postgres \
+-     -c "COMMENT ON ROLE hs_${t} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
++     -c "COMMENT ON ROLE ${db} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
+    ```
+ 
+    Do this only for a role and database you know belong to this Tenant
+diff --git a/deploy/base/admission/tenant-namespace-identity.yaml b/deploy/base/admission/tenant-namespace-identity.yaml
+index a9a19407..2078fba8 100644
+--- a/deploy/base/admission/tenant-namespace-identity.yaml
++++ b/deploy/base/admission/tenant-namespace-identity.yaml
+@@ -30,13 +30,21 @@
+ #      privileged hostPath pod and read node credentials (re-review 6.6,
+ #      NB1). Others' writes are not constrained here: cluster admins may
+ #      still change these labels deliberately.
++#   5. the operator may DELETE only a namespace named tenant-<t> that carries
++#      tenant label <t> and a tenant-uid annotation (release-tenant-resources
++#      decision 8, SEC-9). Its ClusterRole holds cluster-wide
++#      `namespaces delete` for the tenant purge, and RBAC cannot scope that
++#      by name prefix or label. DELETE is evaluated against oldObject (object
++#      is null); rules 1-4 apply to CREATE and UPDATE only, so deletes by
++#      anyone else are not constrained here.
+ # The operator is identified by its ServiceAccount username; installing it
+ # under another namespace or ServiceAccount needs an overlay patching
+ # variables.isOperator (and controlplane-operator-rolebinding-scope).
+ #
+ # Requires ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+ # Kubernetes 1.30+). failurePolicy Fail: if the policy cannot be evaluated
+-# the write is refused.
++# the write (or delete) is refused. The binding below has no matchResources,
++# so it covers every operation the policy matches, DELETE included.
+ apiVersion: admissionregistration.k8s.io/v1
+ kind: ValidatingAdmissionPolicy
+ metadata:
+@@ -47,14 +55,17 @@ spec:
+     resourceRules:
+       - apiGroups: [""]
+         apiVersions: ["v1"]
+-        operations: ["CREATE", "UPDATE"]
++        operations: ["CREATE", "UPDATE", "DELETE"]
+         resources: ["namespaces"]
+   variables:
+     - name: isOperator
+       expression: "request.userInfo.username == 'system:serviceaccount:controlplane-system:controlplane-operator'"
++    - name: isDelete
++      expression: "request.operation == 'DELETE'"
++    # object is null on DELETE; newT and newUID are then ''.
+     - name: newT
+       expression: >-
+-        has(object.metadata.labels) && 'tenancy.know-me.tools/tenant' in object.metadata.labels
++        object != null && has(object.metadata.labels) && 'tenancy.know-me.tools/tenant' in object.metadata.labels
+         ? object.metadata.labels['tenancy.know-me.tools/tenant'] : ''
+     - name: oldT
+       expression: >-
+@@ -62,34 +73,34 @@ spec:
+         ? oldObject.metadata.labels['tenancy.know-me.tools/tenant'] : ''
+     - name: newUID
+       expression: >-
+-        has(object.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in object.metadata.annotations
++        object != null && has(object.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in object.metadata.annotations
+         ? object.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
+     - name: oldUID
+       expression: >-
+         oldObject != null && has(oldObject.metadata.annotations) && 'tenancy.know-me.tools/tenant-uid' in oldObject.metadata.annotations
+         ? oldObject.metadata.annotations['tenancy.know-me.tools/tenant-uid'] : ''
+   validations:
+-    - expression: "variables.isOperator || (variables.newT == variables.oldT && variables.newUID == variables.oldUID)"
++    - expression: "variables.isDelete || variables.isOperator || (variables.newT == variables.oldT && variables.newUID == variables.oldUID)"
+       message: "only the controlplane operator may set or change the tenancy.know-me.tools/tenant label or tenant-uid annotation"
+       reason: Forbidden
+     # Rule 1b: on UPDATE an already-set label or UID is immutable for
+     # everyone, the operator included (rule 1 already fixes them for others).
+     - expression: >-
+-        oldObject == null ||
++        variables.isDelete || oldObject == null ||
+         ((variables.oldT == '' || variables.newT == variables.oldT) &&
+         (variables.oldUID == '' || variables.newUID == variables.oldUID))
+       message: "an already-set tenancy.know-me.tools/tenant label or tenant-uid annotation cannot be changed or removed"
+       reason: Forbidden
+-    - expression: "variables.newT == '' || object.metadata.name == 'tenant-' + variables.newT"
++    - expression: "variables.isDelete || variables.newT == '' || object.metadata.name == 'tenant-' + variables.newT"
+       messageExpression: "'the tenancy.know-me.tools/tenant label ' + variables.newT + ' is only allowed on namespace tenant-' + variables.newT"
+       reason: Forbidden
+-    - expression: "!variables.isOperator || object.metadata.name.startsWith('tenant-')"
++    - expression: "variables.isDelete || !variables.isOperator || object.metadata.name.startsWith('tenant-')"
+       message: "the controlplane operator may only create or update tenant-* namespaces"
+       reason: Forbidden
+     # After rule 3 so a non-tenant namespace reports rule 3's message (the
+     # API server returns the first failed validation).
+     - expression: >-
+-        !variables.isOperator ||
++        variables.isDelete || !variables.isOperator ||
+         (has(object.metadata.labels) &&
+         'pod-security.kubernetes.io/enforce' in object.metadata.labels &&
+         object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+@@ -97,6 +108,13 @@ spec:
+         object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
+       message: "the controlplane operator must keep pod-security.kubernetes.io/enforce=restricted and enforce-version=latest on tenant namespaces"
+       reason: Forbidden
++    # Rule 5 (SEC-9): the operator deletes only its own tenant namespaces.
++    - expression: >-
++        !variables.isDelete || !variables.isOperator ||
++        (variables.oldT != '' && variables.oldUID != '' &&
++        oldObject.metadata.name == 'tenant-' + variables.oldT)
++      message: "the controlplane operator may only delete tenant-<name> namespaces labelled tenancy.know-me.tools/tenant=<name> with a tenant-uid annotation"
++      reason: Forbidden
+ ---
+ apiVersion: admissionregistration.k8s.io/v1
+ kind: ValidatingAdmissionPolicyBinding
+diff --git a/deploy/base/rbac/role.yaml b/deploy/base/rbac/role.yaml
+index f6bb984a..3d6adb46 100644
+--- a/deploy/base/rbac/role.yaml
++++ b/deploy/base/rbac/role.yaml
+@@ -10,10 +10,20 @@ rules:
+   - namespaces
+   verbs:
+   - create
++  - delete
+   - get
+   - list
+   - patch
+   - watch
++- apiGroups:
++  - admissionregistration.k8s.io
++  resourceNames:
++  - tenant-namespace-identity
++  resources:
++  - validatingadmissionpolicies
++  - validatingadmissionpolicybindings
++  verbs:
++  - get
+ - apiGroups:
+   - apps
+   resources:
+diff --git a/deploy/base/rbac/tenant-workload/role.yaml b/deploy/base/rbac/tenant-workload/role.yaml
+index b98e3f1c..40ec1b3d 100644
+--- a/deploy/base/rbac/tenant-workload/role.yaml
++++ b/deploy/base/rbac/tenant-workload/role.yaml
+@@ -79,6 +79,14 @@ rules:
+   - create
+   - patch
+   - update
++- apiGroups:
++  - gateway.networking.k8s.io
++  resourceNames:
++  - headscale
++  resources:
++  - httproutes
++  verbs:
++  - delete
+ - apiGroups:
+   - networking.k8s.io
+   resources:
+diff --git a/deploy/components/monitoring/servicemonitor.yaml b/deploy/components/monitoring/servicemonitor.yaml
+index daf0f09b..8f6083c6 100644
+--- a/deploy/components/monitoring/servicemonitor.yaml
++++ b/deploy/components/monitoring/servicemonitor.yaml
+@@ -29,7 +29,12 @@ spec:
+           targetLabel: tenant
+           action: replace
+         # Drop targets whose tenant label is empty (defensive; the selector
+-        # already requires the label).
++        # already requires the label). The regex must be stated and
++        # non-empty (W-12): the Prometheus Operator omits an empty regex
++        # from the generated relabel config, Prometheus then defaults it to
++        # (.*), and the rule drops every target. Prometheus anchors relabel
++        # regexes, so ^$ matches only the empty value.
++        # controlplane/hack/check_monitoring_render.sh asserts this rule.
+         - sourceLabels: [__meta_kubernetes_service_label_tenant]
+-          regex: ""
++          regex: "^$"
+           action: drop

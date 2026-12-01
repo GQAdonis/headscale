@@ -1,0 +1,11 @@
+{
+  "stage": "assess",
+  "completedAt": "2026-11-10T23:04:30Z",
+  "outputs": [
+    "assessment.md"
+  ],
+  "nextStage": "analyze",
+  "summaryForNext": "Greenfield: no controlplane/deploy/docs/specs exist; core is ready (/ts2021, HTTP /api/v1 + gen/client/v1; gRPC was removed, so G-02, team prompts and two constraints are stale). Plan must decide: API-key bootstrap, replace vs go.work, Postgres source, ingress/TLS, per-tenant metrics, shared DERP (single -verify-client-url), disjoint per-tenant IP prefixes. Build blocked by toolchain (go 1.27.1 < 1.27.3, GOTOOLCHAIN=local). Adversarial review (Kimi k3.1-pro-highspeed), two rounds: round 1 CRITICAL (root ./... checks skip the nested controlplane module) fixed; round 2 CRITICAL (overlapping tailnet IPs invalidate IP-based isolation checks) plus WARNINGs (shared DERP gap analysis, round-1 findings reference) addressed but not re-vetted (cap reached); see 'Unresolved review findings'.",
+  "skipped": false,
+  "skipReason": null
+}
