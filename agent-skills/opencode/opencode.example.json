@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "skills": [
+    "./agent-skills/headscale-admin/skills",
+    "./agent-skills/headscale-tenancy/skills"
+  ],
+  "mcp": {
+    "headscale": {
+      "type": "local",
+      "command": ["headscale-mcp"],
+      "enabled": true
+    }
+  }
+}

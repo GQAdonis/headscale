@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "headscale": {
+      "command": "headscale-mcp",
+      "args": []
+    }
+  }
+}

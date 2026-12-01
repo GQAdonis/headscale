@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# tenant: manage Tenant objects of the headscale multi-tenant control plane.
+#
+#   tenant [--context CTX] COMMAND [ARGS...]
+#
+# Read-only:
+#   list                         all tenants with Ready, hostname and prefix
+#   status NAME                  hostname, prefixes, image, purge time and one
+#                                line per condition (type, status, reason, message)
+#   wait NAME [TIMEOUT]          wait for Ready (default 10m)
+#   health NAME                  HTTP status of https://<hostname>/health
+#   check-name NAME              validate a name before creating it
+#
+# Changing:
+#   create NAME                  create the Tenant and wait for Ready
+#   suspend NAME | resume NAME   stop or restart the tenant's headscale
+#   set-image NAME IMAGE         per-tenant headscale image, pinned by digest;
+#                                IMAGE "" returns to the operator's image
+#   extend-purge NAME RFC3339    move a deleted tenant's purge time later
+#   delete NAME --confirm NAME   quiesce now, purge after the grace period.
+#                                Irreversible; the name must be repeated.
+#
+# Needs kubectl with cluster-administrator access. The kubectl context comes
+# from --context or KUBECTL_CONTEXT, otherwise the current context.
+set -euo pipefail
+
+RESERVED="derp api ts www auth admin controlplane"
+
+die() {
+	echo "tenant: $*" >&2
+	exit 2
+}
+
+context=${KUBECTL_CONTEXT:-}
+# --context may appear anywhere; everything else is positional.
+positional=()
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--context) context=${2:?--context needs a name}; shift 2 ;;
+	--context=*) context=${1#--context=}; shift ;;
+	*) positional+=("$1"); shift ;;
+	esac
+done
+set -- "${positional[@]+"${positional[@]}"}"
+
+# args N: the command takes exactly N arguments after its name.
+args() {
+	[[ ${nargs} -eq $1 ]] || die "${cmd} takes $1 argument(s), got ${nargs} (see --help)"
+}
+
+kc() {
+	if [[ -n ${context} ]]; then
+		kubectl --context "${context}" "$@"
+	else
+		kubectl "$@"
+	fi
+}
+
+check_name() {
+	local name=$1 r
+	[[ ${#name} -le 40 ]] || die "name ${name} is longer than 40 characters"
+	[[ ${name} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] ||
+		die "name ${name} must be a lowercase DNS label (a-z, 0-9, -; no leading or trailing hyphen)"
+	for r in ${RESERVED}; do
+		[[ ${name} != "${r}" ]] || die "name ${name} is reserved"
+	done
+}
+
+need_name() {
+	[[ -n ${1:-} ]] || die "a tenant name is required"
+	check_name "$1"
+}
+
+status() {
+	local name=$1
+	kc get tenant "${name}" -o json | jq -r '
+		"name:        \(.metadata.name)",
+		"hostname:    \(.status.hostname // "-")",
+		"namespace:   \(.status.namespace // "-")",
+		"ipv4 / ipv6: \(.status.ipv4Prefix // "-") / \(.status.ipv6Prefix // "-")",
+		"image:       \(.status.headscaleImage // "-")",
+		"suspend:     \(.spec.suspend // false)",
+		"deleting:    \(.metadata.deletionTimestamp // "no")",
+		"purgeAfter:  \(.status.purgeAfter // "-")",
+		"conditions:",
+		(.status.conditions // [] | sort_by(.type)[] |
+			"  \(.type)\t\(.status)\t\(.reason)\t\(.message // "")")'
+}
+
+command -v kubectl >/dev/null || die "kubectl is required"
+command -v jq >/dev/null || die "jq is required"
+
+cmd=${1:-}
+[[ -n ${cmd} ]] || die "usage: tenant [--context CTX] COMMAND [ARGS...] (see --help)"
+shift
+nargs=$#
+
+case "${cmd}" in
+-h | --help | help)
+	sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+	;;
+list)
+	args 0
+	kc get tenants
+	;;
+status)
+	args 1
+	need_name "${1:-}"
+	status "$1"
+	;;
+wait)
+	[[ ${nargs} -eq 1 || ${nargs} -eq 2 ]] || die "wait takes NAME [TIMEOUT]"
+	need_name "${1:-}"
+	kc wait --for=condition=Ready "tenant/$1" --timeout="${2:-10m}"
+	;;
+health)
+	args 1
+	need_name "${1:-}"
+	host=$(kc get tenant "$1" -o jsonpath='{.status.hostname}')
+	[[ -n ${host} ]] || die "Tenant $1 has no hostname yet"
+	curl --silent --show-error --max-time 15 --output /dev/null \
+		--write-out "https://${host}/health -> %{http_code}\n" "https://${host}/health"
+	;;
+check-name)
+	args 1
+	need_name "${1:-}"
+	echo "name $1 is valid"
+	;;
+create)
+	args 1
+	need_name "${1:-}"
+	if kc get tenant "$1" >/dev/null 2>&1; then
+		die "Tenant $1 already exists"
+	fi
+	printf 'apiVersion: tenancy.know-me.tools/v1alpha1\nkind: Tenant\nmetadata:\n  name: %s\n' "$1" |
+		kc apply -f -
+	kc wait --for=condition=Ready "tenant/$1" --timeout=10m || {
+		echo "tenant: $1 is not Ready yet; current state:" >&2
+		status "$1" >&2
+		exit 1
+	}
+	status "$1"
+	;;
+suspend | resume)
+	args 1
+	need_name "${1:-}"
+	value=true
+	[[ ${cmd} == resume ]] && value=false
+	kc patch tenant "$1" --type=merge -p "{\"spec\":{\"suspend\":${value}}}"
+	;;
+set-image)
+	args 2
+	need_name "${1:-}"
+	[[ $# -ge 2 ]] || die "usage: tenant set-image NAME IMAGE (\"\" clears the override)"
+	image=$2
+	if [[ -z ${image} ]]; then
+		kc patch tenant "$1" --type=merge -p '{"spec":{"headscaleImage":null}}'
+	else
+		[[ ${image} =~ @sha256:[0-9a-f]{64}$ ]] ||
+			die "the image must be pinned by digest: <repository>[:tag]@sha256:<64 lowercase hex>"
+		kc patch tenant "$1" --type=merge \
+			-p "$(jq -nc --arg i "${image}" '{spec:{headscaleImage:$i}}')"
+	fi
+	;;
+extend-purge)
+	args 2
+	need_name "${1:-}"
+	when=${2:?usage: tenant extend-purge NAME RFC3339}
+	[[ ${when} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+		die "the time must be RFC 3339 in UTC, for example 2026-12-31T00:00:00Z"
+	current=$(kc get tenant "$1" -o jsonpath='{.metadata.deletionTimestamp}')
+	[[ -n ${current} ]] || die "Tenant $1 is not being deleted; there is no purge time to extend"
+	current_purge=$(kc get tenant "$1" -o jsonpath='{.status.purgeAfter}')
+	if [[ -n ${current_purge} && ! ${when} > ${current_purge} ]]; then
+		die "${when} is not later than the current purge time ${current_purge}; it can only move later"
+	fi
+	kc annotate tenant "$1" "tenancy.know-me.tools/purge-after=${when}" --overwrite
+	;;
+delete)
+	args 3
+	need_name "${1:-}"
+	[[ ${2:-} == --confirm && ${3:-} == "$1" ]] ||
+		die "deletion is irreversible; repeat the name: tenant delete $1 --confirm $1"
+	kc delete tenant "$1" --wait=false
+	purge=
+	for _ in $(seq 1 15); do
+		purge=$(kc get tenant "$1" -o jsonpath='{.status.purgeAfter}' 2>/dev/null || true)
+		[[ -n ${purge} ]] && break
+		sleep 1
+	done
+	echo "Tenant $1 is being deleted. Its data is purged after: ${purge:-not reported yet; run: tenant status $1}"
+	;;
+*)
+	die "unknown command ${cmd} (see --help)"
+	;;
+esac

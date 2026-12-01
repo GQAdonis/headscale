@@ -1,0 +1,44 @@
+{
+  "name": "headscale",
+  "interface": {
+    "displayName": "Headscale"
+  },
+  "plugins": [
+    {
+      "name": "headscale-admin",
+      "source": {
+        "source": "local",
+        "path": "./agent-skills/headscale-admin"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    },
+    {
+      "name": "headscale-tenancy",
+      "source": {
+        "source": "local",
+        "path": "./agent-skills/headscale-tenancy"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    },
+    {
+      "name": "headscale-mcp",
+      "source": {
+        "source": "local",
+        "path": "./agent-skills/headscale-mcp"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

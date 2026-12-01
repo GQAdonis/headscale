@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "headscale-mcp",
+  "version": "0.1.0",
+  "description": "Registers the headscale-mcp server, which gives an agent typed tools for headscale and for Tenant objects. Install the headscale-mcp binary first; the skills in the other two plugins work without it.",
+  "author": {
+    "name": "GQAdonis",
+    "url": "https://github.com/GQAdonis"
+  },
+  "homepage": "https://github.com/GQAdonis/headscale/tree/main/agent-skills",
+  "repository": "https://github.com/GQAdonis/headscale",
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "headscale",
+    "mcp",
+    "tailscale",
+    "kubernetes"
+  ]
+}

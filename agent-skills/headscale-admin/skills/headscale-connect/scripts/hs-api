@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# hs-api: call a headscale HTTP API without exposing the API key.
+#
+#   hs-api [target] [options] METHOD PATH [JSON_BODY | @FILE]
+#
+# Target (first match wins):
+#   --tenant NAME            a tenant of the multi-tenant control plane; the
+#                            hostname and admin key are read with kubectl
+#   --url URL --key-file F   any headscale server; F holds the API key
+#   env HEADSCALE_TENANT, or HEADSCALE_URL + HEADSCALE_API_KEY_FILE
+#
+# Options:
+#   --context CTX            kubectl context for --tenant (env KUBECTL_CONTEXT)
+#   --base-domain DOMAIN     with --tenant, require the hostname to be exactly
+#                            NAME.DOMAIN (env HEADSCALE_BASE_DOMAIN)
+#   --no-auth                send no Authorization header (for /health, /version)
+#   --insecure-http          allow an http:// URL that is not loopback
+#   --secret-out FILE JQ     the response contains a secret at jq path JQ
+#                            (for example .preAuthKey.key). Write it to FILE
+#                            (mode 0600, never overwritten) and print the
+#                            response with that value replaced. Required for
+#                            calls that create keys.
+#
+# PATH is the full API path, for example /api/v1/node or
+# /api/v2/tailnet/-/keys. The key reaches curl on stdin as a header line and
+# never appears in the process list, in the output or in an error message.
+# Any field named "key" in a response is redacted.
+# Exit status: 0 on HTTP 2xx, 22 otherwise (the response body goes to stderr).
+set -euo pipefail
+
+die() {
+	echo "hs-api: $*" >&2
+	exit 2
+}
+
+RESERVED="derp api ts www auth admin controlplane"
+
+valid_tenant() {
+	local name=$1 r
+	[[ ${#name} -le 40 && ${name} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] ||
+		die "invalid tenant name: must be a lowercase DNS label of at most 40 characters"
+	for r in ${RESERVED}; do
+		[[ ${name} != "${r}" ]] || die "invalid tenant name: ${name} is reserved"
+	done
+}
+
+tenant=${HEADSCALE_TENANT:-}
+url=${HEADSCALE_URL:-}
+key_file=${HEADSCALE_API_KEY_FILE:-}
+context=${KUBECTL_CONTEXT:-}
+base_domain=${HEADSCALE_BASE_DOMAIN:-}
+auth=1
+insecure_http=0
+secret_file=
+secret_path=
+flag_tenant=0
+flag_url=0
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--tenant) tenant=${2:?--tenant needs a name}; flag_tenant=1; shift 2 ;;
+	--url) url=${2:?--url needs a value}; flag_url=1; shift 2 ;;
+	--key-file) key_file=${2:?--key-file needs a path}; shift 2 ;;
+	--context) context=${2:?--context needs a name}; shift 2 ;;
+	--base-domain) base_domain=${2:?--base-domain needs a value}; shift 2 ;;
+	--no-auth) auth=0; shift ;;
+	--insecure-http) insecure_http=1; shift ;;
+	--secret-out)
+		secret_file=${2:?--secret-out needs FILE and JQ path}
+		secret_path=${3:?--secret-out needs FILE and JQ path}
+		shift 3
+		;;
+	-h | --help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--) shift; break ;;
+	-*) die "unknown option $1" ;;
+	*) break ;;
+	esac
+done
+
+[[ $# -ge 2 ]] || die "usage: hs-api [target] METHOD PATH [JSON_BODY | @FILE]"
+[[ $# -le 3 ]] || die "too many arguments; options such as --tenant go before METHOD"
+[[ ${3:-} != --* ]] || die "options such as ${3} go before METHOD, not after PATH"
+
+# A flag on the command line beats the environment.
+if [[ ${flag_tenant} -eq 1 && ${flag_url} -eq 1 ]]; then
+	die "pass either --tenant or --url, not both"
+elif [[ ${flag_tenant} -eq 1 ]]; then
+	url=
+elif [[ ${flag_url} -eq 1 ]]; then
+	tenant=
+fi
+method=$1
+path=$2
+body=${3:-}
+[[ ${method} =~ ^(GET|POST|PUT|PATCH|DELETE)$ ]] || die "METHOD must be GET, POST, PUT, PATCH or DELETE"
+[[ ${path} =~ ^/[A-Za-z0-9/_.~%=\&?-]*$ ]] || die "PATH must start with / and contain no spaces or quotes"
+[[ ${path} != *..* ]] || die "PATH must not contain .."
+
+for tool in curl jq; do
+	command -v "${tool}" >/dev/null || die "${tool} is required"
+done
+
+# Calls that create a credential must write it to a file.
+if [[ ${method} == POST && -z ${secret_file} ]]; then
+	case "${path%%\?*}" in
+	/api/v1/preauthkey | /api/v1/apikey | /api/v2/tailnet/*/keys)
+		die "this call creates a key; add --secret-out FILE JQ_PATH so the key goes to a file"
+		;;
+	esac
+fi
+
+kc() {
+	if [[ -n ${context} ]]; then
+		kubectl --context "${context}" "$@"
+	else
+		kubectl "$@"
+	fi
+}
+
+key=
+if [[ -n ${tenant} ]]; then
+	valid_tenant "${tenant}"
+	command -v kubectl >/dev/null || die "kubectl is required for --tenant"
+	host=$(kc get "tenant/${tenant}" -o jsonpath='{.status.hostname}') ||
+		die "cannot read Tenant ${tenant}"
+	[[ -n ${host} ]] || die "Tenant ${tenant} has no hostname yet (not provisioned)"
+	if [[ -n ${base_domain} ]]; then
+		[[ ${host} == "${tenant}.${base_domain}" ]] ||
+			die "Tenant ${tenant} reports hostname ${host}, expected ${tenant}.${base_domain}"
+	else
+		[[ ${host} == "${tenant}."* && ${host} =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] ||
+			die "Tenant ${tenant} reports an unexpected hostname ${host}"
+	fi
+	url="https://${host}"
+	if [[ ${auth} -eq 1 ]]; then
+		# Namespace and Secret name are derived, never read from the status.
+		key=$(kc -n "tenant-${tenant}" get secret headscale-admin \
+			-o jsonpath='{.data.api-key}' | base64 -d) ||
+			die "cannot read the admin key of tenant ${tenant}"
+	fi
+elif [[ -n ${url} ]]; then
+	if [[ ${url} == http://* && ${insecure_http} -eq 0 ]]; then
+		hostport=${url#http://}
+		hostport=${hostport%%/*}
+		case "${hostport%:*}" in
+		localhost | 127.0.0.1 | '[::1]') ;;
+		*) die "refusing to send a key over plain http to ${hostport}; use https or --insecure-http" ;;
+		esac
+	fi
+	url_re='^https?://[]A-Za-z0-9.:[-]+(/.*)?$'
+	[[ ${url} =~ ${url_re} ]] || die "--url must be http(s)://host[:port]"
+	if [[ ${auth} -eq 1 ]]; then
+		[[ -n ${key_file} ]] || die "set --key-file (or HEADSCALE_API_KEY_FILE), or pass --no-auth"
+		[[ -r ${key_file} ]] || die "cannot read key file ${key_file}"
+		key=$(tr -d '\r\n' <"${key_file}")
+	fi
+else
+	die "no target: pass --tenant NAME, or --url URL --key-file FILE"
+fi
+if [[ ${auth} -eq 1 ]]; then
+	[[ -n ${key} ]] || die "the API key is empty"
+	# A key is a single token. Anything else could inject header lines.
+	[[ ${key} =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "the API key contains unexpected characters; refusing to use it"
+fi
+
+if [[ -n ${secret_file} ]]; then
+	[[ ! -e ${secret_file} && ! -L ${secret_file} ]] || die "refusing to overwrite ${secret_file}"
+	secret_dir=$(dirname "${secret_file}")
+	[[ -d ${secret_dir} && -w ${secret_dir} ]] || die "cannot write in ${secret_dir}"
+fi
+
+args=(-q --silent --show-error --max-time 30 --proto =https,http --request "${method}"
+	--output - --write-out '\n%{http_code}' --header 'Accept: application/json'
+	--header @-)
+if [[ -n ${body} ]]; then
+	args+=(--header 'Content-Type: application/json' --data-binary "${body}")
+fi
+
+# Headers to add are read from stdin (--header @-): the key is never parsed
+# as a curl option and never appears in the process list.
+response=$(
+	if [[ ${auth} -eq 1 ]]; then
+		printf 'Authorization: Bearer %s\n' "${key}"
+	fi | curl "${args[@]}" "${url%/}${path}"
+) || die "request to ${url%/}${path} failed"
+unset key
+
+status=${response##*$'\n'}
+payload=${response%$'\n'*}
+
+redact() {
+	jq 'walk(if type == "object" and has("key") and ((.key | tostring | startswith("<written to ")) | not) then .key = "<redacted>" else . end)' 2>/dev/null ||
+		echo '<response withheld: not JSON>'
+}
+
+if [[ ! ${status} =~ ^2 ]]; then
+	echo "hs-api: ${method} ${path} returned HTTP ${status}" >&2
+	[[ -n ${payload} ]] && redact <<<"${payload}" >&2
+	exit 22
+fi
+
+if [[ -n ${secret_file} ]]; then
+	value=$(jq -er "${secret_path}" <<<"${payload}") ||
+		die "no value at ${secret_path} in the response; the key was created but not saved, so revoke it (response follows, redacted)" \
+			"$(redact <<<"${payload}")"
+	tmp=$(mktemp "${secret_dir}/.hs-api.XXXXXX") || die "cannot create a file in ${secret_dir}"
+	chmod 600 "${tmp}"
+	printf '%s\n' "${value}" >"${tmp}"
+	unset value
+	# ln refuses an existing target and does not follow it.
+	if ! ln "${tmp}" "${secret_file}" 2>/dev/null; then
+		rm -f "${tmp}"
+		die "cannot create ${secret_file}; the key was created but not saved, so revoke it"
+	fi
+	rm -f "${tmp}"
+	jq --arg f "${secret_file}" "${secret_path} = \"<written to \(\$f)>\"" <<<"${payload}" | redact
+	exit 0
+fi
+
+if [[ -n ${payload} ]]; then
+	if jq -e . >/dev/null 2>&1 <<<"${payload}"; then
+		redact <<<"${payload}"
+	else
+		printf '%s\n' "${payload}"
+	fi
+fi
