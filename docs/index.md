@@ -12,6 +12,13 @@ This page contains the documentation for the latest version of headscale. Please
 
 Join our [Discord server](https://discord.gg/c84AZQhmpx) for a chat and community support.
 
+!!! info "This fork"
+
+    This documentation comes from the `GQAdonis/headscale` fork, which adds two things beside headscale's unchanged
+    core: a [multi-tenant control plane](multi-tenancy/index.md) that runs one isolated headscale per tenant on
+    Kubernetes (start with the [user manual](multi-tenancy/manual.md)), and [AI agent skills](ref/integration/agent-skills.md)
+    with an MCP server for administering headscale and the control plane.
+
 ## Design goal
 
 Headscale aims to implement a self-hosted, open source alternative to the

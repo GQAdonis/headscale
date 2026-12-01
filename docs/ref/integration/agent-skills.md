@@ -6,11 +6,11 @@ specification and are packaged as plugins for Claude Code and Codex. They live i
 
 ## What they cover
 
-| Plugin              | For                                          | Skills                                                                              |
-| ------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `headscale-admin`   | Any headscale server, including before 0.30  | Connect, users, nodes, keys, policy, routes, DNS, DERP, server, clients, Tailscale API |
-| `headscale-tenancy` | The multi-tenant control plane               | Create a tenant, lifecycle, access, install, shared relay, troubleshooting          |
-| `headscale-mcp`     | Clients that use MCP tools                   | Registers the `headscale-mcp` server                                                |
+| Plugin              | For                                         | Skills                                                                                 |
+| ------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `headscale-admin`   | Any headscale server, including before 0.30 | Connect, users, nodes, keys, policy, routes, DNS, DERP, server, clients, Tailscale API |
+| `headscale-tenancy` | The multi-tenant control plane              | Create a tenant, lifecycle, access, install, shared relay, troubleshooting             |
+| `headscale-mcp`     | Clients that use MCP tools                  | Registers the `headscale-mcp` server                                                   |
 
 Ask in plain language once they are installed, for example "create a tenant called acme and join this laptop to it",
 "which devices are offline", or "why is tenant globex not Ready".
@@ -68,9 +68,7 @@ being joined. The `headscale` binary is needed only for local CLI access.
 ## MCP server
 
 The skills work with their bundled scripts alone. The optional `headscale-mcp` server exposes the same operations as
-typed tools. It needs headscale 0.30 or later.
-
-Build it from a checkout:
+typed tools. It needs headscale 0.30 or later. No release has been published yet; build it from a checkout:
 
 ```sh
 cd controlplane

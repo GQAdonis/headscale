@@ -7,13 +7,13 @@ reference.
 Examples use the base domain `prometheusags.ai`, the one the production install on the `ssr` cluster serves. The
 shipped default is `know-me.tools`; substitute your own.
 
-| If you are                                      | Read                                                                  |
-| ----------------------------------------------- | --------------------------------------------------------------------- |
-| Deciding whether this fits                      | [What changed and why](#what-changed-and-why)                         |
-| A cluster administrator setting up a customer   | [Create a tenant](#create-a-tenant), [Operate a tenant](#operate-a-tenant) |
-| Connecting laptops, servers and phones          | [Connect devices](#connect-devices)                                   |
-| Reaching machines that cannot run Tailscale     | [Reach endpoints behind a device](#reach-endpoints-behind-a-device)   |
-| Running the production install                  | [The production install](#the-production-install)                     |
+| If you are                                    | Read                                                                       |
+| --------------------------------------------- | -------------------------------------------------------------------------- |
+| Deciding whether this fits                    | [What changed and why](#what-changed-and-why)                              |
+| A cluster administrator setting up a customer | [Create a tenant](#create-a-tenant), [Operate a tenant](#operate-a-tenant) |
+| Connecting laptops, servers and phones        | [Connect devices](#connect-devices)                                        |
+| Reaching machines that cannot run Tailscale   | [Reach endpoints behind a device](#reach-endpoints-behind-a-device)        |
+| Running the production install                | [The production install](#the-production-install)                          |
 
 ## What changed and why
 
@@ -24,15 +24,15 @@ installing a second headscale by hand: another database, another hostname, anoth
 The control plane in `controlplane/` and `deploy/` turns that into one small Kubernetes object. You apply a `Tenant`
 and an operator builds a complete, separate tailnet for it.
 
-| Change                                 | What you get                                                          | Why it matters                                                                                   |
-| -------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| One headscale per tenant               | A dedicated headscale pod, namespace, database, role and noise key    | Tenants share no process and no data. A fault or a compromise in one does not expose another.    |
-| Disjoint address ranges                | Each tenant gets its own IPv4 `/22` and IPv6 `/64`                    | Addresses never collide between tenants, so logs, firewall rules and allowlists stay unambiguous. |
-| One hostname per tenant                | `https://<tenant>.<base-domain>` behind a shared Gateway              | One wildcard DNS record and one certificate serve every tenant. Adding a tenant needs no DNS work. |
-| Automatic bootstrap                    | An admin API key and a first pre-auth key, stored in Secrets          | A new tenant is usable minutes after `kubectl apply`, with no manual key ceremony.               |
-| One shared relay                       | A single DERP relay that admits only nodes some tenant knows          | Devices behind strict NAT still connect, without running a relay per tenant or an open relay.    |
-| A full lifecycle                       | Suspend, resume, per-tenant upgrade, delete with a grace period       | You can pause a customer, stage an upgrade on one tenant, and remove a tenant without orphans.   |
-| Guard rails                            | Default-deny NetworkPolicies, admission policies, ownership stamps    | The operator can only touch tenant namespaces, and a purge only destroys what the tenant owns.   |
+| Change                   | What you get                                                       | Why it matters                                                                                     |
+| ------------------------ | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| One headscale per tenant | A dedicated headscale pod, namespace, database, role and noise key | Tenants share no process and no data. A fault or a compromise in one does not expose another.      |
+| Disjoint address ranges  | Each tenant gets its own IPv4 `/22` and IPv6 `/64`                 | Addresses never collide between tenants, so logs, firewall rules and allowlists stay unambiguous.  |
+| One hostname per tenant  | `https://<tenant>.<base-domain>` behind a shared Gateway           | One wildcard DNS record and one certificate serve every tenant. Adding a tenant needs no DNS work. |
+| Automatic bootstrap      | An admin API key and a first pre-auth key, stored in Secrets       | A new tenant is usable minutes after `kubectl apply`, with no manual key ceremony.                 |
+| One shared relay         | A single DERP relay that admits only nodes some tenant knows       | Devices behind strict NAT still connect, without running a relay per tenant or an open relay.      |
+| A full lifecycle         | Suspend, resume, per-tenant upgrade, delete with a grace period    | You can pause a customer, stage an upgrade on one tenant, and remove a tenant without orphans.     |
+| Guard rails              | Default-deny NetworkPolicies, admission policies, ownership stamps | The operator can only touch tenant namespaces, and a purge only destroys what the tenant owns.     |
 
 Headscale itself is not forked for this. Each tenant runs a headscale image built from this repository, because released
 images up to 0.29.x do not serve the HTTP API the operator calls.
@@ -63,21 +63,21 @@ Read [Limitations](limitations.md) before you depend on it. It lists what is uns
 
 Two public addresses exist for the whole installation:
 
-| DNS record                  | Points to                         | Carries                                                      |
-| --------------------------- | --------------------------------- | ------------------------------------------------------------ |
-| `*.<base-domain>` (or one record per tenant) | The shared Gateway's address | Registration, map updates and the tenant's API, on 443/tcp   |
-| `derp.<base-domain>`        | The derper's own LoadBalancer     | Relayed traffic on 443/tcp and 80/tcp, STUN on 3478/udp      |
+| DNS record                                   | Points to                     | Carries                                                    |
+| -------------------------------------------- | ----------------------------- | ---------------------------------------------------------- |
+| `*.<base-domain>` (or one record per tenant) | The shared Gateway's address  | Registration, map updates and the tenant's API, on 443/tcp |
+| `derp.<base-domain>`                         | The derper's own LoadBalancer | Relayed traffic on 443/tcp and 80/tcp, STUN on 3478/udp    |
 
 The two must not be the same address. A `derp` record that resolves to the Gateway breaks relaying.
 
 A tenant's name is its identity. Everything else is derived from it:
 
-| Derived value        | Form                         | Example for `test`             |
-| -------------------- | ---------------------------- | ------------------------------ |
-| Namespace            | `tenant-<name>`              | `tenant-test`                  |
-| Public hostname      | `<name>.<base-domain>`       | `test.prometheusags.ai`        |
-| MagicDNS base domain | `<name>.ts.<base-domain>`    | `test.ts.prometheusags.ai`     |
-| Database and role    | `hs_<name>`                  | `hs_test`                      |
+| Derived value        | Form                      | Example for `test`         |
+| -------------------- | ------------------------- | -------------------------- |
+| Namespace            | `tenant-<name>`           | `tenant-test`              |
+| Public hostname      | `<name>.<base-domain>`    | `test.prometheusags.ai`    |
+| MagicDNS base domain | `<name>.ts.<base-domain>` | `test.ts.prometheusags.ai` |
+| Database and role    | `hs_<name>`               | `hs_test`                  |
 
 Names are lowercase DNS labels of at most 40 characters. `derp`, `api`, `ts`, `www`, `auth`, `admin` and `controlplane`
 are reserved. See [names and hostnames](index.md#names-and-hostnames).
@@ -89,7 +89,7 @@ You need cluster-administrator access to the cluster that runs the operator.
 1. Make sure the tenant's hostname resolves to the shared Gateway. With a wildcard record this is already true. Without
    one, add a record for `<name>.<base-domain>`.
 
-2. Apply the object. The name is the only required input:
+1. Apply the object. The name is the only required input:
 
     ```yaml title="acme.yaml"
     apiVersion: tenancy.know-me.tools/v1alpha1
@@ -104,7 +104,7 @@ You need cluster-administrator access to the cluster that runs the operator.
     kubectl get tenants
     ```
 
-3. Confirm the tenant answers from outside the cluster:
+1. Confirm the tenant answers from outside the cluster:
 
     ```sh
     curl -sS -o /dev/null -w '%{http_code}\n' https://acme.prometheusags.ai/health
@@ -164,11 +164,11 @@ unset admin
 
 Choose the key type to suit the rollout:
 
-| You are joining                         | Set                                 | Note                                                                 |
-| --------------------------------------- | ----------------------------------- | -------------------------------------------------------------------- |
-| One device                              | `"reusable": false`                 | The key is spent on first use. Safest to hand to another person.     |
-| A fleet from one script or image        | `"reusable": true`                  | Anyone who holds the key can join until it expires. Keep it short-lived. |
-| Short-lived workloads (CI jobs, pods)   | `"ephemeral": true`                 | The node is removed after it goes offline.                           |
+| You are joining                       | Set                 | Note                                                                     |
+| ------------------------------------- | ------------------- | ------------------------------------------------------------------------ |
+| One device                            | `"reusable": false` | The key is spent on first use. Safest to hand to another person.         |
+| A fleet from one script or image      | `"reusable": true`  | Anyone who holds the key can join until it expires. Keep it short-lived. |
+| Short-lived workloads (CI jobs, pods) | `"ephemeral": true` | The node is removed after it goes offline.                               |
 
 A cluster administrator can also mint a key inside the tenant's pod, without the API:
 
@@ -190,11 +190,11 @@ sudo tailscale up --login-server "https://acme.prometheusags.ai" --auth-key "fil
 
 Repeat on each device with its own key and hostname. Delete the key files afterwards.
 
-| Platform          | How to point the client at the tenant                                                              |
-| ----------------- | -------------------------------------------------------------------------------------------------- |
-| Linux, macOS CLI  | `tailscale up --login-server https://<tenant>.<base-domain> --auth-key file:<path>`                 |
-| Windows           | The same command in an elevated prompt                                                             |
-| iOS and Android   | Set the alternate server URL in the app. See [Apple](../usage/connect/apple.md) and [Android](../usage/connect/android.md). |
+| Platform         | How to point the client at the tenant                                                                                       |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Linux, macOS CLI | `tailscale up --login-server https://<tenant>.<base-domain> --auth-key file:<path>`                                         |
+| Windows          | The same command in an elevated prompt                                                                                      |
+| iOS and Android  | Set the alternate server URL in the app. See [Apple](../usage/connect/apple.md) and [Android](../usage/connect/android.md). |
 
 On macOS with the Homebrew `tailscale` formula, the daemon must be running first
 (`sudo brew services start tailscale`).
@@ -257,7 +257,7 @@ joined device can route to them on behalf of the tailnet. It is called a subnet 
     sudo tailscale set --advertise-routes=10.20.0.0/24
     ```
 
-2. Approve the route. A tenant has no auto-approval rules, so an administrator approves each route through the API.
+1. Approve the route. A tenant has no auto-approval rules, so an administrator approves each route through the API.
    The call **sets** the approved list, so include every route the node should serve:
 
     ```sh
@@ -266,7 +266,7 @@ joined device can route to them on behalf of the tailnet. It is called a subnet 
       | curl -sS -K - -X POST -d '{"routes":["10.20.0.0/24"]}' "$host/api/v1/node/$node/approve_routes"
     ```
 
-3. On the devices that should use the route, accept it. Linux clients do not accept routes by default:
+1. On the devices that should use the route, accept it. Linux clients do not accept routes by default:
 
     ```sh
     sudo tailscale set --accept-routes
@@ -288,13 +288,13 @@ The pattern for connecting several groups of devices is one tenant per group tha
          \--> 10.20.0.0/24 (office LAN)
 ```
 
-| Goal                                                | Do this                                                                                   |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Connect several devices to each other               | Join them all to one tenant. They reach each other at once.                               |
-| Keep two customers or environments apart            | Give each its own tenant. Their devices cannot see or reach each other.                   |
-| Give one tenant access to machines without a client | Add a subnet router in that tenant and approve its routes.                                |
+| Goal                                                | Do this                                                                                                                                                                                   |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connect several devices to each other               | Join them all to one tenant. They reach each other at once.                                                                                                                               |
+| Keep two customers or environments apart            | Give each its own tenant. Their devices cannot see or reach each other.                                                                                                                   |
+| Give one tenant access to machines without a client | Add a subnet router in that tenant and approve its routes.                                                                                                                                |
 | Use one laptop with two tenants                     | Add a second profile: `tailscale login --login-server https://<other>.<base-domain> --auth-key file:<key>`, then move between them with `tailscale switch`. Only one is active at a time. |
-| Hand a customer control of their own devices        | Give them their tenant's admin key and hostname. It manages only that tenant.             |
+| Hand a customer control of their own devices        | Give them their tenant's admin key and hostname. It manages only that tenant.                                                                                                             |
 
 Capacity: about four thousand tenants per installation and about a thousand devices per tenant. The Postgres
 connection budget is usually the first limit; see [sizing](install.md#sizing).
@@ -357,20 +357,21 @@ the noise key. A usable backup needs both, taken with your own tooling.
 
 The `ssr` AKS cluster runs the control plane from `deploy/overlays/ssr`.
 
-| Item                     | Value                                                                              |
-| ------------------------ | ---------------------------------------------------------------------------------- |
-| Base domain              | `prometheusags.ai`                                                                 |
-| Tenant hostnames         | `https://<tenant>.prometheusags.ai`, on the cluster's existing shared Envoy Gateway |
-| Gateway listener         | `https-headscale` on `envoy-gateway-system/acme-http01-gateway`                    |
-| Relay                    | `derp.prometheusags.ai`, region `900` (`know-me`), its own LoadBalancer            |
-| Certificate              | The existing wildcard Secret `prometheusags-ai-wildcard-tls`, renewed by hand      |
-| Postgres                 | One in-cluster StatefulSet on a retained 20Gi volume. No backups are configured.   |
-| Images                   | `sansabaacr.azurecr.io/headscale-controlplane/{operator,headscale,derper}`, pinned by digest |
+| Item             | Value                                                                                        |
+| ---------------- | -------------------------------------------------------------------------------------------- |
+| Base domain      | `prometheusags.ai`                                                                           |
+| Tenant hostnames | `https://<tenant>.prometheusags.ai`, on the cluster's existing shared Envoy Gateway          |
+| Gateway listener | `https-headscale` on `envoy-gateway-system/acme-http01-gateway`                              |
+| Relay            | `derp.prometheusags.ai`, region `900` (`know-me`), its own LoadBalancer                      |
+| Certificate      | The existing wildcard Secret `prometheusags-ai-wildcard-tls`, renewed by hand                |
+| Postgres         | One in-cluster StatefulSet on a retained 20Gi volume. No backups are configured.             |
+| Images           | `sansabaacr.azurecr.io/headscale-controlplane/{operator,headscale,derper}`, pinned by digest |
 
 ### Deploying
 
-The workflow `.github/workflows/deploy-ssr.yml` runs on every push to `main` that touches `controlplane/`, `deploy/` or
-`gen/client/v1/`, and can be started by hand. It builds the three images, pushes them, applies the overlay with each
+The workflow `.github/workflows/deploy-ssr.yml` runs on every push to `main` that touches `controlplane/`, `deploy/`,
+`gen/client/v1/` or the workflow file itself, and can be started by hand. An upstream sync usually regenerates
+`gen/client/v1/`, so merging one deploys. It builds the three images, pushes them, applies the overlay with each
 image pinned to the digest it just pushed, copies the wildcard certificate to the derper, adds the one tenant listener
 to the shared Gateway, and waits for the rollouts. Its summary reports the two public addresses to put in DNS.
 
@@ -392,14 +393,32 @@ to the shared Gateway, and waits for the rollouts. Its summary reports the two p
   `kubectl -n envoy-gateway-system get gateway acme-http01-gateway -o jsonpath='{range .spec.listeners[*]}{.hostname}{"\n"}{end}'`
 - **The relay is IPv4 only.** `derp.prometheusags.ai` has no AAAA record.
 
+## Administer with an AI agent
+
+The fork ships [agent skills](../ref/integration/agent-skills.md) that let an AI coding agent do everything in this
+manual: create a tenant, join devices, mint keys, suspend, upgrade and delete tenants, and diagnose failures. Install
+them in Claude Code with:
+
+```sh
+claude plugin marketplace add GQAdonis/headscale
+claude plugin install headscale-tenancy@headscale
+claude plugin install headscale-admin@headscale
+```
+
+Then ask in plain language, for example "create a tenant called acme and join this laptop to it". The skills keep keys
+out of the conversation, and every destructive step asks for your confirmation. They act with your `kubectl` access, so
+review what the agent proposes before approving it.
+
 ## What has been verified
 
-| Claim                                                                                   | Evidence                                                                                      |
-| --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Create, join, key minting, isolation between tenants, suspend, upgrade, delete and purge | End-to-end run `20261114T204003Z` on a local k3d cluster, 36 of 36 scenarios                  |
-| The production install serves a tenant                                                  | Tenant `test` is Ready on `ssr`; `/health` returns 200 and the `/ts2021` upgrade returns 101  |
-| The production relay answers and admits only known nodes                                | HTTPS 200, STUN replies, a registered key admitted and an unregistered key refused            |
-| One device joins the production tenant                                                  | A macOS client joined `test`, received an address in `100.64.0.0/22` and uses relay `know-me` |
+| Claim                                                                                    | Evidence                                                                                                                    |
+| ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Create, join, key minting, isolation between tenants, suspend, upgrade, delete and purge | End-to-end run `20261114T204003Z` on a local k3d cluster, 36 of 36 scenarios                                                |
+| The production install serves a tenant                                                   | Tenant `test` is Ready on `ssr`; `/health` returns 200 and the `/ts2021` upgrade returns 101                                |
+| The production relay answers and admits only known nodes                                 | HTTPS 200, STUN replies, a registered key admitted and an unregistered key refused                                          |
+| One device joins the production tenant                                                   | A macOS client joined `test`, received an address in `100.64.0.0/22` and uses relay `know-me`                               |
+| A deploy after an upstream sync keeps tenants working                                    | After the sync to upstream `93e49a03` deployed (2026-12-01), `test` was Ready on the new image and the device stayed online |
+| The agent skills' scripts and MCP server work against the production tenant              | Read-only: tenant status, users and nodes listed, server errors parsed, no key in any output                                |
 
 Not yet exercised on the production install:
 
@@ -412,12 +431,13 @@ Not yet exercised on the production install:
 
 ## Where to go next
 
-| Topic                                                      | Page                                  |
-| ---------------------------------------------------------- | ------------------------------------- |
-| Prerequisites, images, flags and applying the manifests    | [Install](install.md)                 |
-| Every status field, condition and lifecycle rule           | [Tenants](tenants.md)                 |
-| Relay admission, rate limits and the revocation bound      | [Shared DERP](derp.md)                |
-| Scraping per-tenant and operator metrics                   | [Metrics](metrics.md)                 |
-| Unsupported operations and accepted risks                  | [Limitations](limitations.md)         |
-| Condition reasons and failing clients                      | [Troubleshooting](troubleshooting.md) |
-| The tenant's HTTP API                                      | [API reference](../ref/api.md)        |
+| Topic                                                   | Page                                                  |
+| ------------------------------------------------------- | ----------------------------------------------------- |
+| Prerequisites, images, flags and applying the manifests | [Install](install.md)                                 |
+| Every status field, condition and lifecycle rule        | [Tenants](tenants.md)                                 |
+| Relay admission, rate limits and the revocation bound   | [Shared DERP](derp.md)                                |
+| Scraping per-tenant and operator metrics                | [Metrics](metrics.md)                                 |
+| Unsupported operations and accepted risks               | [Limitations](limitations.md)                         |
+| Condition reasons and failing clients                   | [Troubleshooting](troubleshooting.md)                 |
+| The tenant's HTTP API                                   | [API reference](../ref/api.md)                        |
+| Doing all of this through an AI agent                   | [AI agent skills](../ref/integration/agent-skills.md) |

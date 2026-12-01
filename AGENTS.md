@@ -103,7 +103,25 @@ Go style: `package: imperative description`, e.g.
 `state: fix policy change race in UpdateNodeFromMapRequest`. Not Conventional
 Commits.
 
+## This fork
+
+`GQAdonis/headscale` adds, beside upstream's unchanged core:
+
+- `controlplane/`: a nested Go module (operator and `headscale-mcp`). The root `go build ./...` and `go test ./...`
+  skip it; run its checks from `controlplane/` (see `controlplane/README.md`). It may import only `gen/client/v1`
+  from the core module (`controlplane/hack/check-imports.sh`). After an upstream sync, rebuild it first: upstream
+  regenerates `gen/client/v1`.
+- `deploy/`: Kustomize manifests. A push to `main` touching `controlplane/`, `deploy/`, `gen/client/v1/` or
+  `.github/workflows/deploy-ssr.yml` deploys to production and restarts tenants.
+- `agent-skills/`: Agent Skills and plugins. Edit shared scripts in `agent-skills/lib/`, then run
+  `agent-skills/hack/sync.sh` and `agent-skills/hack/validate.py`.
+- Docs for all of it: `docs/multi-tenancy/`, `docs/ref/integration/agent-skills.md`.
+
+Pull requests go to `GQAdonis/headscale`, never upstream. Track upstream by merging its `main`, not rebasing: the
+fork's history is published.
+
 <!-- prometheus-team-routing:start v1 -->
+
 For every code task, read `.agent-team/project-routing.json`, then its active team manifest and the relevant role instructions. Default to that team, selecting only roles whose responsibilities and ownership match the work. Preserve native permissions, models, concurrency limits and existing project instructions.
 For UI work, load the role-bound `prometheus-ui-ux` or `prometheus-ui-review` skill. Prefer `.agents/UI_UX_PROTOCOL.md` when present; otherwise use the installed `prometheus-ui-ux/references/UI_UX_PROTOCOL.md`. Backend work must not load UI guidance.
 Use native delegation when available. If unavailable, follow the selected role instructions sequentially and report that limitation. Review in the builder context is not independent review. Keep reviewers dormant until the complete implementation phase; allow one batched correction/confirmation cycle. Respect user-only skill invocation restrictions. Zed external ACP agents use their own native configuration; parallel UI threads are not an automatic delegation API.

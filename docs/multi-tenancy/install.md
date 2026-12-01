@@ -5,17 +5,17 @@ source is in `controlplane/`. Commands are run from the repository root.
 
 ## Prerequisites
 
-| Requirement                                | Notes                                                                                         |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| Kubernetes 1.30 or later                   | The admission policies use `ValidatingAdmissionPolicy` v1. Deleting a tenant needs `tenant-namespace-identity` enforcing, see [RBAC and admission](#rbac-and-admission). |
-| A CNI that enforces NetworkPolicy          | Tenant isolation on the network depends on it. A cluster without enforcement has no isolation. |
-| cert-manager v1.21.3                       | Issues the wildcard and derper certificates.                                                   |
-| Envoy Gateway v1.9.3                       | Brings the Gateway API CRDs. Provides the shared Gateway.                                      |
-| LoadBalancer support                       | Two public addresses: the Gateway (443/tcp) and the derper (443/tcp, 80/tcp, 3478/udp).        |
-| DNS you control for the base domain        | See [DNS](#dns).                                                                              |
-| A DNS-01 provider for production           | Wildcard certificates need DNS-01. See [Production certificates](#production-certificates).    |
-| A Postgres server and an admin Secret      | See [Postgres](#postgres).                                                                    |
-| Container images you build and pin         | Operator, headscale and derper. See [Images](#images).                                         |
+| Requirement                           | Notes                                                                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Kubernetes 1.30 or later              | The admission policies use `ValidatingAdmissionPolicy` v1. Deleting a tenant needs `tenant-namespace-identity` enforcing, see [RBAC and admission](#rbac-and-admission). |
+| A CNI that enforces NetworkPolicy     | Tenant isolation on the network depends on it. A cluster without enforcement has no isolation.                                                                           |
+| cert-manager v1.21.3                  | Issues the wildcard and derper certificates.                                                                                                                             |
+| Envoy Gateway v1.9.3                  | Brings the Gateway API CRDs. Provides the shared Gateway.                                                                                                                |
+| LoadBalancer support                  | Two public addresses: the Gateway (443/tcp) and the derper (443/tcp, 80/tcp, 3478/udp).                                                                                  |
+| DNS you control for the base domain   | See [DNS](#dns).                                                                                                                                                         |
+| A DNS-01 provider for production      | Wildcard certificates need DNS-01. See [Production certificates](#production-certificates).                                                                              |
+| A Postgres server and an admin Secret | See [Postgres](#postgres).                                                                                                                                               |
+| Container images you build and pin    | Operator, headscale and derper. See [Images](#images).                                                                                                                   |
 
 Install cert-manager first, then Envoy Gateway. Neither is vendored; these are the pinned commands the end-to-end
 harness uses:
@@ -37,10 +37,10 @@ install them the routes converge and HTTPRoutes are watched without restarting i
 
 Create two records for your base domain (`know-me.tools` below):
 
-| Record               | Points at                                                                                 |
-| -------------------- | ----------------------------------------------------------------------------------------- |
-| `*.know-me.tools`    | The Gateway's LoadBalancer: Service `envoy-gateway-system/envoy-tenants`.                 |
-| `derp.know-me.tools` | The derper's LoadBalancer: Service `controlplane-derp/derper`. A **separate** record.     |
+| Record               | Points at                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------- |
+| `*.know-me.tools`    | The Gateway's LoadBalancer: Service `envoy-gateway-system/envoy-tenants`.             |
+| `derp.know-me.tools` | The derper's LoadBalancer: Service `controlplane-derp/derper`. A **separate** record. |
 
 ```sh
 kubectl -n envoy-gateway-system get service envoy-tenants
@@ -344,53 +344,53 @@ The Gateway should report `Programmed`. Then continue with [Tenants](tenants.md)
 
 The shipped Deployment sets the flags it needs. These are all the flags, with their defaults.
 
-| Flag                                | Default                                                              | Meaning                                                                                      |
-| ----------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `--headscale-image`                 | none, required                                                       | Digest-pinned tenant image. Set from `controlplane-operator-config`.                         |
-| `--allowed-image-repositories`      | empty: the repository of `--headscale-image`                         | Comma-separated repositories, or prefixes ending in `/`, a Tenant's `spec.headscaleImage` may come from. Entries carry no tag, digest or uppercase. Each entry needs a path component (`ghcr.io/org/headscale`); a bare registry such as `ghcr.io` or `localhost:5000` is refused at start, and allowing a whole registry takes a trailing `/` (`ghcr.io/`). `--headscale-image` itself is always allowed. |
-| `--deletion-grace-period`           | `168h`                                                               | How long a deleted Tenant stays quiesced before its purge. Must be greater than 0. Headscale duration syntax (`7d` equals `168h`). |
-| `--prefix-quarantine`               | `720h`                                                               | How long a purged tenant's prefixes stay unavailable. `0` makes them reusable at once; unsafe outside tests. |
-| `--base-domain`                     | `know-me.tools`                                                      | Tenants are served at `https://<tenant>.<base-domain>`.                                      |
-| `--namespace`                       | `$POD_NAMESPACE`                                                     | Holds the address ledger and the leader-election lease.                                      |
-| `--leader-elect`                    | `false` (the Deployment sets it)                                     | Only one replica reconciles. `/verify` is answered by every replica.                         |
-| `--metrics-bind-address`            | `:8080`                                                              | Operator metrics. `0` disables.                                                              |
-| `--health-probe-bind-address`       | `:8082`                                                              | `/healthz` and `/readyz`.                                                                    |
-| `--max-concurrent-reconciles`       | `2`                                                                  | Parallel Tenant reconciles.                                                                  |
-| `--service-account`                 | `controlplane-operator`                                              | The operator's ServiceAccount; an admission policy pins it to `controlplane-system/controlplane-operator`. |
-| `--ledger-configmap`                | `tenant-address-ledger`                                              | Address ledger ConfigMap. The Role grants access to this name only.                          |
-| `--postgres-admin-secret`           | `postgres-admin`                                                     | Admin Secret, `<name>` or `<namespace>/<name>`.                                              |
-| `--tenant-db-connection-limit`      | `8` (the Deployment sets `8`)                                        | Per-role `CONNECTION LIMIT`, at least `2`.                                                   |
-| `--api-key-expiration`              | `90d`                                                                | Lifetime of minted admin API keys (`ms`, `s`, `m`, `h`, `d`, `w`, `y`). Must be greater than 0: `0d` or `0s` refuse to start. |
-| `--preauth-key-expiration`          | `24h`                                                                | Lifetime of the tenant's single-use pre-auth key.                                            |
-| `--headscale-log-level`             | `info`                                                               | `log.level` of tenant instances.                                                             |
-| `--headscale-storage-size`          | `64Mi`                                                               | Size of each tenant PVC (holds the noise key).                                               |
-| `--headscale-storage-class`         | cluster default                                                      | StorageClass of tenant PVCs.                                                                 |
-| `--gateway`                         | `envoy-gateway-system/tenants`                                       | Shared Gateway tenant HTTPRoutes attach to.                                                  |
-| `--gateway-listener`                | `https`                                                              | Listener serving `*.<base-domain>`.                                                          |
-| `--gateway-namespace`               | `envoy-gateway-system`                                               | Namespace of the Gateway's Envoy pods, admitted to tenants on 8080.                          |
-| `--gateway-controller-name`         | `gateway.envoyproxy.io/gatewayclass-controller`                      | `controllerName` of the GatewayClass serving `--gateway`; only route status written by it counts as acceptance. |
-| `--gateway-pod-selector`            | owning-gateway labels of `envoy-gateway-system/tenants`              | Selects the Envoy pods. Must not be empty.                                                   |
-| `--postgres-namespace`              | `controlplane-postgres`                                              | Namespace of Postgres, reachable from tenants on 5432.                                       |
-| `--postgres-pod-selector`           | `app.kubernetes.io/name=postgres`                                    | Selects the Postgres pods.                                                                   |
-| `--dns-namespace`                   | `kube-system`                                                        | Cluster DNS namespace.                                                                       |
-| `--dns-pod-selector`                | `k8s-app=kube-dns`                                                   | Selects cluster DNS pods.                                                                    |
-| `--operator-pod-selector`           | `app.kubernetes.io/name=controlplane-operator`                       | Operator pods admitted to tenants on 8080. Must not be empty.                                |
-| `--monitoring-namespace-selector`   | `tenancy.know-me.tools/metrics-scraper=true`                         | Namespaces admitted to tenant metrics on 9090. Must not be empty.                            |
-| `--derp-hostname`                   | `derp.<base-domain>`                                                 | Hostname of the shared relay in each tenant's DERP map.                                      |
-| `--derp-region-id`                  | `900`                                                                | DERP region ID (900-999).                                                                    |
-| `--derp-region-code`                | `know-me`                                                            | DERP region code.                                                                            |
-| `--derp-region-name`                | `know-me shared DERP`                                                | DERP region name.                                                                            |
-| `--derp-stun-port`                  | `3478`                                                               | STUN port advertised in the DERP map.                                                        |
-| `--derp-port`                       | `443`                                                                | HTTPS port advertised in the DERP map.                                                       |
-| `--verify-addr`                     | `:8081`                                                              | `/verify` listener. `0` disables it, and the derper then fails closed for everyone.          |
-| `--verify-tenant-timeout`           | `2s`                                                                 | Timeout of each tenant `/verify` call.                                                       |
-| `--verify-deadline`                 | `4s`                                                                 | Overall deadline of one verification; below the derper's 5s timeout.                         |
-| `--verify-concurrency`              | `16`                                                                 | Concurrent tenant calls per verification.                                                    |
-| `--verify-cache-ttl`                | `10s`                                                                | Admit cache lifetime; `0` disables, at most `1m`.                                            |
-| `--verify-cache-size`               | `10000`                                                              | Maximum cached admits.                                                                       |
-| `--verify-global-inflight`          | `64`                                                                 | Verifications fanning out at once; beyond it requests are denied (`overloaded`).             |
-| `--verify-per-source-rate`          | `2` (per second)                                                     | Verifications per client address; beyond it requests are denied (`rate_limited`).            |
-| `--verify-per-source-burst`         | `10`                                                                 | Burst of the per-source rate.                                                                |
+| Flag                              | Default                                                 | Meaning                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--headscale-image`               | none, required                                          | Digest-pinned tenant image. Set from `controlplane-operator-config`.                                                                                                                                                                                                                                                                                                                                       |
+| `--allowed-image-repositories`    | empty: the repository of `--headscale-image`            | Comma-separated repositories, or prefixes ending in `/`, a Tenant's `spec.headscaleImage` may come from. Entries carry no tag, digest or uppercase. Each entry needs a path component (`ghcr.io/org/headscale`); a bare registry such as `ghcr.io` or `localhost:5000` is refused at start, and allowing a whole registry takes a trailing `/` (`ghcr.io/`). `--headscale-image` itself is always allowed. |
+| `--deletion-grace-period`         | `168h`                                                  | How long a deleted Tenant stays quiesced before its purge. Must be greater than 0. Headscale duration syntax (`7d` equals `168h`).                                                                                                                                                                                                                                                                         |
+| `--prefix-quarantine`             | `720h`                                                  | How long a purged tenant's prefixes stay unavailable. `0` makes them reusable at once; unsafe outside tests.                                                                                                                                                                                                                                                                                               |
+| `--base-domain`                   | `know-me.tools`                                         | Tenants are served at `https://<tenant>.<base-domain>`.                                                                                                                                                                                                                                                                                                                                                    |
+| `--namespace`                     | `$POD_NAMESPACE`                                        | Holds the address ledger and the leader-election lease.                                                                                                                                                                                                                                                                                                                                                    |
+| `--leader-elect`                  | `false` (the Deployment sets it)                        | Only one replica reconciles. `/verify` is answered by every replica.                                                                                                                                                                                                                                                                                                                                       |
+| `--metrics-bind-address`          | `:8080`                                                 | Operator metrics. `0` disables.                                                                                                                                                                                                                                                                                                                                                                            |
+| `--health-probe-bind-address`     | `:8082`                                                 | `/healthz` and `/readyz`.                                                                                                                                                                                                                                                                                                                                                                                  |
+| `--max-concurrent-reconciles`     | `2`                                                     | Parallel Tenant reconciles.                                                                                                                                                                                                                                                                                                                                                                                |
+| `--service-account`               | `controlplane-operator`                                 | The operator's ServiceAccount; an admission policy pins it to `controlplane-system/controlplane-operator`.                                                                                                                                                                                                                                                                                                 |
+| `--ledger-configmap`              | `tenant-address-ledger`                                 | Address ledger ConfigMap. The Role grants access to this name only.                                                                                                                                                                                                                                                                                                                                        |
+| `--postgres-admin-secret`         | `postgres-admin`                                        | Admin Secret, `<name>` or `<namespace>/<name>`.                                                                                                                                                                                                                                                                                                                                                            |
+| `--tenant-db-connection-limit`    | `8` (the Deployment sets `8`)                           | Per-role `CONNECTION LIMIT`, at least `2`.                                                                                                                                                                                                                                                                                                                                                                 |
+| `--api-key-expiration`            | `90d`                                                   | Lifetime of minted admin API keys (`ms`, `s`, `m`, `h`, `d`, `w`, `y`). Must be greater than 0: `0d` or `0s` refuse to start.                                                                                                                                                                                                                                                                              |
+| `--preauth-key-expiration`        | `24h`                                                   | Lifetime of the tenant's single-use pre-auth key.                                                                                                                                                                                                                                                                                                                                                          |
+| `--headscale-log-level`           | `info`                                                  | `log.level` of tenant instances.                                                                                                                                                                                                                                                                                                                                                                           |
+| `--headscale-storage-size`        | `64Mi`                                                  | Size of each tenant PVC (holds the noise key).                                                                                                                                                                                                                                                                                                                                                             |
+| `--headscale-storage-class`       | cluster default                                         | StorageClass of tenant PVCs.                                                                                                                                                                                                                                                                                                                                                                               |
+| `--gateway`                       | `envoy-gateway-system/tenants`                          | Shared Gateway tenant HTTPRoutes attach to.                                                                                                                                                                                                                                                                                                                                                                |
+| `--gateway-listener`              | `https`                                                 | Listener serving `*.<base-domain>`.                                                                                                                                                                                                                                                                                                                                                                        |
+| `--gateway-namespace`             | `envoy-gateway-system`                                  | Namespace of the Gateway's Envoy pods, admitted to tenants on 8080.                                                                                                                                                                                                                                                                                                                                        |
+| `--gateway-controller-name`       | `gateway.envoyproxy.io/gatewayclass-controller`         | `controllerName` of the GatewayClass serving `--gateway`; only route status written by it counts as acceptance.                                                                                                                                                                                                                                                                                            |
+| `--gateway-pod-selector`          | owning-gateway labels of `envoy-gateway-system/tenants` | Selects the Envoy pods. Must not be empty.                                                                                                                                                                                                                                                                                                                                                                 |
+| `--postgres-namespace`            | `controlplane-postgres`                                 | Namespace of Postgres, reachable from tenants on 5432.                                                                                                                                                                                                                                                                                                                                                     |
+| `--postgres-pod-selector`         | `app.kubernetes.io/name=postgres`                       | Selects the Postgres pods.                                                                                                                                                                                                                                                                                                                                                                                 |
+| `--dns-namespace`                 | `kube-system`                                           | Cluster DNS namespace.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--dns-pod-selector`              | `k8s-app=kube-dns`                                      | Selects cluster DNS pods.                                                                                                                                                                                                                                                                                                                                                                                  |
+| `--operator-pod-selector`         | `app.kubernetes.io/name=controlplane-operator`          | Operator pods admitted to tenants on 8080. Must not be empty.                                                                                                                                                                                                                                                                                                                                              |
+| `--monitoring-namespace-selector` | `tenancy.know-me.tools/metrics-scraper=true`            | Namespaces admitted to tenant metrics on 9090. Must not be empty.                                                                                                                                                                                                                                                                                                                                          |
+| `--derp-hostname`                 | `derp.<base-domain>`                                    | Hostname of the shared relay in each tenant's DERP map.                                                                                                                                                                                                                                                                                                                                                    |
+| `--derp-region-id`                | `900`                                                   | DERP region ID (900-999).                                                                                                                                                                                                                                                                                                                                                                                  |
+| `--derp-region-code`              | `know-me`                                               | DERP region code.                                                                                                                                                                                                                                                                                                                                                                                          |
+| `--derp-region-name`              | `know-me shared DERP`                                   | DERP region name.                                                                                                                                                                                                                                                                                                                                                                                          |
+| `--derp-stun-port`                | `3478`                                                  | STUN port advertised in the DERP map.                                                                                                                                                                                                                                                                                                                                                                      |
+| `--derp-port`                     | `443`                                                   | HTTPS port advertised in the DERP map.                                                                                                                                                                                                                                                                                                                                                                     |
+| `--verify-addr`                   | `:8081`                                                 | `/verify` listener. `0` disables it, and the derper then fails closed for everyone.                                                                                                                                                                                                                                                                                                                        |
+| `--verify-tenant-timeout`         | `2s`                                                    | Timeout of each tenant `/verify` call.                                                                                                                                                                                                                                                                                                                                                                     |
+| `--verify-deadline`               | `4s`                                                    | Overall deadline of one verification; below the derper's 5s timeout.                                                                                                                                                                                                                                                                                                                                       |
+| `--verify-concurrency`            | `16`                                                    | Concurrent tenant calls per verification.                                                                                                                                                                                                                                                                                                                                                                  |
+| `--verify-cache-ttl`              | `10s`                                                   | Admit cache lifetime; `0` disables, at most `1m`.                                                                                                                                                                                                                                                                                                                                                          |
+| `--verify-cache-size`             | `10000`                                                 | Maximum cached admits.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--verify-global-inflight`        | `64`                                                    | Verifications fanning out at once; beyond it requests are denied (`overloaded`).                                                                                                                                                                                                                                                                                                                           |
+| `--verify-per-source-rate`        | `2` (per second)                                        | Verifications per client address; beyond it requests are denied (`rate_limited`).                                                                                                                                                                                                                                                                                                                          |
+| `--verify-per-source-burst`       | `10`                                                    | Burst of the per-source rate.                                                                                                                                                                                                                                                                                                                                                                              |
 
 The namespace flags (`--gateway-namespace`, `--postgres-namespace`, `--dns-namespace`) must be valid namespace names and
 must not start with `tenant-`. The operator also accepts the standard controller-runtime `--zap-*` logging flags.
@@ -428,11 +428,11 @@ repositories below it on a `/` boundary: `ghcr.io/org/headscale` allows `ghcr.io
 
 Tenant deletion adds three permissions, all in `deploy/base`:
 
-| Grant                                                                                                   | Where                                      |
-| ------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `namespaces` verb `delete`, cluster-wide                                                                | ClusterRole `controlplane-operator`        |
-| `get` on the ValidatingAdmissionPolicy and binding named `tenant-namespace-identity`, and nothing else in `admissionregistration.k8s.io` | ClusterRole `controlplane-operator` |
-| `httproutes` verb `delete`, only for the name `headscale`                                               | ClusterRole `controlplane-tenant-workload`, bound in each tenant namespace |
+| Grant                                                                                                                                    | Where                                                                      |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `namespaces` verb `delete`, cluster-wide                                                                                                 | ClusterRole `controlplane-operator`                                        |
+| `get` on the ValidatingAdmissionPolicy and binding named `tenant-namespace-identity`, and nothing else in `admissionregistration.k8s.io` | ClusterRole `controlplane-operator`                                        |
+| `httproutes` verb `delete`, only for the name `headscale`                                                                                | ClusterRole `controlplane-tenant-workload`, bound in each tenant namespace |
 
 RBAC cannot restrict a delete to namespaces named `tenant-*`. That confinement is the admission policy
 `tenant-namespace-identity` (rule 5): the operator's ServiceAccount may delete a namespace only if it is named
@@ -449,19 +449,51 @@ the operator under another namespace or ServiceAccount needs the same overlay pa
 
 ## Continuous integration
 
-`.github/workflows/controlplane.yml` builds, vets, tests and lints the operator and renders `deploy/`. It is separate from
-the repository's own workflows because those run from the repository root, and the root `go build ./...` and
-`go test ./...` never descend into `controlplane/`, which has its own `go.mod`. It runs when `controlplane/**`, `deploy/**`,
-`gen/client/v1/**` or the workflow file change, with three jobs:
+The fork adds three workflows to the repository's own. They are kept out of pull requests to upstream headscale.
 
-| Job                 | What it runs                                                                                                                                  |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `go`                | In `controlplane/`: `go mod tidy` is clean, `make verify-generated`, build, vet, the import guard, `make test` (unit and envtest), `make test-postgres` (needs Docker) and `make test-race`. |
-| `lint`              | `golangci-lint` v2.15.0 in `controlplane/`.                                                                                                      |
-| `deploy`            | `kustomize build` of `deploy/base` and every `deploy/overlays/*`, the rendered-policy checks, and the ServiceMonitor relabel check with its negative control. |
+| Workflow           | Runs when                                                                                                | What it does                                                                                                                                                                                                            |
+| ------------------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `controlplane.yml` | `controlplane/**`, `deploy/**`, `gen/client/v1/**` or the workflow change                                | Builds, tests and lints the operator and renders `deploy/` (jobs below). Publishes nothing.                                                                                                                             |
+| `deploy-ssr.yml`   | A push to `main` touching `controlplane/**`, `deploy/**`, `gen/client/v1/**` or the workflow; or by hand | Builds the operator, headscale and derper images, pushes them to the `ssr` registry and deploys `deploy/overlays/ssr` with each image pinned by digest. See [the production install](manual.md#the-production-install). |
+| `agent-skills.yml` | Changes to `agent-skills/**`, the plugin marketplaces or the MCP server; an `mcp-v*` tag                 | Validates the agent skills; on a tag, builds `headscale-mcp` for Linux and macOS, attests its provenance and publishes a release. See [AI agent skills](../ref/integration/agent-skills.md).                            |
 
-The same targets run locally from `controlplane/`; see `controlplane/README.md`. For the root module's own tests: on macOS the root `go test` needs a short `TMPDIR`, and `hscontrol/servertest` needs a timeout over 10 minutes. The workflow file is kept out of
-upstream headscale pull requests. It does not publish images.
+`controlplane.yml` is separate from the repository's own workflows because those run from the repository root, and the
+root `go build ./...` and `go test ./...` never descend into `controlplane/`, which has its own `go.mod`. Its three jobs:
+
+| Job      | What it runs                                                                                                                                                                                 |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `go`     | In `controlplane/`: `go mod tidy` is clean, `make verify-generated`, build, vet, the import guard, `make test` (unit and envtest), `make test-postgres` (needs Docker) and `make test-race`. |
+| `lint`   | `golangci-lint` v2.15.0 in `controlplane/`.                                                                                                                                                  |
+| `deploy` | `kustomize build` of `deploy/base` and every `deploy/overlays/*`, the rendered-policy checks, and the ServiceMonitor relabel check with its negative control.                                |
+
+The same targets run locally from `controlplane/`; see `controlplane/README.md`. For the root module's own tests: on
+macOS the root `go test` needs a short `TMPDIR`, and `hscontrol/servertest` needs a timeout over 10 minutes.
+
+!!! warning "Merging to `main` can deploy to production"
+
+    `deploy-ssr.yml` is triggered by `gen/client/v1/**` and by its own file as well as by `controlplane/**` and
+    `deploy/**`. An upstream sync that regenerates the API client, or a change to the workflow alone, therefore deploys
+    too. Every deploy builds a new headscale image and restarts each tenant without its own `spec.headscaleImage`.
+
+### Writing workflow steps
+
+The fork follows upstream's rules in `.github/AGENTS.md`, which the `actions-lock` and `zizmor` checks enforce:
+
+- Name each action by its exact release tag (`actions/checkout@v7.0.1`), never a floating major (`@v7`) or a bare
+  commit. The commit lives in `.github/workflows/actions.lock`; regenerate it with `gh-actions-lock` from the dev shell
+  after changing any `uses:` line, and commit it with the change.
+- Check out with `persist-credentials: false` unless a later step pushes with the token.
+
+### Known failing checks
+
+These checks fail on the fork's `main` and are not caused by the control plane or the agent skills. Upstream's CI passes
+them on the identical core code.
+
+| Check                                        | Failure                                                                                  | Status                                                              |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `build`, `gotest`, `gorace`, `golangci-lint` | Nix's Go module step stops with "updates to go.mod needed"                               | Cause not found. A local `go mod vendor` succeeds on the same tree. |
+| `formatting`                                 | `treefmt` would reformat fork files (control plane READMEs, `deploy/` YAML, `openspec/`) | Not yet reformatted.                                                |
+| `build, vet, test` (`controlplane.yml`)      | Fails on `main`                                                                          | Not yet investigated. Run the same targets locally.                 |
 
 ## Upgrading an existing install
 
@@ -473,28 +505,28 @@ belong to that Tenant (for example, the Tenant was never deleted and recreated).
 1. **Namespace** (`NamespaceConflict`, missing `tenancy.know-me.tools/tenant-uid`). Only the operator ServiceAccount may
    write the annotation, so annotate while impersonating it (cluster-admin can impersonate):
 
-   ```sh
-   t=alpha
-   uid=$(kubectl get tenant "$t" -o jsonpath='{.metadata.uid}')
-   kubectl --as=system:serviceaccount:controlplane-system:controlplane-operator \
-     annotate namespace "tenant-$t" "tenancy.know-me.tools/tenant-uid=$uid"
-   ```
+    ```sh
+    t=alpha
+    uid=$(kubectl get tenant "$t" -o jsonpath='{.metadata.uid}')
+    kubectl --as=system:serviceaccount:controlplane-system:controlplane-operator \
+      annotate namespace "tenant-$t" "tenancy.know-me.tools/tenant-uid=$uid"
+    ```
 
-   The namespace must already carry `tenancy.know-me.tools/tenant=$t` and Pod Security `restricted`/`latest`.
+    The namespace must already carry `tenancy.know-me.tools/tenant=$t` and Pod Security `restricted`/`latest`.
 
-2. **Database** (`DatabaseRefused`). Stamp the role; the operator then accepts the unstamped database that role owns and
+1. **Database** (`DatabaseRefused`). Stamp the role; the operator then accepts the unstamped database that role owns and
    stamps it:
 
-   The role is named `hs_` plus the Tenant name with every hyphen mapped to an underscore (`team-a` becomes
-   `hs_team_a`):
+    The role is named `hs_` plus the Tenant name with every hyphen mapped to an underscore (`team-a` becomes
+    `hs_team_a`):
 
-   ```sh
-   db=hs_$(printf '%s' "$t" | tr '-' '_')
-   psql -h <postgres> -U <admin> -d postgres \
-     -c "COMMENT ON ROLE ${db} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
-   ```
+    ```sh
+    db=hs_$(printf '%s' "$t" | tr '-' '_')
+    psql -h <postgres> -U <admin> -d postgres \
+      -c "COMMENT ON ROLE ${db} IS 'tenancy.know-me.tools/tenant-uid=${uid}'"
+    ```
 
-   A database already stamped with this UID needs nothing; its unstamped role is stamped automatically.
+    A database already stamped with this UID needs nothing; its unstamped role is stamped automatically.
 
 The same refusal protects against deleting and recreating a Tenant under the same name: the new object has a new UID and
 does not inherit the old namespace, role or database.

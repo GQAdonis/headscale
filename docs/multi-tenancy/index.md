@@ -15,15 +15,16 @@ headscale itself is unmodified for this purpose; each tenant runs a headscale im
 
 ## Pages
 
-| Page                                  | Read it to                                                                          |
-| ------------------------------------- | ----------------------------------------------------------------------------------- |
-| [User manual](manual.md)              | Learn why it exists and connect devices and endpoints across tenants, start to end  |
-| [Install](install.md)                 | Meet the prerequisites, build the images and apply the manifests                    |
-| [Tenants](tenants.md)                 | Create, suspend, upgrade and delete a tenant, read its status, fetch its keys and join a client |
-| [Shared DERP](derp.md)                | Understand the shared relay, its admission checks and its revocation bound          |
-| [Metrics](metrics.md)                 | Scrape per-tenant and operator metrics                                              |
-| [Limitations](limitations.md)         | See what is not supported and which risks are accepted                              |
-| [Troubleshooting](troubleshooting.md) | Look up a condition reason or a failing client                                      |
+| Page                                                  | Read it to                                                                                      |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| [User manual](manual.md)                              | Learn why it exists and connect devices and endpoints across tenants, start to end              |
+| [Install](install.md)                                 | Meet the prerequisites, build the images and apply the manifests                                |
+| [Tenants](tenants.md)                                 | Create, suspend, upgrade and delete a tenant, read its status, fetch its keys and join a client |
+| [Shared DERP](derp.md)                                | Understand the shared relay, its admission checks and its revocation bound                      |
+| [Metrics](metrics.md)                                 | Scrape per-tenant and operator metrics                                                          |
+| [Limitations](limitations.md)                         | See what is not supported and which risks are accepted                                          |
+| [Troubleshooting](troubleshooting.md)                 | Look up a condition reason or a failing client                                                  |
+| [AI agent skills](../ref/integration/agent-skills.md) | Run all of the above through an AI coding agent                                                 |
 
 ## Architecture
 
@@ -75,12 +76,12 @@ NetworkPolicies and admission policies. Isolation has limits, listed on [Limitat
 
 A tenant's name is its identity. Everything else is derived from it:
 
-| Derived value        | Form                         | Example for `alpha`        |
-| -------------------- | ---------------------------- | -------------------------- |
-| Namespace            | `tenant-<name>`              | `tenant-alpha`             |
-| Postgres role and DB | `hs_<name>`, `-` becomes `_` | `hs_alpha`, `hs_team_a`    |
-| Public hostname      | `<name>.know-me.tools`       | `alpha.know-me.tools`      |
-| MagicDNS base domain | `<name>.ts.know-me.tools`    | `alpha.ts.know-me.tools`   |
+| Derived value        | Form                         | Example for `alpha`      |
+| -------------------- | ---------------------------- | ------------------------ |
+| Namespace            | `tenant-<name>`              | `tenant-alpha`           |
+| Postgres role and DB | `hs_<name>`, `-` becomes `_` | `hs_alpha`, `hs_team_a`  |
+| Public hostname      | `<name>.know-me.tools`       | `alpha.know-me.tools`    |
+| MagicDNS base domain | `<name>.ts.know-me.tools`    | `alpha.ts.know-me.tools` |
 
 The name must be a lowercase DNS label of at most 40 characters (`a-z`, `0-9`, `-`; no leading or trailing hyphen).
 Admission rejects other names. These names are reserved and rejected: `derp`, `api`, `ts`, `www`, `auth`, `admin`,
