@@ -1,0 +1,34 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/controller/delete.go",
+      "claim": "A purge that completes without an intermediate namespace-wait reconcile never persists the Deleting condition or its \"skipped: not owned\" notes, violating the Objects-not-owned acceptance scenario.",
+      "evidence": "purgeNamespace returns gone=true immediately when the namespace is absent or foreign, allowing purge to reach finalize in one call. finalize calls setCondition on tenant, then DeepCopies that already-mutated tenant and patches only the finalizer difference. On success, reconcileDelete takes `if outcome.finalized { return ctrl.Result{}, nil }` and therefore never calls patchStatus. The acceptance criterion requires the skip to appear in both a Tenant event and the Deleting condition message; for an already-absent or foreign namespace, the only condition carrying those notes is the discarded in-memory update.",
+      "suggested_fix": "Persist the purge/skip condition successfully before removing the finalizer, for example by making release and finalization separate reconcile passes, and only set finalized after that status write has completed."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/delete.go",
+      "claim": "A successful prefix release has no durable completion marker, so a retry after quarantine expiry can wedge finalization indefinitely.",
+      "evidence": "releasePrefixes returns success immediately after Release, and finalize then attempts finalizer removal without first persisting a released marker. If that removal fails for longer than the quarantine, the next reconcile finds no allocation, while checkReleased requires a currently matching quarantine record whenever status lists prefixes and PrefixQuarantine is positive. Once the record expires and the prefixes are reusable, checkReleased returns an error on every retry. This is precisely the unresolved RR-05 scenario in the supplied security criteria.",
+      "suggested_fix": "Persist an explicit prefixes-released status marker before attempting finalizer removal and accept that marker on resumed purges instead of requiring the quarantine record to remain forever."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

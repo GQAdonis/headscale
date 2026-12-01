@@ -59,3 +59,7 @@ __debug_bin
 node_modules/
 package-lock.json
 package.json
+
+# Local agent state: large, and carries personal paths and addresses.
+.prometheus/knowledge/.prompt-snapshots/
+.kbd-orchestrator/phases/*/evidence/

@@ -1,0 +1,66 @@
+{
+  "verdict": "PASS",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 556,
+      "claim": "Manager cache filters only Namespace/NetworkPolicy/Deployment/HTTPRoute; Secrets/ConfigMaps read via the cached client would get cluster-wide informers.",
+      "evidence": "byObject lacks Secret; depends on reconciler read path outside the slice (re-review 6.6 confirmed all such reads use APIReader).",
+      "suggested_fix": "Add DisableFor for Secrets/ConfigMaps or label filters; envtest with shipped RBAC."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 661,
+      "claim": "/verify Runnable may sit in the leader-election group; readyz is Ping only.",
+      "evidence": "Outside slice: verify.Server.NeedLeaderElection returns false (server.go:48-52).",
+      "suggested_fix": "Gate readyz on cache sync and listener bound."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 347,
+      "claim": "--api-key-expiration accepts zero durations like 0d.",
+      "evidence": "regex ^([0-9]+(ms|s|m|h|d|w|y))+$ only.",
+      "suggested_fix": "Parse and require a positive duration (min 1h)."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/Makefile",
+      "line": 42,
+      "claim": "verify-generated ignores untracked generated files.",
+      "evidence": "git diff --exit-code only.",
+      "suggested_fix": "Also fail on git status --porcelain untracked output."
+    },
+    {
+      "severity": "SUGGESTION",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 547,
+      "claim": "Gateway API discovery runs once at startup.",
+      "evidence": "gatewayAPIInstalled evaluated once.",
+      "suggested_fix": "Document restart or re-detect."
+    },
+    {
+      "severity": "SUGGESTION",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 439,
+      "claim": "--leader-elect defaults false.",
+      "evidence": "deploy/base passes --leader-elect (outside slice).",
+      "suggested_fix": "Default true."
+    },
+    {
+      "severity": "SUGGESTION",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 267,
+      "claim": "--headscale-log-level not validated.",
+      "evidence": "copied into InstanceConfig unchecked.",
+      "suggested_fix": "Validate against zerolog levels."
+    }
+  ],
+  "mode": "diff",
+  "judge_model": "anthropic/claude-opus-5-5 (fresh-context subagent)",
+  "isolation_mode": "harness-native",
+  "producer_model": "claude-opus-5-5",
+  "cross_model_check": "same-family (fallback after Kimi 524/504 x2 and MiniMax-M3 unusable output x2; operator-approved MiniMax substitution also failed)"
+}

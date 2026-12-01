@@ -1,0 +1,401 @@
+diff --git a/controlplane/internal/hsconfig/derpcheck.go b/controlplane/internal/hsconfig/derpcheck.go
+index d6a1d0f6..ab042dcf 100644
+--- a/controlplane/internal/hsconfig/derpcheck.go
++++ b/controlplane/internal/hsconfig/derpcheck.go
+@@ -3,6 +3,7 @@ package hsconfig
+ import (
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 
+ 	"go.yaml.in/yaml/v3"
+ )
+@@ -12,15 +13,14 @@ var ErrDERPConfig = errors.New("tenant DERP configuration")
+ 
+ // CheckDERPConfig is the SC-7 oracle for a rendered tenant ConfigMap (spec
+ // "Tenant DERP map / Rendered DERP map"): config.yaml disables the embedded
+-// DERP server, has no derp.urls and loads exactly the derp.yaml path; derp.yaml
++// DERP server, has a derp.urls key holding an empty list (a missing or null
++// key is a failure, W-19: headscale's own default for urls is the public
++// Tailscale DERP map) and loads exactly the derp.yaml path; derp.yaml
+ // has exactly one region with exactly one node whose hostname is wantHost.
+ // files is the ConfigMap's data. The e2e harness runs it through
+ // controlplane/hack/checkderpmap on `kubectl get configmap -o json` output.
+ func CheckDERPConfig(files map[string]string, wantHost string) error {
+-	var errs []error
+-
+-	errs = append(errs, checkConfigDERP(files[ConfigFileName])...)
+-	errs = append(errs, checkDERPMap(files[DERPMapFileName], wantHost)...)
++	errs := slices.Concat(checkConfigDERP(files[ConfigFileName]), checkDERPMap(files[DERPMapFileName], wantHost))
+ 
+ 	if len(errs) > 0 {
+ 		return fmt.Errorf("%w: %w", ErrDERPConfig, errors.Join(errs...))
+@@ -39,8 +39,10 @@ func checkConfigDERP(body string) []error {
+ 			Server struct {
+ 				Enabled *bool `yaml:"enabled"`
+ 			} `yaml:"server"`
+-			URLs  []string `yaml:"urls"`
+-			Paths []string `yaml:"paths"`
++			// URLs is a pointer so a missing (or null) key is told
++			// apart from an explicit empty list.
++			URLs  *[]string `yaml:"urls"`
++			Paths []string  `yaml:"paths"`
+ 		} `yaml:"derp"`
+ 	}
+ 
+@@ -58,8 +60,11 @@ func checkConfigDERP(body string) []error {
+ 		errs = append(errs, errors.New("derp.server.enabled must be false"))
+ 	}
+ 
+-	if len(cfg.DERP.URLs) != 0 {
+-		errs = append(errs, fmt.Errorf("derp.urls must be empty, has %d entries", len(cfg.DERP.URLs)))
++	switch {
++	case cfg.DERP.URLs == nil:
++		errs = append(errs, errors.New("derp.urls is missing; it must be present as an empty list"))
++	case len(*cfg.DERP.URLs) != 0:
++		errs = append(errs, fmt.Errorf("derp.urls must be empty, has %d entries", len(*cfg.DERP.URLs)))
+ 	}
+ 
+ 	wantPath := ConfigDir + "/" + DERPMapFileName
+diff --git a/controlplane/internal/hsconfig/safety.go b/controlplane/internal/hsconfig/safety.go
+index f1f133f5..843bc974 100644
+--- a/controlplane/internal/hsconfig/safety.go
++++ b/controlplane/internal/hsconfig/safety.go
+@@ -6,6 +6,8 @@ import (
+ 	"net/netip"
+ 	"net/url"
+ 	"strings"
++
++	"k8s.io/apimachinery/pkg/util/validation"
+ )
+ 
+ // Errors returned by the safety checks. They mirror headscale's own config
+@@ -20,6 +22,11 @@ var (
+ 	ErrServerURLSuffix = errors.New("server_url host is a subdomain of dns.base_domain")
+ 	// ErrServerURLInvalid means server_url is not an absolute https URL.
+ 	ErrServerURLInvalid = errors.New("server_url is not an absolute https URL with a host")
++	// ErrBaseDomainInvalid means dns.base_domain is empty or not in
++	// canonical form: a lowercase DNS-1123 subdomain without a trailing
++	// dot (W-20). It is refused, not rewritten, so the comparison with
++	// server_url and the rendered value are the same string.
++	ErrBaseDomainInvalid = errors.New("dns.base_domain is not a canonical domain name")
+ 	// ErrPrefixOutOfRange means a tenant prefix is not inside the Tailscale
+ 	// range for its family (100.64.0.0/10 or fd7a:115c:a1e0::/48).
+ 	ErrPrefixOutOfRange = errors.New("prefix is outside the Tailscale range")
+@@ -45,13 +52,24 @@ var (
+ // MagicDNS would resolve the control server's own name inside the tailnet
+ // and clients could lose the control plane and DERP. It also requires an
+ // absolute https URL, which headscale does not but every tenant URL is.
++//
++// baseDomain must be canonical (CheckBaseDomain); the server_url host is
++// compared case-insensitively and without a trailing dot, as DNS does, so
++// "Alpha.Know-Me.Tools." cannot slip past a lowercase base domain.
+ func CheckServerURL(serverURL, baseDomain string) error {
++	if err := CheckBaseDomain(baseDomain); err != nil {
++		return err
++	}
++
+ 	u, err := url.Parse(serverURL)
+ 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+ 		return fmt.Errorf("%w: %q", ErrServerURLInvalid, serverURL)
+ 	}
+ 
+-	host := u.Hostname()
++	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
++	if host == "" {
++		return fmt.Errorf("%w: %q", ErrServerURLInvalid, serverURL)
++	}
+ 
+ 	if host == baseDomain {
+ 		return fmt.Errorf("%w: %q", ErrServerURLSame, host)
+@@ -64,6 +82,25 @@ func CheckServerURL(serverURL, baseDomain string) error {
+ 	return nil
+ }
+ 
++// CheckBaseDomain requires a non-empty, lowercase DNS-1123 subdomain with
++// no trailing dot (W-20).
++func CheckBaseDomain(baseDomain string) error {
++	switch {
++	case baseDomain == "":
++		return fmt.Errorf("%w: empty", ErrBaseDomainInvalid)
++	case strings.HasSuffix(baseDomain, "."):
++		return fmt.Errorf("%w: %q has a trailing dot", ErrBaseDomainInvalid, baseDomain)
++	case strings.ToLower(baseDomain) != baseDomain:
++		return fmt.Errorf("%w: %q is not lowercase", ErrBaseDomainInvalid, baseDomain)
++	}
++
++	if msgs := validation.IsDNS1123Subdomain(baseDomain); len(msgs) > 0 {
++		return fmt.Errorf("%w: %q: %s", ErrBaseDomainInvalid, baseDomain, strings.Join(msgs, "; "))
++	}
++
++	return nil
++}
++
+ // CheckPrefixes requires v4 to be a masked IPv4 prefix inside 100.64.0.0/10
+ // and v6 a masked IPv6 prefix inside fd7a:115c:a1e0::/48.
+ func CheckPrefixes(v4, v6 netip.Prefix) error {
+diff --git a/controlplane/internal/tenantrbac/doc.go b/controlplane/internal/tenantrbac/doc.go
+index 1ca2d352..631fbaf7 100644
+--- a/controlplane/internal/tenantrbac/doc.go
++++ b/controlplane/internal/tenantrbac/doc.go
+@@ -13,7 +13,9 @@
+ //
+ // create cannot be limited by object name in RBAC, so create is granted per
+ // resource; reads and updates are limited to the fixed object names the
+-// operator writes.
++// operator writes. HTTPRoute headscale may also be deleted: a deleted
++// Tenant's route is removed when it is quiesced (release-tenant-resources
++// decision 9). The Deployment is scaled to 0 with the existing patch.
+ //
+ // +kubebuilder:rbac:groups="",resources=secrets,verbs=create
+ // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-admin;headscale-db;tenant-preauth
+@@ -26,6 +28,7 @@
+ // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=create;update;patch
+ // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=create;update;patch
+ // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=create;update;patch
++// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=delete,resourceNames=headscale
+ // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
+ // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
+ package tenantrbac
+diff --git a/controlplane/internal/workload/deployment.go b/controlplane/internal/workload/deployment.go
+index 0217cd77..8f9e2ed8 100644
+--- a/controlplane/internal/workload/deployment.go
++++ b/controlplane/internal/workload/deployment.go
+@@ -37,13 +37,17 @@ const HeadscaleBinary = "headscale"
+ // Liveness only checks that the HTTP listener accepts connections, so a
+ // database outage does not turn into a restart loop. startup allows for
+ // database migrations on first start or upgrade.
++//
++// A suspended tenant (Params.Suspended) gets 0 replicas and nothing else
++// changes, so the pod template, and the rollout it would trigger, is the
++// same on resume.
+ func Deployment(p Params) *appsv1.Deployment {
+ 	labels := PodLabels(p.Tenant)
+ 
+ 	return &appsv1.Deployment{
+ 		ObjectMeta: objectMeta(DeploymentName, p),
+ 		Spec: appsv1.DeploymentSpec{
+-			Replicas:             ptr.To[int32](1),
++			Replicas:             ptr.To(replicas(p)),
+ 			RevisionHistoryLimit: ptr.To[int32](3), //nolint:mnd // a few revisions for rollback.
+ 			Selector:             &metav1.LabelSelector{MatchLabels: SelectorLabels(p.Tenant)},
+ 			Strategy:             appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
+@@ -58,6 +62,16 @@ func Deployment(p Params) *appsv1.Deployment {
+ 	}
+ }
+ 
++// replicas is 0 for a suspended tenant and 1 otherwise: one replica is the
++// most the Recreate strategy and the single PVC allow.
++func replicas(p Params) int32 {
++	if p.Suspended {
++		return 0
++	}
++
++	return 1
++}
++
+ func podSpec(p Params) corev1.PodSpec {
+ 	return corev1.PodSpec{
+ 		// headscale never talks to the Kubernetes API.
+diff --git a/controlplane/internal/workload/image.go b/controlplane/internal/workload/image.go
+new file mode 100644
+index 00000000..760fbe28
+--- /dev/null
++++ b/controlplane/internal/workload/image.go
+@@ -0,0 +1,89 @@
++package workload
++
++import (
++	"errors"
++	"fmt"
++	"regexp"
++	"strings"
++)
++
++// Repository allowlist for per-tenant image overrides (threat model §8,
++// L14). Digest pinning makes an image immutable, but it says nothing about
++// who published it: spec.headscaleImage runs with the tenant's database
++// credential and noise key, so an override must also come from a
++// repository the operator trusts.
++
++var (
++	// ErrImageRepositoryNotAllowed means an override's repository matches
++	// no entry of --allowed-image-repositories.
++	ErrImageRepositoryNotAllowed = errors.New("headscale image repository is not in --allowed-image-repositories")
++	// ErrInvalidRepositoryPrefix means an allowlist entry is not a lowercase
++	// image repository (or repository prefix ending in "/").
++	ErrInvalidRepositoryPrefix = errors.New("invalid image repository prefix")
++
++	repositoryPrefixPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*$`)
++)
++
++// ImageRepository returns the repository part of an image reference:
++// everything before "@", minus a ":tag". A colon before the last "/" is a
++// registry port (localhost:5000/headscale) and is kept.
++func ImageRepository(image string) string {
++	repo, _, _ := strings.Cut(image, "@")
++
++	lastSlash := strings.LastIndex(repo, "/")
++	if colon := strings.LastIndex(repo, ":"); colon > lastSlash {
++		repo = repo[:colon]
++	}
++
++	return repo
++}
++
++// ValidateRepositoryPrefix accepts a lowercase repository
++// (ghcr.io/org/headscale) or a repository prefix ending in "/"
++// (ghcr.io/org/). It refuses digests and tags: the allowlist names where
++// images come from, not which image runs.
++//
++// An entry must name a path below a registry (security review R-12): a
++// bare host such as ghcr.io or localhost:5000 would admit every image the
++// registry serves, which is rarely what was meant. Allowing a whole
++// registry takes an explicit trailing "/" (ghcr.io/).
++func ValidateRepositoryPrefix(prefix string) error {
++	if !repositoryPrefixPattern.MatchString(prefix) {
++		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
++	}
++
++	// Checked before the tag test: without a "/" a colon is a registry port
++	// (localhost:5000), which ImageRepository would otherwise read as a tag.
++	if !strings.Contains(prefix, "/") {
++		return fmt.Errorf("%w: %q has no path component; name a repository (registry/path) "+
++			"or write %q to allow the whole registry", ErrInvalidRepositoryPrefix, prefix, prefix+"/")
++	}
++
++	if ImageRepository(prefix) != prefix {
++		return fmt.Errorf("%w: %q", ErrInvalidRepositoryPrefix, prefix)
++	}
++
++	return nil
++}
++
++// RepositoryAllowed reports whether image's repository matches an entry of
++// allowed. An entry matches its own repository and, on a path boundary,
++// the repositories below it: ghcr.io/org/headscale allows
++// ghcr.io/org/headscale and ghcr.io/org/headscale/dev but not
++// ghcr.io/org/headscale-evil; ghcr.io/org/ allows everything under
++// ghcr.io/org.
++func RepositoryAllowed(image string, allowed []string) bool {
++	repo := ImageRepository(image)
++
++	for _, prefix := range allowed {
++		if prefix == "" {
++			continue
++		}
++
++		if repo == prefix || strings.HasPrefix(repo, strings.TrimSuffix(prefix, "/")+"/") {
++			return true
++		}
++	}
++
++	return false
++}
+diff --git a/controlplane/internal/workload/networkpolicy.go b/controlplane/internal/workload/networkpolicy.go
+index 61a4a70f..4241b76f 100644
+--- a/controlplane/internal/workload/networkpolicy.go
++++ b/controlplane/internal/workload/networkpolicy.go
+@@ -3,6 +3,7 @@ package workload
+ import (
+ 	"errors"
+ 	"fmt"
++	"strings"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ 	networkingv1 "k8s.io/api/networking/v1"
+@@ -28,8 +29,11 @@ const (
+ 	AnnotationPeers = "tenancy.know-me.tools/peers"
+ 
+ 	labelNamespaceName = "kubernetes.io/metadata.name"
+-	postgresPort       = 5432
+-	dnsPort            = 53
++	// tenantNamespacePrefix starts every tenant namespace; it equals the
++	// prefix internal/naming derives (tenant-<name>), pinned by a test.
++	tenantNamespacePrefix = "tenant-"
++	postgresPort          = 5432
++	dnsPort               = 53
+ )
+ 
+ // ErrNetworkConfig reports an invalid NetworkConfig.
+@@ -100,15 +104,30 @@ func DefaultNetworkConfig(operatorNamespace string) NetworkConfig {
+ 	}
+ }
+ 
+-// Validate checks every namespace name and label.
++// Validate checks every namespace name and label (W-21):
++//
++//   - every peer namespace is a DNS-1123 label and is not a tenant
++//     namespace (tenant-*), so a misconfigured flag cannot open a tenant's
++//     headscale to another tenant's pods;
++//   - the gateway and operator peers select pods by a non-empty label set:
++//     an empty set would admit every pod of their namespace on port 8080.
++//
++// Postgres and DNS peers may select a whole namespace (empty labels).
+ func (c NetworkConfig) Validate() error {
+-	for what, p := range map[string]Peer{"gateway": c.Gateway, "operator": c.Operator, "postgres": c.Postgres, "dns": c.DNS} {
+-		if errs := validation.IsDNS1123Label(p.Namespace); len(errs) > 0 {
+-			return fmt.Errorf("%w: %s namespace %q", ErrNetworkConfig, what, p.Namespace)
+-		}
++	peers := []struct {
++		what           string
++		peer           Peer
++		requiresLabels bool
++	}{
++		{what: "gateway", peer: c.Gateway, requiresLabels: true},
++		{what: "operator", peer: c.Operator, requiresLabels: true},
++		{what: "postgres", peer: c.Postgres},
++		{what: "dns", peer: c.DNS},
++	}
+ 
+-		if err := validateLabels(p.PodLabels); err != nil {
+-			return fmt.Errorf("%w: %s pod labels: %w", ErrNetworkConfig, what, err)
++	for _, p := range peers {
++		if err := p.peer.validate(p.requiresLabels); err != nil {
++			return fmt.Errorf("%w: %s %w", ErrNetworkConfig, p.what, err)
+ 		}
+ 	}
+ 
+@@ -123,6 +142,27 @@ func (c NetworkConfig) Validate() error {
+ 	return nil
+ }
+ 
++// validate checks one peer; requiresLabels refuses an empty pod selector.
++func (p Peer) validate(requiresLabels bool) error {
++	if errs := validation.IsDNS1123Label(p.Namespace); len(errs) > 0 {
++		return fmt.Errorf("namespace %q: %v", p.Namespace, errs)
++	}
++
++	if strings.HasPrefix(p.Namespace, tenantNamespacePrefix) {
++		return fmt.Errorf("namespace %q is a tenant namespace (%s*)", p.Namespace, tenantNamespacePrefix)
++	}
++
++	if requiresLabels && len(p.PodLabels) == 0 {
++		return errors.New("pod labels are empty (would admit every pod in the namespace)")
++	}
++
++	if err := validateLabels(p.PodLabels); err != nil {
++		return fmt.Errorf("pod labels: %w", err)
++	}
++
++	return nil
++}
++
+ func validateLabels(labels map[string]string) error {
+ 	for k, v := range labels {
+ 		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+diff --git a/controlplane/internal/workload/workload.go b/controlplane/internal/workload/workload.go
+index 0b2b2d66..982e17ec 100644
+--- a/controlplane/internal/workload/workload.go
++++ b/controlplane/internal/workload/workload.go
+@@ -99,6 +99,10 @@ type Params struct {
+ 	StorageClassName string
+ 	// DatabaseSecretName is the Secret consumed with envFrom (headscale-db).
+ 	DatabaseSecretName string
++	// Suspended renders the Deployment with 0 replicas (spec.suspend). Every
++	// other object, the PVC included, is unchanged, so resuming brings back
++	// the same noise key and database.
++	Suspended bool
+ }
+ 
+ // CommonLabels are on every object built here.

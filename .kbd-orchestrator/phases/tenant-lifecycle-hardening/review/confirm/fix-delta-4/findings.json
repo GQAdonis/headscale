@@ -1,0 +1,27 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "checked_classes": [
+    "Correctness and error handling \u2014 checked kubectl and jq command-substitution statuses, malformed and empty JSON, zero-pod results, and empty BEFORE/AFTER snapshots; each failure path returns non-zero without emitting a snapshot, and the non-empty guards reject empty comparisons.",
+    "Silent failure \u2014 checked all four changed sec6 sampling assignments; each failed operator_restarts call sets ok=false, and an empty result also cannot pass restarts_stable.",
+    "Regressions \u2014 the jq snapshot expression and successful output format are unchanged apart from newline termination; the behavioral tightening is limited to failed or empty samples, and the added tests cover the previous snapshot cases plus the new failure cases.",
+    "Security \u2014 the shell-only delta adds no credentials, unsafe deserialization, injection path, privilege change, or new external input beyond the existing kubectl JSON, which is passed to jq through a quoted here-string.",
+    "Spec violations \u2014 none of the cited LC, SEC, DB, SC, evidence, or threat-model criteria is contradicted by these hunks; the delta affects restart-sample validity used by the existing SEC-6 regression scenario.",
+    "Constraint breaches \u2014 the diff touches no Go code, migrations, gen/, go.mod/go.sum, deploy/, NixOS testkit files, or .claude/agents/, and adds no hardcoded secret; no blocking constraint violation is evidenced by the packet."
+  ],
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

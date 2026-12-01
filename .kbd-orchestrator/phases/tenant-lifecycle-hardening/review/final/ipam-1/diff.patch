@@ -1,0 +1,590 @@
+diff --git a/controlplane/internal/ipam/allocator.go b/controlplane/internal/ipam/allocator.go
+index 773205e9..07103391 100644
+--- a/controlplane/internal/ipam/allocator.go
++++ b/controlplane/internal/ipam/allocator.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"maps"
+ 	"net/netip"
++	"testing"
+ 	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+@@ -36,6 +37,17 @@ var DefaultBackoff = wait.Backoff{
+ 	Cap:      2 * time.Second,
+ }
+ 
++// DefaultQuarantine is how long a released prefix stays unavailable for
++// reallocation (operator flag --prefix-quarantine).
++const DefaultQuarantine = 720 * time.Hour
++
++// ErrNegativeQuarantine means WithQuarantine was given a negative duration.
++var ErrNegativeQuarantine = errors.New("prefix quarantine must not be negative")
++
++// ErrTestHookOutsideTest means a test-only Option reached NewAllocator in a
++// binary that is not a test binary.
++var ErrTestHookOutsideTest = errors.New("ipam: test hook used outside a test binary")
++
+ const (
+ 	labelManagedBy = "app.kubernetes.io/managed-by"
+ 	managedByValue = "headscale-controlplane"
+@@ -70,6 +82,14 @@ type Allocator struct {
+ 	key     types.NamespacedName
+ 	pool    Pool
+ 	backoff wait.Backoff
++	// quarantine is how long a released prefix stays unavailable; 0 makes
++	// it reusable at once.
++	quarantine time.Duration
++	// now is the clock quarantine is measured with.
++	now func() time.Time
++	// isReleaseGuardDisabled turns off Release's re-check of the fresh
++	// ledger after a conflict (LC-7 negative control, tests only).
++	isReleaseGuardDisabled bool
+ }
+ 
+ // Option configures an Allocator.
+@@ -86,21 +106,53 @@ func WithBackoff(b wait.Backoff) Option {
+ 	return func(a *Allocator) { a.backoff = b }
+ }
+ 
++// WithQuarantine sets how long a released prefix stays unavailable for
++// reallocation; 0 disables quarantine. NewAllocator refuses a negative
++// value.
++func WithQuarantine(d time.Duration) Option {
++	return func(a *Allocator) { a.quarantine = d }
++}
++
++// WithClock sets the clock that release times and quarantine expiry are
++// measured with; nil means time.Now.
++func WithClock(now func() time.Time) Option {
++	return func(a *Allocator) { a.now = now }
++}
++
++// WithReleaseGuardDisabled is a test hook, the LC-7 negative control. It
++// makes Release trust the allocation it read before a write conflict
++// instead of re-checking the fresh ledger, so two racing releasers record
++// the same allocation twice; tests use it to prove they detect such a
++// duplicate. NewAllocator refuses it outside a test binary
++// (ErrTestHookOutsideTest).
++func WithReleaseGuardDisabled() Option {
++	return func(a *Allocator) { a.isReleaseGuardDisabled = true }
++}
++
+ // NewAllocator returns an Allocator over the ledger ConfigMap key. reader
+ // should be uncached (for example manager.GetAPIReader()) so reads are
+ // fresh; stale reads are still safe because writes are conditional.
+ func NewAllocator(reader client.Reader, writer client.Writer, key types.NamespacedName, opts ...Option) (*Allocator, error) {
+ 	a := &Allocator{
+-		reader:  reader,
+-		writer:  writer,
+-		key:     key,
+-		pool:    DefaultPool(),
+-		backoff: DefaultBackoff,
++		reader:     reader,
++		writer:     writer,
++		key:        key,
++		pool:       DefaultPool(),
++		backoff:    DefaultBackoff,
++		quarantine: DefaultQuarantine,
+ 	}
+ 	for _, opt := range opts {
+ 		opt(a)
+ 	}
+ 
++	if a.now == nil {
++		a.now = time.Now
++	}
++
++	if a.isReleaseGuardDisabled && !testing.Testing() {
++		return nil, fmt.Errorf("%w: WithReleaseGuardDisabled", ErrTestHookOutsideTest)
++	}
++
+ 	if key.Name == "" || key.Namespace == "" {
+ 		return nil, fmt.Errorf("ledger ConfigMap key %q is incomplete", key)
+ 	}
+@@ -109,6 +161,10 @@ func NewAllocator(reader client.Reader, writer client.Writer, key types.Namespac
+ 		return nil, err
+ 	}
+ 
++	if a.quarantine < 0 {
++		return nil, fmt.Errorf("%w: %s", ErrNegativeQuarantine, a.quarantine)
++	}
++
+ 	return a, nil
+ }
+ 
+@@ -117,6 +173,11 @@ func (a *Allocator) Pool() Pool {
+ 	return a.pool
+ }
+ 
++// Quarantine returns how long a released prefix stays unavailable.
++func (a *Allocator) Quarantine() time.Duration {
++	return a.quarantine
++}
++
+ // Allocate returns the tenant's allocation, recording a new one in the
+ // ledger when the tenant has none. An existing ledger entry is always
+ // reused, which makes Allocate idempotent across reconciles and restarts.
+@@ -167,16 +228,18 @@ func (a *Allocator) tryAllocate(ctx context.Context, req Request) (Allocation, e
+ 		return Allocation{}, fmt.Errorf("%w: ledger has %q, operator has %q", ErrPoolMismatch, fp, a.pool.Fingerprint())
+ 	}
+ 
+-	entries, err := decodeLedger(cm)
++	l, err := a.decode(cm)
+ 	if err != nil {
+ 		return Allocation{}, err
+ 	}
+ 
+-	if alloc, ok := entries[req.Tenant]; ok {
++	if alloc, ok := l.allocs[req.Tenant]; ok {
+ 		return alloc, nil
+ 	}
+ 
+-	alloc, err := a.choose(req, entries)
++	now := a.now()
++
++	alloc, err := a.choose(req, l, now)
+ 	if err != nil {
+ 		return Allocation{}, err
+ 	}
+@@ -200,6 +263,7 @@ func (a *Allocator) tryAllocate(ctx context.Context, req Request) (Allocation, e
+ 		cm.Data = map[string]string{}
+ 	}
+ 
++	pruneExpired(cm.Data, l.records, now, a.quarantine)
+ 	cm.Data[req.Tenant] = value
+ 
+ 	if exists {
+@@ -231,15 +295,23 @@ func (a *Allocator) newLedger() *corev1.ConfigMap {
+ }
+ 
+ // choose picks a free IPv4 and IPv6 slot for req.Tenant, preferring the
+-// tenant's current status values when they are still free.
+-func (a *Allocator) choose(req Request, entries map[string]Allocation) (Allocation, error) {
++// tenant's current status values when they are still free. A prefix in a
++// quarantine record is used until the record expires at now, whichever
++// tenant released it.
++func (a *Allocator) choose(req Request, l ledger, now time.Time) (Allocation, error) {
+ 	used := append([]netip.Prefix(nil), a.pool.Reserved...)
+-	for tenant, alloc := range entries {
++	for tenant, alloc := range l.allocs {
+ 		if tenant != req.Tenant {
+ 			used = append(used, alloc.prefixes()...)
+ 		}
+ 	}
+ 
++	for _, r := range l.records {
++		if r.active(now, a.quarantine) {
++			used = append(used, r.allocation().prefixes()...)
++		}
++	}
++
+ 	for _, alloc := range req.Claimed {
+ 		used = append(used, alloc.prefixes()...)
+ 	}
+diff --git a/controlplane/internal/ipam/ledger.go b/controlplane/internal/ipam/ledger.go
+index 7e11ee8c..d05dabcc 100644
+--- a/controlplane/internal/ipam/ledger.go
++++ b/controlplane/internal/ipam/ledger.go
+@@ -6,6 +6,9 @@ import (
+ 	"fmt"
+ 	"net/netip"
+ 	"sort"
++	"strconv"
++	"strings"
++	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ )
+@@ -17,6 +20,22 @@ const AnnotationPool = "tenancy.know-me.tools/address-pool"
+ // edits to the ledger are unsupported.
+ var ErrLedgerCorrupt = errors.New("address ledger is corrupt")
+ 
++// MaxReleasedAtSkew is how far in the future a quarantine record's
++// releasedAt may lie before the ledger is treated as corrupt (threat model
++// L7). The operator writes releasedAt from its own clock, so only clock
++// skew between replicas can put it ahead; a record further ahead would
++// withhold its prefixes for that much longer, forever if far enough.
++//
++// The check fails closed for the whole cluster: one record past the limit
++// makes every allocation and release refuse the ledger until it is
++// repaired. Five minutes (security review R-05b, raised from one) keeps
++// that from firing on the skew of an unsynchronised node, NTP stepping
++// after a VM resume or a lagging replica, while still bounding how much a
++// record can extend its own quarantine (5 minutes against the 720h
++// default). Keep node clocks synchronised; skew beyond this is a fault the
++// ledger reports as ErrLedgerCorrupt.
++const MaxReleasedAtSkew = 5 * time.Minute
++
+ // Allocation is the pair of prefixes held by one tenant.
+ type Allocation struct {
+ 	IPv4 netip.Prefix `json:"ipv4"`
+@@ -41,25 +60,151 @@ func (a Allocation) prefixes() []netip.Prefix {
+ 	return out
+ }
+ 
++// quarantineKeyPrefix starts the ledger key of every quarantine record:
++// quarantine.<tenant>.<seq>. Tenant names are RFC 1123 DNS labels (CEL on
++// the Tenant CRD), which never contain '.', so a record key can never equal
++// a tenant key. Ledgers written before quarantine existed hold no such key
++// and decode unchanged.
++const quarantineKeyPrefix = "quarantine."
++
++// QuarantineRecord is one released allocation. Both prefixes stay
++// unavailable for reallocation until ReleasedAt plus the quarantine.
++type QuarantineRecord struct {
++	Tenant     string       `json:"tenant"`
++	IPv4       netip.Prefix `json:"ipv4"`
++	IPv6       netip.Prefix `json:"ipv6"`
++	ReleasedAt time.Time    `json:"releasedAt"`
++}
++
++func (r QuarantineRecord) allocation() Allocation {
++	return Allocation{IPv4: r.IPv4, IPv6: r.IPv6}
++}
++
++// active reports whether the record still withholds its prefixes at now. A
++// quarantine of 0 disables quarantine, so no record is ever active.
++func (r QuarantineRecord) active(now time.Time, quarantine time.Duration) bool {
++	return quarantine > 0 && now.Before(r.ReleasedAt.Add(quarantine))
++}
++
++// ledger is the decoded ledger ConfigMap.
++type ledger struct {
++	// allocs maps tenant name to its live allocation.
++	allocs map[string]Allocation
++	// records maps a quarantine record's ConfigMap key to the record.
++	records map[string]QuarantineRecord
++}
++
+ // decodeLedger reads every tenant entry from the ledger ConfigMap. Keys are
+-// tenant names; values are JSON-encoded Allocations.
++// tenant names; values are JSON-encoded Allocations. Quarantine records are
++// not tenant entries and are left out.
+ func decodeLedger(cm *corev1.ConfigMap) (map[string]Allocation, error) {
+-	entries := make(map[string]Allocation, len(cm.Data))
++	l, err := decodeLedgerAll(cm)
++	if err != nil {
++		return nil, err
++	}
++
++	return l.allocs, nil
++}
++
++// decodeLedgerAll reads tenant entries and quarantine records.
++func decodeLedgerAll(cm *corev1.ConfigMap) (ledger, error) {
++	l := ledger{
++		allocs:  make(map[string]Allocation, len(cm.Data)),
++		records: map[string]QuarantineRecord{},
++	}
++
++	for key, raw := range cm.Data {
++		if strings.HasPrefix(key, quarantineKeyPrefix) {
++			r, err := decodeRecord(key, raw)
++			if err != nil {
++				return ledger{}, err
++			}
++
++			l.records[key] = r
++
++			continue
++		}
+ 
+-	for tenant, raw := range cm.Data {
+ 		var a Allocation
+ 		if err := json.Unmarshal([]byte(raw), &a); err != nil {
+-			return nil, fmt.Errorf("%w: entry %q: %w", ErrLedgerCorrupt, tenant, err)
++			return ledger{}, fmt.Errorf("%w: entry %q: %w", ErrLedgerCorrupt, key, err)
+ 		}
+ 
+ 		if !a.IPv4.IsValid() || !a.IPv6.IsValid() {
+-			return nil, fmt.Errorf("%w: entry %q lacks a prefix", ErrLedgerCorrupt, tenant)
++			return ledger{}, fmt.Errorf("%w: entry %q lacks a prefix", ErrLedgerCorrupt, key)
+ 		}
+ 
+-		entries[tenant] = a
++		l.allocs[key] = a
+ 	}
+ 
+-	return entries, nil
++	return l, nil
++}
++
++// checkReleaseTimes refuses a ledger holding a quarantine record released
++// more than MaxReleasedAtSkew after now.
++func checkReleaseTimes(l ledger, now time.Time) error {
++	limit := now.Add(MaxReleasedAtSkew)
++
++	for key, r := range l.records {
++		if r.ReleasedAt.After(limit) {
++			return fmt.Errorf("%w: quarantine record %q has releasedAt %s, more than %s after now (%s)",
++				ErrLedgerCorrupt, key, r.ReleasedAt.UTC().Format(time.RFC3339), MaxReleasedAtSkew,
++				now.UTC().Format(time.RFC3339))
++		}
++	}
++
++	return nil
++}
++
++// decodeRecord decodes the quarantine record stored under key and checks
++// that it names the tenant its key names and holds both prefixes.
++func decodeRecord(key, raw string) (QuarantineRecord, error) {
++	var r QuarantineRecord
++	if err := json.Unmarshal([]byte(raw), &r); err != nil {
++		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q: %w", ErrLedgerCorrupt, key, err)
++	}
++
++	tenant, _, ok := strings.Cut(strings.TrimPrefix(key, quarantineKeyPrefix), ".")
++	switch {
++	case !ok || tenant == "" || tenant != r.Tenant:
++		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q names tenant %q", ErrLedgerCorrupt, key, r.Tenant)
++	case !r.IPv4.IsValid() || !r.IPv6.IsValid():
++		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q lacks a prefix", ErrLedgerCorrupt, key)
++	case r.ReleasedAt.IsZero():
++		return QuarantineRecord{}, fmt.Errorf("%w: quarantine record %q lacks releasedAt", ErrLedgerCorrupt, key)
++	}
++
++	return r, nil
++}
++
++func encodeRecord(r QuarantineRecord) (string, error) {
++	b, err := json.Marshal(r)
++	if err != nil {
++		return "", fmt.Errorf("encode quarantine record: %w", err)
++	}
++
++	return string(b), nil
++}
++
++// nextQuarantineKey returns the first quarantine.<tenant>.<n> key not in
++// data. A tenant name may be reused, so one name can hold several records.
++func nextQuarantineKey(tenant string, data map[string]string) string {
++	for n := 0; ; n++ {
++		key := quarantineKeyPrefix + tenant + "." + strconv.Itoa(n)
++		if _, taken := data[key]; !taken {
++			return key
++		}
++	}
++}
++
++// pruneExpired deletes from data every record that no longer withholds its
++// prefixes at now.
++func pruneExpired(data map[string]string, records map[string]QuarantineRecord, now time.Time, quarantine time.Duration) {
++	for key, r := range records {
++		if !r.active(now, quarantine) {
++			delete(data, key)
++		}
++	}
+ }
+ 
+ func encodeAllocation(a Allocation) (string, error) {
+diff --git a/controlplane/internal/ipam/pool.go b/controlplane/internal/ipam/pool.go
+index cb5e9510..d66b3434 100644
+--- a/controlplane/internal/ipam/pool.go
++++ b/controlplane/internal/ipam/pool.go
+@@ -96,7 +96,7 @@ func (f Family) overlapping(p netip.Prefix) (lo, hi int, ok bool) {
+ 	}
+ 
+ 	start := uint128FromAddr(p.Addr()).sub(uint128FromAddr(f.Prefix.Addr())).shr(f.shift())
+-	lo = int(start.lo)
++	lo = int(start.lo) //nolint:gosec // G115: p lies inside f.Prefix, so start < f.Slots(), an int.
+ 
+ 	if p.Bits() >= f.SlotBits {
+ 		return lo, lo + 1, true
+diff --git a/controlplane/internal/ipam/release.go b/controlplane/internal/ipam/release.go
+new file mode 100644
+index 00000000..d13eeabd
+--- /dev/null
++++ b/controlplane/internal/ipam/release.go
+@@ -0,0 +1,191 @@
++package ipam
++
++import (
++	"context"
++	"fmt"
++	"maps"
++	"slices"
++	"strings"
++
++	corev1 "k8s.io/api/core/v1"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	"k8s.io/client-go/util/retry"
++)
++
++// Release moves the tenant's current allocation (IPv4 and IPv6 together)
++// into a quarantine record {prefixes, releasedAt} in the ledger ConfigMap,
++// in one conditional (resourceVersion) write: the allocation is removed and
++// the record added together, so neither family is ever released alone.
++// Records that expired are pruned in the same write.
++//
++// It is idempotent. With no allocation for the tenant (never allocated, or
++// already released) it returns nil without writing. A conflicting write is
++// retried with a fresh read, like Allocate, and that re-check is the guard
++// that keeps racing releasers (two reconcilers, or a leader change) to one
++// record: the loser sees the allocation gone and does nothing.
++func (a *Allocator) Release(ctx context.Context, tenant string) error {
++	// seen survives conflict retries; only the guard-disabled test hook
++	// reads it.
++	var seen Allocation
++
++	err := retry.OnError(a.backoff, isRetryable, func() error {
++		return a.tryRelease(ctx, tenant, &seen)
++	})
++	if err != nil {
++		return fmt.Errorf("release prefixes of tenant %q: %w", tenant, err)
++	}
++
++	return nil
++}
++
++func (a *Allocator) tryRelease(ctx context.Context, tenant string, seen *Allocation) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++
++	cm, found, err := a.getLedger(ctx)
++	if err != nil || !found {
++		return err
++	}
++
++	l, err := a.decode(cm)
++	if err != nil {
++		return err
++	}
++
++	alloc, ok := l.allocs[tenant]
++
++	switch {
++	case ok:
++		*seen = alloc
++	case a.isReleaseGuardDisabled && !seen.IsZero():
++		// LC-7 negative control: trust the read from before the conflict.
++		alloc = *seen
++	default:
++		return nil
++	}
++
++	now := a.now()
++
++	value, err := encodeRecord(QuarantineRecord{
++		Tenant:     tenant,
++		IPv4:       alloc.IPv4,
++		IPv6:       alloc.IPv6,
++		ReleasedAt: now.UTC(),
++	})
++	if err != nil {
++		return err
++	}
++
++	// Never mutate the object returned by the reader; work on a copy.
++	cm = cm.DeepCopy()
++	cm.Data = maps.Clone(cm.Data)
++
++	if cm.Data == nil {
++		cm.Data = map[string]string{}
++	}
++
++	pruneExpired(cm.Data, l.records, now, a.quarantine)
++	delete(cm.Data, tenant)
++	cm.Data[nextQuarantineKey(tenant, cm.Data)] = value
++
++	// Update sends cm.ResourceVersion; a concurrent writer causes 409.
++	if err := a.writer.Update(ctx, cm); err != nil {
++		return fmt.Errorf("write ledger %s: %w", a.key, err)
++	}
++
++	return nil
++}
++
++// Allocated reports whether the tenant still holds an allocation in the
++// ledger. A missing ledger holds none; callers for which a missing ledger
++// means lost state (the purge, while a Tenant still lists prefixes) check
++// LedgerExists.
++func (a *Allocator) Allocated(ctx context.Context, tenant string) (bool, error) {
++	l, err := a.readLedger(ctx)
++	if err != nil {
++		return false, err
++	}
++
++	_, ok := l.allocs[tenant]
++
++	return ok, nil
++}
++
++// LedgerExists reports whether the ledger ConfigMap exists. A ledger that
++// vanished takes every allocation and quarantine record with it, so the
++// purge treats its absence as an error while the Tenant still lists
++// prefixes (threat model L7) rather than as "nothing allocated".
++func (a *Allocator) LedgerExists(ctx context.Context) (bool, error) {
++	_, found, err := a.getLedger(ctx)
++
++	return found, err
++}
++
++// Quarantined returns every quarantine record in the ledger, expired ones
++// not yet pruned included, ordered by tenant and then release time. Tests
++// and the e2e harness use it as evidence.
++func (a *Allocator) Quarantined(ctx context.Context) ([]QuarantineRecord, error) {
++	l, err := a.readLedger(ctx)
++	if err != nil {
++		return nil, err
++	}
++
++	out := slices.Collect(maps.Values(l.records))
++	slices.SortFunc(out, func(x, y QuarantineRecord) int {
++		if c := strings.Compare(x.Tenant, y.Tenant); c != 0 {
++			return c
++		}
++
++		return x.ReleasedAt.Compare(y.ReleasedAt)
++	})
++
++	return out, nil
++}
++
++// getLedger reads the ledger ConfigMap; found is false when it does not
++// exist.
++func (a *Allocator) getLedger(ctx context.Context) (cm *corev1.ConfigMap, found bool, err error) {
++	cm = &corev1.ConfigMap{}
++
++	err = a.reader.Get(ctx, a.key, cm)
++	switch {
++	case apierrors.IsNotFound(err):
++		return nil, false, nil
++	case err != nil:
++		return nil, false, fmt.Errorf("read ledger %s: %w", a.key, err)
++	}
++
++	return cm, true, nil
++}
++
++// readLedger reads and decodes the ledger; a missing ledger is empty.
++func (a *Allocator) readLedger(ctx context.Context) (ledger, error) {
++	cm, found, err := a.getLedger(ctx)
++	if err != nil {
++		return ledger{}, err
++	}
++
++	if !found {
++		return ledger{allocs: map[string]Allocation{}, records: map[string]QuarantineRecord{}}, nil
++	}
++
++	return a.decode(cm)
++}
++
++// decode decodes the ledger and refuses quarantine records released
++// implausibly far in the future by this allocator's clock (threat model
++// L7): such a record would withhold its prefixes indefinitely. Every read
++// the allocator acts on goes through it.
++func (a *Allocator) decode(cm *corev1.ConfigMap) (ledger, error) {
++	l, err := decodeLedgerAll(cm)
++	if err != nil {
++		return ledger{}, err
++	}
++
++	if err := checkReleaseTimes(l, a.now()); err != nil {
++		return ledger{}, err
++	}
++
++	return l, nil
++}

@@ -1,0 +1,461 @@
+{
+  "schemaVersion": 1,
+  "kind": "kbd.closure-view",
+  "generatedAt": "2026-11-30T02:06:43.227Z",
+  "authority": "derived view; the canonical disposition recorded by prometheus kbd phase close is authoritative",
+  "phaseId": "tenant-lifecycle-hardening",
+  "contractVersion": "1",
+  "contractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a",
+  "evidenceDigest": "e217aca867e53b2a1b93a663f1075cfb501c44fd7ef22a5d489c08f4a3fb48af",
+  "disposition": "REFUSED_BLOCKED",
+  "reason": "budget-exceeded(exceeded:timeMinutes(966>900,estimate)) ceilings={\"timeMinutes\":900,\"toolCalls\":2500,\"repairAttempts\":3,\"noProgressLimit\":3} source=self-reported by the lead. Through the first boundary (2026-11-14): 455 min and 1450 tool calls, as previously reported. Added since: 361 min of boundary re-runs measured from packet timelines and e2e start/finish times (20261114T232149Z 40, 20261114T235817Z 17, 20261115T001613Z 33, 20261115T005252Z 77, 20261115T161927Z 77, 20261130T001014Z 117 including the root re-run and isolation runs), plus an estimated 150 min of lead and subagent work on the final review, six fix commits, four confirmation rounds and reflection; and an estimated 450 tool calls. repairAttempts = highest number of boundary repair cycles for any scenario after a FAIL or INCONCLUSIVE (SEC-9 1, LC-1/LC-4 1, SEC-6 1). noProgress = repair cycles without progress (none).",
+  "states": {
+    "implementationComplete": false,
+    "behaviorAccepted": false,
+    "releaseEligible": false,
+    "releaseAuthorized": false
+  },
+  "method": {
+    "name": "VLBV",
+    "source": null,
+    "deviation": null
+  },
+  "executedBy": null,
+  "candidate": {
+    "status": "not-recorded",
+    "recorded": null,
+    "current": null,
+    "reason": "boundary-results.json records no candidate"
+  },
+  "venue": null,
+  "preAuthorizationArtifacts": {
+    "status": "no-globs",
+    "authorizedAt": null,
+    "globs": [],
+    "scanned": 0,
+    "artifacts": []
+  },
+  "scenarios": [
+    {
+      "id": "LC-1",
+      "name": "Delete quiesces and holds data",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-2",
+      "name": "Purge after grace releases everything",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-3",
+      "name": "Released prefixes are quarantined",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-4",
+      "name": "Suspend denies, resume restores",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-5",
+      "name": "Per-tenant upgrade rolls forward",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-6",
+      "name": "Purge with Postgres unreachable never half-releases",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-7",
+      "name": "Leader loss mid-purge releases exactly once",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-8",
+      "name": "Malformed ledger key never half-releases (L7)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "LC-9",
+      "name": "Grace clock cannot be shortened (L5)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-9",
+      "name": "Operator namespace deletion is confined",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-10",
+      "name": "Nulled database stamp does not wedge purge (L3)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-11",
+      "name": "Cross-database grant does not block role drop (L4)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-12",
+      "name": "Non-allowlisted image override refused (L14)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-13",
+      "name": "Purge holds without the namespace-delete guard (L2, R-04)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-14",
+      "name": "Forged foreign stamp on own database does not wedge purge (R-01)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "SEC-15",
+      "name": "Peer-tenant database settings cannot block role drop (R-02, RR-01)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    },
+    {
+      "id": "DB-1",
+      "name": "ServiceMonitor keeps tenant targets (W-12)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "kustomize",
+        "Prometheus Operator ServiceMonitor schema"
+      ]
+    },
+    {
+      "id": "DB-2",
+      "name": "Gateway API discovered after start (D-02)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "envtest kube-apiserver 1.35",
+        "Gateway API CRDs v1"
+      ]
+    },
+    {
+      "id": "DB-3",
+      "name": "CI workflow runs the module checks (D-03)",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "actionlint"
+      ]
+    },
+    {
+      "id": "REG-1",
+      "name": "Previous scenarios still pass",
+      "actor": null,
+      "usefulOutcome": null,
+      "mandatory": true,
+      "verdict": "PASS",
+      "currentCandidateVerdict": "PASS",
+      "evidenceRefs": null,
+      "limitations": [],
+      "substitutedBoundaries": [],
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ]
+    }
+  ]
+}

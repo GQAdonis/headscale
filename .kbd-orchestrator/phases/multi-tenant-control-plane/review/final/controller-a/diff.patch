@@ -1,0 +1,1566 @@
+diff --git a/controlplane/internal/controller/adminkey.go b/controlplane/internal/controller/adminkey.go
+new file mode 100644
+index 00000000..bc260bcb
+--- /dev/null
++++ b/controlplane/internal/controller/adminkey.go
+@@ -0,0 +1,496 @@
++package controller
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"maps"
++	"regexp"
++	"slices"
++	"strings"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/equality"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/labels"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/headscaleapi"
++	"github.com/juanfont/headscale/controlplane/internal/podexec"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// AdminKeySecretName is the Secret in tenant-<name> holding the instance's
++// admin API key under AdminKeySecretKey. Changes 5 (/verify fan-out) and 6
++// (e2e harness) read the key from here.
++//
++//nolint:gosec // G101: a Secret name and key, not credentials.
++const (
++	AdminKeySecretName = "headscale-admin"
++	AdminKeySecretKey  = "api-key"
++
++	// AnnotationAdminKeyID is the identifier (display prefix, not secret)
++	// of the stored admin key.
++	AnnotationAdminKeyID = "tenancy.know-me.tools/admin-key-id"
++	// AnnotationAdminKeyPendingExpire lists, comma-separated, identifiers
++	// of replaced admin keys not yet expired on the instance. Expiry is
++	// retried on every reconcile until it succeeds (security review 6.4,
++	// M3).
++	AnnotationAdminKeyPendingExpire = "tenancy.know-me.tools/admin-key-pending-expire"
++)
++
++// DefaultExecTimeout bounds `headscale apikeys create` (security review
++// 6.4, N1): a hung exec stream cannot pin a reconcile worker.
++const DefaultExecTimeout = 30 * time.Second
++
++// errAPIKeyOutput means `headscale apikeys create` printed something that is
++// not an API key. It never carries the output.
++var errAPIKeyOutput = errors.New("output of `headscale apikeys create` is not an API key")
++
++// apiKeyPattern accepts headscale's key formats: hskey-api-<identifier>-
++// <secret> (0.28+) and the legacy <prefix>.<secret>.
++var apiKeyPattern = regexp.MustCompile(`^(hskey-api-[A-Za-z0-9]{6,32}-[A-Za-z0-9_-]{16,128}|[A-Za-z0-9_-]{7}\.[A-Za-z0-9_-]{16,128})$`)
++
++// apiKeyIDPattern captures the identifier of a current-format key.
++var apiKeyIDPattern = regexp.MustCompile(`^hskey-api-([A-Za-z0-9]{6,32})-`)
++
++// legacyAPIKeyPrefixLen is the prefix length of legacy <prefix>.<secret>
++// keys.
++const legacyAPIKeyPrefixLen = 7
++
++// apiKeyID returns the identifier headscale looks a key up by: the
++// <identifier> of hskey-api-<identifier>-<secret>, or the 7-character
++// prefix of a legacy key; "" for anything else. It is not secret.
++func apiKeyID(key string) string {
++	if m := apiKeyIDPattern.FindStringSubmatch(key); m != nil {
++		return m[1]
++	}
++
++	if prefix, _, found := strings.Cut(key, "."); found && len(prefix) == legacyAPIKeyPrefixLen {
++		return prefix
++	}
++
++	return ""
++}
++
++// apiKeyCommand is run in the tenant pod. --output json makes the CLI print
++// the key as one JSON string; the CLI reaches the server through its unix
++// socket, which needs no credential (local trust).
++func (r *TenantReconciler) apiKeyCommand() []string {
++	expiration := r.Instance.APIKeyExpiration
++	if expiration == "" {
++		expiration = DefaultAPIKeyExpiration
++	}
++
++	return []string{workload.HeadscaleBinary, "apikeys", "create", "--expiration", expiration, "--output", "json"}
++}
++
++// parseAPIKey extracts the key from the CLI's stdout. It looks at the last
++// non-empty line (anything the CLI logs goes before it) and accepts a JSON
++// string or a bare key. Errors report sizes, never content.
++func parseAPIKey(stdout []byte) (string, error) {
++	lines := bytes.Split(bytes.TrimSpace(stdout), []byte("\n"))
++	last := bytes.TrimSpace(lines[len(lines)-1])
++
++	key := string(last)
++
++	if bytes.HasPrefix(last, []byte(`"`)) {
++		if err := json.Unmarshal(last, &key); err != nil {
++			return "", fmt.Errorf("%w (%d bytes, last line is not a JSON string)", errAPIKeyOutput, len(stdout))
++		}
++	}
++
++	if !apiKeyPattern.MatchString(key) {
++		return "", fmt.Errorf("%w (%d bytes)", errAPIKeyOutput, len(stdout))
++	}
++
++	return key, nil
++}
++
++// ensureAdminKey makes sure Secret headscale-admin holds a key the instance
++// accepts (decision 1a):
++//
++//   - Secret present and GET /api/v1/health answers 200: nothing changes.
++//   - The instance answers 401: a new key is minted only if the
++//     unauthenticated /health answers 200. headscale answers 401 to every
++//     authenticated call while its database is down, so without this check
++//     a database outage would mint a fresh 90-day key on every reconcile
++//     (security review 6.4, M3).
++//   - Secret absent or empty: a new key is minted by exec'ing
++//     `headscale apikeys create` in the tenant's ready pod, written to the
++//     Secret, then verified.
++//   - Any other API failure is transient; the stored key is kept.
++//
++// A replaced key is expired on the instance once the new one verifies. Its
++// identifier stays in annotation admin-key-pending-expire until expiry
++// succeeds; until then AdminKeyReady is False (AdminKeyExpirePending) and
++// expiry is retried.
++//
++// The key is never logged, put in status, an event or an error.
++func (r *TenantReconciler) ensureAdminKey(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	namespace := r.identifiers(tenant.Name).Namespace
++
++	existing, stored, res := r.readSecretValue(ctx, namespace, AdminKeySecretName, AdminKeySecretKey)
++	if !res.ok {
++		return res
++	}
++
++	pending := pendingKeyIDs(existing)
++
++	if stored != "" {
++		err := r.verifyAdminKey(ctx, namespace, stored)
++		switch {
++		case err == nil:
++			tenant.Status.AdminKeySecret = AdminKeySecretName
++
++			return r.expireReplacedKeys(ctx, namespace, stored, pending, adminKeyVerifiedMessage(namespace))
++		case !errors.Is(err, headscaleapi.ErrUnauthorized):
++			return instanceUnreachable(err)
++		}
++
++		if err := r.instanceReady(ctx, namespace); err != nil {
++			return stageResult{
++				reason: tenancyv1alpha1.ReasonInstanceUnreachable,
++				message: "the instance rejected the stored admin API key (401) while its /health reports it is not ready; " +
++					"no replacement is minted until it is: " + err.Error(),
++				err: fmt.Errorf("instance not ready after 401: %w", err),
++			}
++		}
++
++		logf.FromContext(ctx).Info("stored admin API key was rejected (401); minting a replacement",
++			"namespace", namespace, "secret", AdminKeySecretName)
++
++		if old := apiKeyID(stored); old != "" && !slices.Contains(pending, old) {
++			pending = append(pending, old)
++		}
++	}
++
++	key, res := r.mintAdminKey(ctx, tenant.Name, namespace)
++	if !res.ok {
++		return res
++	}
++
++	annotations := map[string]string{AnnotationAdminKeyID: apiKeyID(key)}
++	if len(pending) > 0 {
++		annotations[AnnotationAdminKeyPendingExpire] = strings.Join(pending, ",")
++	}
++
++	desired := keySecret(namespace, tenant, AdminKeySecretName, map[string][]byte{AdminKeySecretKey: []byte(key)}, annotations)
++	if res := r.writeKeySecret(ctx, existing, desired); !res.ok {
++		return res
++	}
++
++	tenant.Status.AdminKeySecret = AdminKeySecretName
++
++	if err := r.verifyAdminKey(ctx, namespace, key); err != nil {
++		if errors.Is(err, headscaleapi.ErrUnauthorized) {
++			return stageResult{
++				reason:  tenancyv1alpha1.ReasonAdminKeyBootstrapFailed,
++				message: "a freshly minted admin API key was rejected (401) by the instance",
++				err:     fmt.Errorf("verify minted admin key: %w", err),
++			}
++		}
++
++		return instanceUnreachable(err)
++	}
++
++	// The mint is logged by mintAdminKey; the condition describes the
++	// resulting state so the next reconcile does not rewrite it.
++	return r.expireReplacedKeys(ctx, namespace, key, pending, adminKeyVerifiedMessage(namespace))
++}
++
++// adminKeyVerifiedMessage is the AdminKeyReady message for a verified key.
++func adminKeyVerifiedMessage(namespace string) string {
++	return fmt.Sprintf("admin API key in Secret %s/%s verified", namespace, AdminKeySecretName)
++}
++
++// pendingKeyIDs reads annotation admin-key-pending-expire.
++func pendingKeyIDs(secret *corev1.Secret) []string {
++	if secret == nil {
++		return nil
++	}
++
++	var ids []string
++
++	for id := range strings.SplitSeq(secret.Annotations[AnnotationAdminKeyPendingExpire], ",") {
++		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
++			ids = append(ids, id)
++		}
++	}
++
++	return ids
++}
++
++// expireReplacedKeys expires every pending key identifier except the
++// current key's, with the current key, then records what is still pending.
++// A key the instance no longer knows counts as expired.
++func (r *TenantReconciler) expireReplacedKeys(ctx context.Context, namespace, currentKey string, pending []string, okMessage string) stageResult {
++	if len(pending) == 0 {
++		return succeeded(okMessage)
++	}
++
++	api, err := r.apiClient(namespace, currentKey)
++	if err != nil {
++		return instanceUnreachable(err)
++	}
++
++	current := apiKeyID(currentKey)
++
++	var (
++		remaining []string
++		errs      []error
++	)
++
++	for _, id := range pending {
++		if id == current {
++			continue
++		}
++
++		err := api.ExpireAPIKey(ctx, id)
++		switch {
++		case err == nil:
++			logf.FromContext(ctx).Info("expired replaced admin API key", "namespace", namespace, "keyID", id)
++		case errors.Is(err, headscaleapi.ErrNotFound):
++			logf.FromContext(ctx).Info("replaced admin API key is already gone", "namespace", namespace, "keyID", id)
++		default:
++			remaining = append(remaining, id)
++			errs = append(errs, err)
++		}
++	}
++
++	if res := r.recordPendingKeyIDs(ctx, namespace, remaining); !res.ok {
++		return res
++	}
++
++	if len(remaining) > 0 {
++		err := errors.Join(errs...)
++
++		return stageResult{
++			reason: tenancyv1alpha1.ReasonAdminKeyExpirePending,
++			message: fmt.Sprintf("could not expire %d replaced admin API key(s) (%s); retrying: %v",
++				len(remaining), strings.Join(remaining, ","), err),
++			err: fmt.Errorf("expire replaced admin keys: %w", err),
++		}
++	}
++
++	return succeeded(okMessage + "; replaced keys expired")
++}
++
++// recordPendingKeyIDs rewrites (or removes) annotation
++// admin-key-pending-expire on Secret headscale-admin.
++func (r *TenantReconciler) recordPendingKeyIDs(ctx context.Context, namespace string, ids []string) stageResult {
++	secret, _, res := r.readSecretValue(ctx, namespace, AdminKeySecretName, AdminKeySecretKey)
++	if !res.ok || secret == nil {
++		return res
++	}
++
++	want := strings.Join(ids, ",")
++	if secret.Annotations[AnnotationAdminKeyPendingExpire] == want {
++		return succeeded("")
++	}
++
++	updated := secret.DeepCopy()
++	updated.Annotations = maps.Clone(secret.Annotations)
++
++	if updated.Annotations == nil {
++		updated.Annotations = map[string]string{}
++	}
++
++	if want == "" {
++		delete(updated.Annotations, AnnotationAdminKeyPendingExpire)
++	} else {
++		updated.Annotations[AnnotationAdminKeyPendingExpire] = want
++	}
++
++	if err := r.Update(ctx, updated); err != nil {
++		return apiError(fmt.Sprintf("record pending key expiry on Secret %s/%s", namespace, AdminKeySecretName), err)
++	}
++
++	return succeeded("")
++}
++
++// instanceReady calls the instance's unauthenticated /health.
++func (r *TenantReconciler) instanceReady(ctx context.Context, namespace string) error {
++	api, err := r.apiClient(namespace, "")
++	if err != nil {
++		return err
++	}
++
++	return api.Ready(ctx)
++}
++
++func (r *TenantReconciler) verifyAdminKey(ctx context.Context, namespace, key string) error {
++	api, err := r.apiClient(namespace, key)
++	if err != nil {
++		return err
++	}
++
++	return api.Health(ctx)
++}
++
++func instanceUnreachable(err error) stageResult {
++	return stageResult{
++		reason:  tenancyv1alpha1.ReasonInstanceUnreachable,
++		message: err.Error(),
++		err:     err,
++	}
++}
++
++// mintAdminKey execs `headscale apikeys create` in the tenant's ready pod.
++func (r *TenantReconciler) mintAdminKey(ctx context.Context, tenant, namespace string) (string, stageResult) {
++	if r.Executor == nil {
++		return "", configInvalid(errors.New("the operator has no pod executor configured"))
++	}
++
++	pod, res := r.readyPod(ctx, tenant, namespace)
++	if !res.ok {
++		return "", res
++	}
++
++	timeout := r.ExecTimeout
++	if timeout <= 0 {
++		timeout = DefaultExecTimeout
++	}
++
++	execCtx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++
++	out, err := r.Executor.Exec(execCtx, podexec.Request{
++		Namespace: namespace,
++		Pod:       pod,
++		Container: workload.ContainerName,
++		Command:   r.apiKeyCommand(),
++	})
++	if err != nil {
++		return "", stageResult{
++			reason:  tenancyv1alpha1.ReasonAdminKeyBootstrapFailed,
++			message: fmt.Sprintf("exec `headscale apikeys create` in %s/%s: %v", namespace, pod, err),
++			err:     fmt.Errorf("exec apikeys create: %w", err),
++		}
++	}
++
++	key, err := parseAPIKey(out.Stdout)
++	if err != nil {
++		// A different CLI output format means a different image; retrying
++		// soon cannot help.
++		return "", stageResult{
++			reason:       tenancyv1alpha1.ReasonAdminKeyBootstrapFailed,
++			message:      fmt.Sprintf("exec in %s/%s: %v", namespace, pod, err),
++			requeueAfter: permanentFailureRequeue,
++		}
++	}
++
++	logf.FromContext(ctx).Info("minted admin API key by exec", "namespace", namespace, "pod", pod)
++
++	return key, succeeded("")
++}
++
++// readyPod returns the name of the tenant's Ready, running headscale pod,
++// selected by the tenant's labels in its own namespace only.
++func (r *TenantReconciler) readyPod(ctx context.Context, tenant, namespace string) (string, stageResult) {
++	pods := &corev1.PodList{}
++
++	err := r.APIReader.List(ctx, pods, client.InNamespace(namespace),
++		client.MatchingLabelsSelector{Selector: labels.SelectorFromSet(workload.SelectorLabels(tenant))})
++	if err != nil {
++		return "", apiError("list headscale pods in "+namespace, err)
++	}
++
++	for i := range pods.Items {
++		if podReady(&pods.Items[i]) {
++			return pods.Items[i].Name, succeeded("")
++		}
++	}
++
++	return "", stageResult{
++		reason:       tenancyv1alpha1.ReasonInstanceProgressing,
++		message:      fmt.Sprintf("no Ready headscale pod in %s yet", namespace),
++		requeueAfter: instanceProgressRequeue,
++	}
++}
++
++func podReady(p *corev1.Pod) bool {
++	if !p.DeletionTimestamp.IsZero() || p.Status.Phase != corev1.PodRunning {
++		return false
++	}
++
++	for _, c := range p.Status.Conditions {
++		if c.Type == corev1.PodReady {
++			return c.Status == corev1.ConditionTrue
++		}
++	}
++
++	return false
++}
++
++// readSecretValue returns the Secret (nil if absent) and the value under
++// key ("" if absent).
++func (r *TenantReconciler) readSecretValue(ctx context.Context, namespace, name, key string) (*corev1.Secret, string, stageResult) {
++	secret := &corev1.Secret{}
++
++	err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, secret)
++	switch {
++	case apierrors.IsNotFound(err):
++		return nil, "", succeeded("")
++	case err != nil:
++		return nil, "", apiError(fmt.Sprintf("get Secret %s/%s", namespace, name), err)
++	}
++
++	return secret, string(secret.Data[key]), succeeded("")
++}
++
++// keySecret renders a Secret holding a key. annotations carry non-secret
++// metadata only; the Tenant UID annotation is always added (N7).
++func keySecret(namespace string, tenant *tenancyv1alpha1.Tenant, name string, data map[string][]byte, annotations map[string]string) *corev1.Secret {
++	return &corev1.Secret{
++		ObjectMeta: metav1.ObjectMeta{
++			Name:        name,
++			Namespace:   namespace,
++			Labels:      tenantLabels(tenant.Name),
++			Annotations: merged(annotations, tenantUIDAnnotation(tenant)),
++		},
++		Type: corev1.SecretTypeOpaque,
++		Data: data,
++	}
++}
++
++// writeKeySecret creates desired or replaces the existing Secret's data,
++// merging labels and annotations. Values are never logged.
++func (r *TenantReconciler) writeKeySecret(ctx context.Context, existing, desired *corev1.Secret) stageResult {
++	ref := desired.Namespace + "/" + desired.Name
++
++	if existing == nil {
++		if err := r.Create(ctx, desired); err != nil {
++			return apiError("create Secret "+ref, err)
++		}
++
++		logf.FromContext(ctx).Info("created tenant key Secret", "namespace", desired.Namespace, "secret", desired.Name)
++
++		return succeeded("")
++	}
++
++	if equality.Semantic.DeepEqual(existing.Data, desired.Data) &&
++		containsAll(existing.Labels, desired.Labels) && containsAll(existing.Annotations, desired.Annotations) {
++		return succeeded("")
++	}
++
++	updated := existing.DeepCopy()
++	updated.Data = maps.Clone(desired.Data)
++	updated.StringData = nil
++	updated.Labels = merged(existing.Labels, desired.Labels)
++	updated.Annotations = merged(existing.Annotations, desired.Annotations)
++
++	if err := r.Update(ctx, updated); err != nil {
++		return apiError("update Secret "+ref, err)
++	}
++
++	logf.FromContext(ctx).Info("replaced tenant key Secret", "namespace", desired.Namespace, "secret", desired.Name)
++
++	return succeeded("")
++}
+diff --git a/controlplane/internal/controller/instance.go b/controlplane/internal/controller/instance.go
+new file mode 100644
+index 00000000..1c012b88
+--- /dev/null
++++ b/controlplane/internal/controller/instance.go
+@@ -0,0 +1,410 @@
++package controller
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"maps"
++	"net/netip"
++	"time"
++
++	appsv1 "k8s.io/api/apps/v1"
++	corev1 "k8s.io/api/core/v1"
++	networkingv1 "k8s.io/api/networking/v1"
++	"k8s.io/apimachinery/pkg/api/equality"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	"k8s.io/apimachinery/pkg/api/resource"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/headscaleapi"
++	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
++	"github.com/juanfont/headscale/controlplane/internal/naming"
++	"github.com/juanfont/headscale/controlplane/internal/podexec"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// Default instance settings; cmd/operator exposes each as a flag.
++//
++// There is deliberately no default headscale image (operator decision
++// 2026-11-11): gen/client/v1 targets the HTTP /api/v1 that is unreleased
++// (CHANGELOG 0.30.0), and every published image up to 0.29.x serves the
++// older gRPC-gateway REST API instead. --headscale-image is required and
++// must be pinned by digest; the e2e harness builds the image from this tree.
++const (
++	// DefaultAPIKeyExpiration is passed to `headscale apikeys create
++	// --expiration` (headscale's own default).
++	DefaultAPIKeyExpiration = "90d"
++	// DefaultPreAuthKeyExpiration is the lifetime of the tenant's pre-auth
++	// key.
++	DefaultPreAuthKeyExpiration = 24 * time.Hour
++
++	// instanceProgressRequeue polls a Deployment that is rolling out, in
++	// addition to the Deployment watch.
++	instanceProgressRequeue = 10 * time.Second
++)
++
++// PodExecutor runs a command in a pod. podexec.Executor implements it;
++// tests substitute a fake.
++type PodExecutor interface {
++	Exec(ctx context.Context, req podexec.Request) (podexec.Result, error)
++}
++
++// InstanceConfig holds the operator-wide settings of tenant instances.
++type InstanceConfig struct {
++	// BaseDomain is --base-domain; empty means naming.BaseDomain.
++	BaseDomain string
++	// Image is the headscale image, pinned by digest.
++	Image string
++	// Network names the peers in the tenant allow NetworkPolicies.
++	Network workload.NetworkConfig
++	// DERP is the shared DERP region (seam for shared-derp-verify-fanout);
++	// a zero RegionID means hsconfig.DefaultDERPRegion(BaseDomain).
++	DERP hsconfig.DERPRegion
++	// Nameservers are dns.nameservers.global; empty means the renderer's
++	// defaults.
++	Nameservers []string
++	// LogLevel is headscale's log.level; empty means info.
++	LogLevel string
++	// StorageSize and StorageClassName shape the PVC.
++	StorageSize      resource.Quantity
++	StorageClassName string
++	// APIKeyExpiration is the `--expiration` of minted admin keys, in
++	// headscale's duration syntax (e.g. 90d).
++	APIKeyExpiration string
++	// PreAuthKeyExpiration is the lifetime of minted pre-auth keys.
++	PreAuthKeyExpiration time.Duration
++}
++
++func (r *TenantReconciler) baseDomain() string {
++	if r.Instance.BaseDomain == "" {
++		return naming.BaseDomain
++	}
++
++	return r.Instance.BaseDomain
++}
++
++func (r *TenantReconciler) identifiers(tenant string) naming.Identifiers {
++	return naming.DeriveFor(tenant, r.baseDomain())
++}
++
++func (r *TenantReconciler) derpRegion() hsconfig.DERPRegion {
++	if r.Instance.DERP.RegionID == 0 {
++		return hsconfig.DefaultDERPRegion(r.baseDomain())
++	}
++
++	return r.Instance.DERP
++}
++
++func (r *TenantReconciler) now() time.Time {
++	if r.Clock != nil {
++		return r.Clock()
++	}
++
++	return time.Now()
++}
++
++// instanceURL is the in-cluster address of a tenant's /api/v1.
++func (r *TenantReconciler) instanceURL(namespace string) string {
++	if r.InstanceURL != nil {
++		return r.InstanceURL(namespace)
++	}
++
++	return fmt.Sprintf("http://%s.%s.svc:%d", workload.ServiceName, namespace, hsconfig.HTTPPort)
++}
++
++// apiClient returns a client for a tenant instance. headscaleapi.New caps
++// response bodies and refuses redirects whatever HTTP client is used
++// (security review 6.4, N1).
++func (r *TenantReconciler) apiClient(namespace, apiKey string) (*headscaleapi.Client, error) {
++	return headscaleapi.New(r.instanceURL(namespace), apiKey, r.HTTPClient)
++}
++
++func configInvalid(err error) stageResult {
++	return stageResult{
++		reason:       tenancyv1alpha1.ReasonConfigInvalid,
++		message:      err.Error(),
++		requeueAfter: permanentFailureRequeue,
++	}
++}
++
++// renderTenantConfig renders the tenant's headscale config from its
++// identifiers and the prefixes recorded in status by AddressesAllocated.
++func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifiers, status *tenancyv1alpha1.TenantStatus) (hsconfig.Rendered, error) {
++	v4, err := netip.ParsePrefix(status.IPv4Prefix)
++	if err != nil {
++		return hsconfig.Rendered{}, fmt.Errorf("status.ipv4Prefix %q: %w", status.IPv4Prefix, err)
++	}
++
++	v6, err := netip.ParsePrefix(status.IPv6Prefix)
++	if err != nil {
++		return hsconfig.Rendered{}, fmt.Errorf("status.ipv6Prefix %q: %w", status.IPv6Prefix, err)
++	}
++
++	rendered, err := hsconfig.Render(hsconfig.Params{
++		Tenant:             tenant,
++		ServerURL:          "https://" + ids.Hostname,
++		MagicDNSBaseDomain: ids.MagicDNSBaseDomain,
++		IPv4Prefix:         v4,
++		IPv6Prefix:         v6,
++		Nameservers:        r.Instance.Nameservers,
++		LogLevel:           r.Instance.LogLevel,
++		DERP:               r.derpRegion(),
++		DBConnectionLimit:  r.dbConnectionLimit(),
++	})
++	if err != nil {
++		return hsconfig.Rendered{}, fmt.Errorf("render headscale config: %w", err)
++	}
++
++	return rendered, nil
++}
++
++// ensureInstance renders the tenant config and converges the workload:
++// ConfigMap, PVC, allow NetworkPolicies, Deployment and Service. It
++// succeeds once the Deployment is available.
++func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	if err := workload.ValidateImage(r.Instance.Image); err != nil {
++		return configInvalid(err)
++	}
++
++	if err := r.Instance.Network.Validate(); err != nil {
++		return configInvalid(err)
++	}
++
++	ids := r.identifiers(tenant.Name)
++
++	rendered, err := r.renderTenantConfig(tenant.Name, ids, &tenant.Status)
++	if err != nil {
++		return configInvalid(err)
++	}
++
++	params := workload.Params{
++		Tenant:             tenant.Name,
++		Namespace:          ids.Namespace,
++		Image:              r.Instance.Image,
++		Rendered:           rendered,
++		StorageSize:        r.Instance.StorageSize,
++		StorageClassName:   r.Instance.StorageClassName,
++		DatabaseSecretName: DatabaseSecretName,
++	}
++
++	steps := []struct {
++		what string
++		run  func() error
++	}{
++		{"ConfigMap " + workload.ConfigMapName, func() error { return r.ensureConfigMap(ctx, workload.ConfigMap(params)) }},
++		{"PersistentVolumeClaim " + workload.PVCName, func() error { return r.ensurePVC(ctx, workload.PersistentVolumeClaim(params)) }},
++		{"allow NetworkPolicies", func() error { return r.ensureAllowPolicies(ctx, ids.Namespace, tenant.Name) }},
++		{"Service " + workload.ServiceName, func() error { return r.ensureService(ctx, workload.Service(params)) }},
++	}
++
++	for _, s := range steps {
++		if err := s.run(); err != nil {
++			return apiError("apply "+s.what+" in "+ids.Namespace, err)
++		}
++	}
++
++	deploy, err := r.ensureDeployment(ctx, workload.Deployment(params))
++	if err != nil {
++		return apiError("apply Deployment "+workload.DeploymentName+" in "+ids.Namespace, err)
++	}
++
++	if !deploymentAvailable(deploy) {
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonInstanceProgressing,
++			message:      fmt.Sprintf("Deployment %s/%s is not available yet", ids.Namespace, workload.DeploymentName),
++			requeueAfter: instanceProgressRequeue,
++		}
++	}
++
++	return succeeded(fmt.Sprintf("headscale %s available at %s (server_url https://%s)",
++		ids.Namespace, r.instanceURL(ids.Namespace), ids.Hostname))
++}
++
++// deploymentAvailable reports whether the current spec is rolled out with
++// at least one available replica.
++func deploymentAvailable(d *appsv1.Deployment) bool {
++	if d.Status.ObservedGeneration < d.Generation || d.Status.UpdatedReplicas < 1 || d.Status.AvailableReplicas < 1 {
++		return false
++	}
++
++	for _, c := range d.Status.Conditions {
++		if c.Type == appsv1.DeploymentAvailable {
++			return c.Status == corev1.ConditionTrue
++		}
++	}
++
++	return false
++}
++
++// specHash is a stable digest of a desired spec, recorded in
++// workload.AnnotationSpecHash so a converged object is not rewritten.
++func specHash(v any) string {
++	b, err := json.Marshal(v)
++	if err != nil {
++		// Marshalling Kubernetes API types cannot fail; an empty hash only
++		// forces an update.
++		return ""
++	}
++
++	sum := sha256.Sum256(b)
++
++	return hex.EncodeToString(sum[:16]) //nolint:mnd // 128 bits identify a spec.
++}
++
++// upsert creates desired, or, when inSync reports drift, applies update to
++// the existing object and writes it back with desired's labels and
++// annotations merged in. existing is an empty object of desired's type.
++func (r *TenantReconciler) upsert(
++	ctx context.Context,
++	desired, existing client.Object,
++	inSync func() bool,
++	update func(),
++) error {
++	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), existing)
++	switch {
++	case apierrors.IsNotFound(err):
++		if err := r.Create(ctx, desired); err != nil {
++			return fmt.Errorf("create: %w", err)
++		}
++
++		logf.FromContext(ctx).Info("created tenant object", "kind", fmt.Sprintf("%T", desired),
++			"namespace", desired.GetNamespace(), "name", desired.GetName())
++
++		return nil
++	case err != nil:
++		return fmt.Errorf("get: %w", err)
++	}
++
++	if inSync() && containsAll(existing.GetLabels(), desired.GetLabels()) &&
++		containsAll(existing.GetAnnotations(), desired.GetAnnotations()) {
++		return nil
++	}
++
++	update()
++	existing.SetLabels(merged(existing.GetLabels(), desired.GetLabels()))
++	existing.SetAnnotations(merged(existing.GetAnnotations(), desired.GetAnnotations()))
++
++	if err := r.Update(ctx, existing); err != nil {
++		return fmt.Errorf("update: %w", err)
++	}
++
++	logf.FromContext(ctx).Info("updated tenant object", "kind", fmt.Sprintf("%T", desired),
++		"namespace", desired.GetNamespace(), "name", desired.GetName())
++
++	return nil
++}
++
++func containsAll(have, want map[string]string) bool {
++	for k, v := range want {
++		if got, ok := have[k]; !ok || got != v {
++			return false
++		}
++	}
++
++	return true
++}
++
++func merged(base, overlay map[string]string) map[string]string {
++	out := maps.Clone(base)
++	if out == nil {
++		out = map[string]string{}
++	}
++
++	maps.Copy(out, overlay)
++
++	return out
++}
++
++func withSpecHash(obj client.Object, hash string) {
++	obj.SetAnnotations(merged(obj.GetAnnotations(), map[string]string{workload.AnnotationSpecHash: hash}))
++}
++
++func (r *TenantReconciler) ensureConfigMap(ctx context.Context, desired *corev1.ConfigMap) error {
++	existing := &corev1.ConfigMap{}
++
++	return r.upsert(ctx, desired, existing,
++		func() bool {
++			return equality.Semantic.DeepEqual(existing.Data, desired.Data) && len(existing.BinaryData) == 0
++		},
++		func() {
++			existing.Data = desired.Data
++			existing.BinaryData = nil
++		})
++}
++
++// ensurePVC creates the claim once. It is never updated or deleted: it
++// holds the noise key that keeps client sessions across restarts (SC-9).
++// A claim that exists before the operator created it is only adopted
++// because ensureNamespace already refused any namespace not created for
++// this Tenant UID; anything else in the namespace was written through the
++// operator's own RoleBinding (security review 6.4, N7).
++func (r *TenantReconciler) ensurePVC(ctx context.Context, desired *corev1.PersistentVolumeClaim) error {
++	existing := &corev1.PersistentVolumeClaim{}
++
++	return r.upsert(ctx, desired, existing, func() bool { return true }, func() {})
++}
++
++func (r *TenantReconciler) ensureService(ctx context.Context, desired *corev1.Service) error {
++	hash := specHash(desired.Spec)
++	withSpecHash(desired, hash)
++
++	existing := &corev1.Service{}
++
++	return r.upsert(ctx, desired, existing,
++		func() bool { return existing.Annotations[workload.AnnotationSpecHash] == hash },
++		func() {
++			// clusterIP and other allocated fields are immutable; only the
++			// fields the operator owns are replaced.
++			existing.Spec.Type = desired.Spec.Type
++			existing.Spec.Selector = desired.Spec.Selector
++			existing.Spec.Ports = desired.Spec.Ports
++		})
++}
++
++// ensureDeployment converges the Deployment and returns it as last read or
++// written, for the availability check.
++func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) (*appsv1.Deployment, error) {
++	hash := specHash(desired.Spec)
++	withSpecHash(desired, hash)
++
++	existing := &appsv1.Deployment{}
++
++	err := r.upsert(ctx, desired, existing,
++		func() bool { return existing.Annotations[workload.AnnotationSpecHash] == hash },
++		func() { existing.Spec = desired.Spec })
++	if err != nil {
++		return nil, err
++	}
++
++	// upsert leaves existing empty when it created desired; Create filled
++	// desired from the API server's answer.
++	if existing.Name == "" {
++		return desired, nil
++	}
++
++	return existing, nil
++}
++
++// ensureAllowPolicies converges the tenant's allow NetworkPolicies and
++// restores them if they drift, like the default-deny policy.
++func (r *TenantReconciler) ensureAllowPolicies(ctx context.Context, namespace, tenant string) error {
++	var errs []error
++
++	for _, desired := range workload.NetworkPolicies(namespace, tenant, r.Instance.Network) {
++		existing := &networkingv1.NetworkPolicy{}
++
++		err := r.upsert(ctx, desired, existing,
++			func() bool { return equality.Semantic.DeepEqual(existing.Spec, desired.Spec) },
++			func() { existing.Spec = desired.Spec })
++		if err != nil {
++			errs = append(errs, fmt.Errorf("NetworkPolicy %s: %w", desired.Name, err))
++		}
++	}
++
++	return errors.Join(errs...)
++}
+diff --git a/controlplane/internal/controller/preauth.go b/controlplane/internal/controller/preauth.go
+new file mode 100644
+index 00000000..ad8483cd
+--- /dev/null
++++ b/controlplane/internal/controller/preauth.go
+@@ -0,0 +1,196 @@
++package controller
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/headscaleapi"
++)
++
++// PreAuthKeySecretName is the Secret in tenant-<name> holding the tenant
++// user's pre-auth key; status.preAuthKeySecret names it.
++//
++//nolint:gosec // G101: Secret, key and annotation names, not credentials.
++const (
++	PreAuthKeySecretName = "tenant-preauth"
++	// PreAuthKeySecretKey holds the pre-auth key.
++	PreAuthKeySecretKey = "preauth-key"
++	// LoginServerSecretKey holds the server URL to pass to
++	// `tailscale up --login-server` (not secret; kept with the key for
++	// convenience).
++	LoginServerSecretKey = "login-server"
++
++	// AnnotationPreAuthKeyID is the instance's ID of the stored key, used to
++	// look it up (listings never return key values).
++	AnnotationPreAuthKeyID = "tenancy.know-me.tools/preauth-key-id"
++	// AnnotationPreAuthKeyExpires is the key's expiration (RFC 3339).
++	AnnotationPreAuthKeyExpires = "tenancy.know-me.tools/preauth-key-expires"
++)
++
++// preAuthDecision is the outcome of the rotation rule.
++type preAuthDecision struct {
++	mint   bool
++	reason string
++}
++
++// decidePreAuthKey applies the rotation rule to the stored Secret:
++//
++//  1. no Secret, no key value or no key ID annotation: mint (nothing to
++//     verify);
++//  2. the instance does not know the ID (deleted, or its database was
++//     replaced): mint;
++//  3. the key has expired: mint;
++//  4. otherwise keep it, including when it has been used.
++//
++// A used key is not replaced: the key is single-use by design, the spec
++// requires reconciles (including after an operator restart) to create no
++// additional pre-auth keys, and further clients get keys minted with the
++// tenant's admin key. Expiry is replaced so a Ready tenant always holds a
++// key that can still join a first node. A failed listing is an error and
++// never triggers a mint.
++func (r *TenantReconciler) decidePreAuthKey(ctx context.Context, api *headscaleapi.Client, secret *corev1.Secret) (preAuthDecision, error) {
++	if secret == nil {
++		return preAuthDecision{mint: true, reason: "no pre-auth key Secret"}, nil
++	}
++
++	id := secret.Annotations[AnnotationPreAuthKeyID]
++	if len(secret.Data[PreAuthKeySecretKey]) == 0 || id == "" {
++		return preAuthDecision{mint: true, reason: "pre-auth key Secret has no key or key ID"}, nil
++	}
++
++	key, found, err := api.FindPreAuthKey(ctx, id)
++	switch {
++	case err != nil:
++		return preAuthDecision{}, err
++	case !found:
++		return preAuthDecision{mint: true, reason: "the instance no longer knows the stored pre-auth key"}, nil
++	case key.Expired(r.now()):
++		return preAuthDecision{mint: true, reason: "the stored pre-auth key has expired"}, nil
++	case key.Used:
++		return preAuthDecision{reason: "the stored single-use pre-auth key has been used; mint more with the admin key"}, nil
++	}
++
++	return preAuthDecision{reason: preAuthKeyValid}, nil
++}
++
++// preAuthKeyValid describes a stored key that is usable, including one just
++// minted, so a converged tenant's condition message is the same on the
++// minting reconcile and every later one (no status rewrite).
++const preAuthKeyValid = "stored pre-auth key is valid"
++
++// ensurePreAuthKey ensures the tenant user (named like the tenant) exists
++// and that Secret tenant-preauth holds a pre-auth key according to
++// decidePreAuthKey. Status records only the Secret name.
++func (r *TenantReconciler) ensurePreAuthKey(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	ids := r.identifiers(tenant.Name)
++	namespace := ids.Namespace
++
++	_, adminKey, res := r.readSecretValue(ctx, namespace, AdminKeySecretName, AdminKeySecretKey)
++	if !res.ok {
++		return res
++	}
++
++	if adminKey == "" {
++		// AdminKeyReady ran first in this reconcile; the Secret vanished since.
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonPending,
++			message:      fmt.Sprintf("Secret %s/%s has no admin key yet", namespace, AdminKeySecretName),
++			requeueAfter: instanceProgressRequeue,
++		}
++	}
++
++	api, err := r.apiClient(namespace, adminKey)
++	if err != nil {
++		return instanceUnreachable(err)
++	}
++
++	user, created, err := api.EnsureUser(ctx, tenant.Name)
++	if err != nil {
++		return preAuthFailure("ensure user "+tenant.Name, err)
++	}
++
++	if created {
++		logf.FromContext(ctx).Info("created tenant user", "namespace", namespace, "user", user.Name)
++	}
++
++	existing, _, res := r.readSecretValue(ctx, namespace, PreAuthKeySecretName, PreAuthKeySecretKey)
++	if !res.ok {
++		return res
++	}
++
++	decision, err := r.decidePreAuthKey(ctx, api, existing)
++	if err != nil {
++		return preAuthFailure("look up stored pre-auth key", err)
++	}
++
++	if decision.mint {
++		if res := r.mintPreAuthKey(ctx, api, tenant, ids.Hostname, namespace, user.ID, existing); !res.ok {
++			return res
++		}
++
++		logf.FromContext(ctx).Info("minted tenant pre-auth key", "namespace", namespace,
++			"secret", PreAuthKeySecretName, "why", decision.reason)
++	}
++
++	tenant.Status.PreAuthKeySecret = PreAuthKeySecretName
++
++	state := decision.reason
++	if decision.mint {
++		state = preAuthKeyValid
++	}
++
++	message := fmt.Sprintf("user %q; pre-auth key in Secret %s/%s (%s)", user.Name, namespace, PreAuthKeySecretName, state)
++
++	return succeeded(message)
++}
++
++func (r *TenantReconciler) mintPreAuthKey(
++	ctx context.Context,
++	api *headscaleapi.Client,
++	tenant *tenancyv1alpha1.Tenant,
++	hostname, namespace, userID string,
++	existing *corev1.Secret,
++) stageResult {
++	lifetime := r.Instance.PreAuthKeyExpiration
++	if lifetime <= 0 {
++		lifetime = DefaultPreAuthKeyExpiration
++	}
++
++	key, err := api.CreatePreAuthKey(ctx, userID, r.now().Add(lifetime))
++	if err != nil {
++		return preAuthFailure("create pre-auth key", err)
++	}
++
++	annotations := map[string]string{AnnotationPreAuthKeyID: key.ID}
++	if key.Expiration != nil {
++		annotations[AnnotationPreAuthKeyExpires] = key.Expiration.UTC().Format(time.RFC3339)
++	}
++
++	desired := keySecret(namespace, tenant, PreAuthKeySecretName, map[string][]byte{
++		PreAuthKeySecretKey:  []byte(key.Key),
++		LoginServerSecretKey: []byte("https://" + hostname),
++	}, annotations)
++
++	// If this write fails the key is orphaned on the instance (single-use,
++	// expiring) and the next reconcile mints another.
++	return r.writeKeySecret(ctx, existing, desired)
++}
++
++func preAuthFailure(action string, err error) stageResult {
++	if errors.Is(err, headscaleapi.ErrUnexpectedStatus) || errors.Is(err, headscaleapi.ErrMalformedResponse) ||
++		errors.Is(err, headscaleapi.ErrUnauthorized) {
++		return stageResult{
++			reason:  tenancyv1alpha1.ReasonPreAuthKeyFailed,
++			message: fmt.Sprintf("%s: %v", action, err),
++			err:     fmt.Errorf("%s: %w", action, err),
++		}
++	}
++
++	return instanceUnreachable(fmt.Errorf("%s: %w", action, err))
++}
+diff --git a/controlplane/internal/controller/stages.go b/controlplane/internal/controller/stages.go
+new file mode 100644
+index 00000000..e17055e8
+--- /dev/null
++++ b/controlplane/internal/controller/stages.go
+@@ -0,0 +1,294 @@
++package controller
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"maps"
++	"net/netip"
++	"strings"
++
++	corev1 "k8s.io/api/core/v1"
++	networkingv1 "k8s.io/api/networking/v1"
++	"k8s.io/apimachinery/pkg/api/equality"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/ipam"
++	"github.com/juanfont/headscale/controlplane/internal/naming"
++)
++
++// Pod Security Admission labels on tenant namespaces. Tenant workloads
++// (headscale) run non-root, so the restricted profile is enforced. Admission
++// policy tenant-namespace-identity refuses any namespace write by the
++// operator without exactly these two values (re-review 6.6, NB1); keep them
++// in step with deploy/base/admission/tenant-namespace-identity.yaml.
++const (
++	labelPSAEnforce        = "pod-security.kubernetes.io/enforce"
++	labelPSAEnforceVersion = "pod-security.kubernetes.io/enforce-version"
++	psaRestricted          = "restricted"
++	psaLatest              = "latest"
++
++	tenantNamespacePrefix = "tenant-"
++)
++
++func namespaceLabels(tenant string) map[string]string {
++	labels := tenantLabels(tenant)
++	labels[labelPSAEnforce] = psaRestricted
++	labels[labelPSAEnforceVersion] = psaLatest
++
++	return labels
++}
++
++func apiError(action string, err error) stageResult {
++	return stageResult{
++		reason:  tenancyv1alpha1.ReasonAPIError,
++		message: fmt.Sprintf("%s: %v", action, err),
++		err:     fmt.Errorf("%s: %w", action, err),
++	}
++}
++
++// tenantUIDAnnotation is the annotation binding an object to its Tenant.
++func tenantUIDAnnotation(tenant *tenancyv1alpha1.Tenant) map[string]string {
++	return map[string]string{tenancyv1alpha1.AnnotationTenantUID: string(tenant.UID)}
++}
++
++// ensureNamespace creates, labels and annotates tenant-<name>, binds the
++// operator's tenant workload role in it, and creates its default-deny
++// NetworkPolicy.
++//
++// A pre-existing namespace is adopted only when it carries both the tenant
++// label for this tenant and the tenant-uid annotation with this Tenant's
++// UID (security review 6.4, H1): a namespace created before the Tenant, or
++// left by a deleted Tenant of the same name, may belong to someone else.
++// Admission policy tenant-namespace-identity lets only the operator set
++// either value, so a matching pair was written by the operator for this
++// Tenant object.
++func (r *TenantReconciler) ensureNamespace(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	nsName := naming.Derive(tenant.Name).Namespace
++	uid := string(tenant.UID)
++
++	// The operator only ever creates or patches tenant-* namespaces; the
++	// namespace identity admission policy enforces the same, since the
++	// ClusterRole's namespaces patch cannot be scoped by name.
++	if !strings.HasPrefix(nsName, tenantNamespacePrefix) {
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonInvalidName,
++			message:      fmt.Sprintf("derived namespace %s is not a tenant namespace", nsName),
++			requeueAfter: permanentFailureRequeue,
++		}
++	}
++
++	if uid == "" {
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonNamespaceConflict,
++			message:      "the Tenant has no metadata.uid; refusing to create or adopt " + nsName,
++			requeueAfter: permanentFailureRequeue,
++		}
++	}
++
++	ns := &corev1.Namespace{}
++
++	err := r.APIReader.Get(ctx, client.ObjectKey{Name: nsName}, ns)
++	switch {
++	case apierrors.IsNotFound(err):
++		ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
++			Name:        nsName,
++			Labels:      namespaceLabels(tenant.Name),
++			Annotations: tenantUIDAnnotation(tenant),
++		}}
++		if err := r.Create(ctx, ns); err != nil {
++			return apiError("create namespace "+nsName, err)
++		}
++
++		logf.FromContext(ctx).Info("created tenant namespace", "namespace", nsName)
++	case err != nil:
++		return apiError("get namespace "+nsName, err)
++	}
++
++	ownerOK := ns.Labels[tenancyv1alpha1.LabelTenant] == tenant.Name
++	uidOK := ns.Annotations[tenancyv1alpha1.AnnotationTenantUID] == uid
++
++	if !ownerOK || !uidOK {
++		return stageResult{
++			reason: tenancyv1alpha1.ReasonNamespaceConflict,
++			message: fmt.Sprintf("namespace %s exists and is not labelled %s=%s with annotation %s=%s; it will not be adopted",
++				nsName, tenancyv1alpha1.LabelTenant, tenant.Name, tenancyv1alpha1.AnnotationTenantUID, uid),
++			requeueAfter: permanentFailureRequeue,
++		}
++	}
++
++	if !ns.DeletionTimestamp.IsZero() {
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonNamespaceTerminating,
++			message:      fmt.Sprintf("namespace %s is terminating", nsName),
++			requeueAfter: namespaceBusyRequeue,
++		}
++	}
++
++	if res := r.ensureNamespaceLabels(ctx, ns, tenant.Name); !res.ok {
++		return res
++	}
++
++	rbacCreated, res := r.ensureTenantRBAC(ctx, nsName, tenant)
++	if !res.ok {
++		return res
++	}
++
++	return awaitingRBAC(r.ensureDefaultDeny(ctx, nsName, tenant.Name), rbacCreated)
++}
++
++// ensureNamespaceLabels restores any desired label that was removed or
++// changed, leaving labels added by others untouched.
++func (r *TenantReconciler) ensureNamespaceLabels(ctx context.Context, ns *corev1.Namespace, tenant string) stageResult {
++	want := namespaceLabels(tenant)
++
++	missing := false
++	for k, v := range want {
++		if ns.Labels[k] != v {
++			missing = true
++
++			break
++		}
++	}
++
++	if !missing {
++		return succeeded("")
++	}
++
++	patched := ns.DeepCopy()
++	patched.Labels = maps.Clone(ns.Labels)
++
++	if patched.Labels == nil {
++		patched.Labels = map[string]string{}
++	}
++
++	maps.Copy(patched.Labels, want)
++
++	if err := r.Patch(ctx, patched, client.MergeFrom(ns)); err != nil {
++		return apiError("label namespace "+ns.Name, err)
++	}
++
++	return succeeded("")
++}
++
++// ensureDefaultDeny creates the default-deny NetworkPolicy, and restores its
++// spec and labels if they drifted. Weakening it would break isolation.
++func (r *TenantReconciler) ensureDefaultDeny(ctx context.Context, namespace, tenant string) stageResult {
++	desired := DefaultDenyNetworkPolicy(namespace, tenant)
++	existing := &networkingv1.NetworkPolicy{}
++
++	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), existing)
++	switch {
++	case apierrors.IsNotFound(err):
++		if err := r.Create(ctx, desired); err != nil {
++			return apiError("create default-deny NetworkPolicy", err)
++		}
++
++		return succeeded(fmt.Sprintf("namespace %s with default-deny NetworkPolicy", namespace))
++	case err != nil:
++		return apiError("get default-deny NetworkPolicy", err)
++	}
++
++	labelsOK := true
++	for k, v := range desired.Labels {
++		if existing.Labels[k] != v {
++			labelsOK = false
++		}
++	}
++
++	if labelsOK && equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
++		return succeeded(fmt.Sprintf("namespace %s with default-deny NetworkPolicy", namespace))
++	}
++
++	updated := existing.DeepCopy()
++	updated.Spec = desired.Spec
++	updated.Labels = maps.Clone(existing.Labels)
++
++	if updated.Labels == nil {
++		updated.Labels = map[string]string{}
++	}
++
++	maps.Copy(updated.Labels, desired.Labels)
++
++	if err := r.Update(ctx, updated); err != nil {
++		return apiError("restore default-deny NetworkPolicy", err)
++	}
++
++	logf.FromContext(ctx).Info("restored drifted default-deny NetworkPolicy", "namespace", namespace)
++
++	return succeeded(fmt.Sprintf("namespace %s with default-deny NetworkPolicy", namespace))
++}
++
++// ensureAddresses allocates (or re-reads) the tenant's prefixes and records
++// them in status. Prefixes held in other Tenants' statuses are passed as
++// claimed so they are never handed out, even if the ledger lost them.
++func (r *TenantReconciler) ensureAddresses(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
++	tenants := &tenancyv1alpha1.TenantList{}
++	if err := r.List(ctx, tenants); err != nil {
++		return apiError("list tenants", err)
++	}
++
++	var claimed []ipam.Allocation
++
++	for i := range tenants.Items {
++		other := &tenants.Items[i]
++		if other.Name == tenant.Name {
++			continue
++		}
++
++		if a := statusAllocation(other); !a.IsZero() {
++			claimed = append(claimed, a)
++		}
++	}
++
++	alloc, err := r.Allocator.Allocate(ctx, ipam.Request{
++		Tenant:  tenant.Name,
++		Current: statusAllocation(tenant),
++		Claimed: claimed,
++	})
++
++	switch {
++	case errors.Is(err, ipam.ErrPoolExhausted):
++		tenant.Status.IPv4Prefix = ""
++		tenant.Status.IPv6Prefix = ""
++
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonPoolExhausted,
++			message:      err.Error(),
++			requeueAfter: permanentFailureRequeue,
++		}
++	case errors.Is(err, ipam.ErrPoolMismatch), errors.Is(err, ipam.ErrLedgerCorrupt):
++		return stageResult{
++			reason:       tenancyv1alpha1.ReasonAllocationFailed,
++			message:      err.Error(),
++			requeueAfter: permanentFailureRequeue,
++		}
++	case err != nil:
++		return apiError("allocate prefixes", err)
++	}
++
++	tenant.Status.IPv4Prefix = alloc.IPv4.String()
++	tenant.Status.IPv6Prefix = alloc.IPv6.String()
++
++	return succeeded(fmt.Sprintf("allocated %s and %s", alloc.IPv4, alloc.IPv6))
++}
++
++// statusAllocation parses the prefixes recorded in a Tenant's status.
++// Unparseable values are ignored: status is not the source of truth.
++func statusAllocation(t *tenancyv1alpha1.Tenant) ipam.Allocation {
++	var a ipam.Allocation
++
++	if p, err := netip.ParsePrefix(t.Status.IPv4Prefix); err == nil {
++		a.IPv4 = p
++	}
++
++	if p, err := netip.ParsePrefix(t.Status.IPv6Prefix); err == nil {
++		a.IPv6 = p
++	}
++
++	return a
++}
+diff --git a/controlplane/internal/controller/tenant_rbac.go b/controlplane/internal/controller/tenant_rbac.go
+new file mode 100644
+index 00000000..2deaabd7
+--- /dev/null
++++ b/controlplane/internal/controller/tenant_rbac.go
+@@ -0,0 +1,140 @@
++package controller
++
++import (
++	"context"
++	"fmt"
++	"slices"
++	"time"
++
++	rbacv1 "k8s.io/api/rbac/v1"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++)
++
++// Per-tenant RBAC (security review 6.4, B1). The operator's ClusterRole
++// carries no write access to namespaced workload objects; it binds
++// ClusterRole TenantWorkloadClusterRole (internal/tenantrbac) to its own
++// ServiceAccount inside each tenant namespace. Admission policy
++// controlplane-operator-rolebinding-scope pins every RoleBinding the
++// operator writes to exactly this shape.
++const (
++	// OperatorRoleBindingName is the RoleBinding in every tenant namespace.
++	OperatorRoleBindingName = "controlplane-operator"
++	// TenantWorkloadClusterRole is the ClusterRole it binds.
++	TenantWorkloadClusterRole = "controlplane-tenant-workload"
++	// DefaultOperatorServiceAccount is the operator's ServiceAccount name.
++	DefaultOperatorServiceAccount = "controlplane-operator"
++	// DefaultOperatorNamespace is the namespace deploy/base installs into.
++	DefaultOperatorNamespace = "controlplane-system"
++
++	// rbacPropagationRequeue retries a namespace whose RoleBinding was just
++	// created but is not yet visible to the API server's authorizer.
++	rbacPropagationRequeue = 2 * time.Second
++)
++
++// operatorServiceAccount is the subject of tenant RoleBindings.
++func (r *TenantReconciler) operatorServiceAccount() types.NamespacedName {
++	sa := r.OperatorServiceAccount
++	if sa.Name == "" {
++		sa.Name = DefaultOperatorServiceAccount
++	}
++
++	if sa.Namespace == "" {
++		sa.Namespace = DefaultOperatorNamespace
++	}
++
++	return sa
++}
++
++// TenantRoleBinding renders RoleBinding controlplane-operator in a tenant
++// namespace: ClusterRole controlplane-tenant-workload for the operator's
++// ServiceAccount only.
++func TenantRoleBinding(namespace, tenant string, sa types.NamespacedName) *rbacv1.RoleBinding {
++	return &rbacv1.RoleBinding{
++		ObjectMeta: metav1.ObjectMeta{
++			Name:      OperatorRoleBindingName,
++			Namespace: namespace,
++			Labels:    tenantLabels(tenant),
++		},
++		RoleRef: rbacv1.RoleRef{
++			APIGroup: rbacv1.GroupName,
++			Kind:     "ClusterRole",
++			Name:     TenantWorkloadClusterRole,
++		},
++		Subjects: []rbacv1.Subject{{
++			Kind:      rbacv1.ServiceAccountKind,
++			Name:      sa.Name,
++			Namespace: sa.Namespace,
++		}},
++	}
++}
++
++// ensureTenantRBAC creates or restores the tenant RoleBinding. created
++// reports whether this call created it, so the caller can tell RBAC
++// propagation from a real denial. A RoleBinding whose roleRef differs is
++// never repaired (roleRef is immutable and something else wrote it):
++// NamespaceReady goes False with RBACConflict.
++func (r *TenantReconciler) ensureTenantRBAC(ctx context.Context, namespace string, tenant *tenancyv1alpha1.Tenant) (bool, stageResult) {
++	desired := TenantRoleBinding(namespace, tenant.Name, r.operatorServiceAccount())
++	existing := &rbacv1.RoleBinding{}
++
++	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), existing)
++	switch {
++	case apierrors.IsNotFound(err):
++		if err := r.Create(ctx, desired); err != nil {
++			return false, apiError("create RoleBinding "+namespace+"/"+desired.Name, err)
++		}
++
++		logf.FromContext(ctx).Info("bound tenant workload role", "namespace", namespace,
++			"roleBinding", desired.Name, "clusterRole", TenantWorkloadClusterRole)
++
++		return true, succeeded("")
++	case err != nil:
++		return false, apiError("get RoleBinding "+namespace+"/"+desired.Name, err)
++	}
++
++	if existing.RoleRef != desired.RoleRef {
++		return false, stageResult{
++			reason: tenancyv1alpha1.ReasonRBACConflict,
++			message: fmt.Sprintf("RoleBinding %s/%s references %s %s, not ClusterRole %s; delete it to let the operator recreate it",
++				namespace, existing.Name, existing.RoleRef.Kind, existing.RoleRef.Name, TenantWorkloadClusterRole),
++			requeueAfter: permanentFailureRequeue,
++		}
++	}
++
++	if slices.Equal(existing.Subjects, desired.Subjects) && containsAll(existing.Labels, desired.Labels) {
++		return false, succeeded("")
++	}
++
++	updated := existing.DeepCopy()
++	updated.Subjects = desired.Subjects
++	updated.Labels = merged(existing.Labels, desired.Labels)
++
++	if err := r.Update(ctx, updated); err != nil {
++		return false, apiError("restore RoleBinding "+namespace+"/"+desired.Name, err)
++	}
++
++	logf.FromContext(ctx).Info("restored drifted tenant RoleBinding", "namespace", namespace, "roleBinding", desired.Name)
++
++	return false, succeeded("")
++}
++
++// awaitingRBAC turns a Forbidden answer right after the tenant RoleBinding
++// was created into a short requeue instead of an error: the authorizer
++// observes new bindings asynchronously.
++func awaitingRBAC(res stageResult, rbacCreated bool) stageResult {
++	if res.ok || !rbacCreated || res.err == nil || !apierrors.IsForbidden(res.err) {
++		return res
++	}
++
++	return stageResult{
++		reason:       tenancyv1alpha1.ReasonAPIError,
++		message:      "waiting for RoleBinding " + OperatorRoleBindingName + " to take effect",
++		requeueAfter: rbacPropagationRequeue,
++	}
++}

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "activeTeam": "headscale-mt",
+  "manifest": ".agent-team/headscale-mt/team.json",
+  "target": "kimi",
+  "nativeDefinitions": [
+    ".kimi-code/agents/spec-architect.md",
+    ".kimi-code/agents/controlplane-engineer.md",
+    ".kimi-code/agents/core-engineer.md",
+    ".kimi-code/agents/security-reviewer.md",
+    ".kimi-code/agents/docs-writer.md",
+    ".kimi-code/agents/reviewer.md"
+  ],
+  "instructionFiles": [
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "delegation": "native-definitions",
+  "limitations": [
+    "Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.",
+    "When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.",
+    "Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API."
+  ]
+}

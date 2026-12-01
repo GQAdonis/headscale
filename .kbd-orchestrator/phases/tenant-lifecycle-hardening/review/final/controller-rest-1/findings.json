@@ -1,0 +1,44 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/controller/adminkey_orphan.go",
+      "line": 59,
+      "claim": "A slow or hung key-expiry attempt consumes the same cleanup context needed to record the orphan, so the namespace fallback can be guaranteed to fail and leave the newly minted admin key valid and untracked.",
+      "evidence": "discardMintedKey creates one 10-second cleanupCtx, passes it to expireOwnKey, and then passes that same context to recordOrphanedKeyID. If ExpireAPIKey blocks until the deadline, recordOrphanedKeyID immediately receives context.DeadlineExceeded; the subsequent error explicitly says the key \"stays valid until its expiration\". This violates the 'Admin key write failure recovery' requirement that the key be expired or have its prefix recorded for expiry on the next reconcile.",
+      "suggested_fix": "Give the namespace-recording fallback its own fresh detached context and timeout, independent of the expiry attempt, and add a test where expiry blocks until its timeout while the Kubernetes API remains healthy."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/adminkey_orphan.go",
+      "line": 147,
+      "claim": "Orphan annotation updates use an unlocked read-modify-merge-patch sequence, so concurrent cleanup and reconciliation can silently discard an orphaned key identifier and leave that key untracked.",
+      "evidence": "patchOrphanedKeyIDs reads the namespace, computes a complete replacement annotation value, and calls client.MergeFrom(ns) without an optimistic-lock precondition or conflict retry. Concurrent recordOrphanedKeyID and forgetOrphanedKeyIDs calls can therefore overwrite each other; this is reachable because discardMintedKey deliberately runs cleanup on context.WithoutCancel and can outlive reconcile cancellation or leader loss.",
+      "suggested_fix": "Use MergeFromWithOptimisticLock or an equivalent resourceVersion CAS and retry the read-edit-patch operation on conflict; test concurrent addition and removal of distinct identifiers."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/adminkey_orphan.go",
+      "line": 1,
+      "claim": "The supplied change adds substantial recovery, image-rollout, suspension, and late-discovery behavior without any accompanying tests.",
+      "evidence": "The diff contains no _test.go changes, despite the tests-for-new-features constraint and acceptance scenarios covering Secret-write failure, stable admin-key status, rollout status, suspend/resume, late Gateway API discovery, and server-defaulted HTTPRoute fields.",
+      "suggested_fix": "Add focused controller tests for those scenarios, especially cleanup-context expiry, orphan recovery across reconciles, incomplete image rollouts, suspended key-stage skipping, late CRD installation, and verification that defaulted routes are not updated."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

@@ -1,0 +1,81 @@
+---
+type: SessionRecord
+id: karpathy-session-59ca6d059db5ded0
+title: Karpathy session 59ca6d059db5
+tags:
+- karpathy
+- session-learning
+sources:
+- resource: session:eb271aea-07f4-41c5-8fb1-08766dfe7135
+generated:
+  by: pk/1.11.0
+  at: 2026-11-11T06:19:40.252242+00:00
+created_at: 2026-11-11T06:19:40.252242+00:00
+updated_at: 2026-11-11T06:19:40.252242+00:00
+revision: 0
+---
+
+## Delta
+
+Change 2, `provision-tenant-database`, is written and committed as `8ff8316b` (37 files). Under VLBV it hasn't been built or tested yet.
+
+**What change 2 adds:**
+- **Per-tenant Postgres:** each tenant gets its own database and login role, `hs_<name>`. Only that role can connect to it; access for everyone else is revoked.
+- **Password handling:** the tenant password is turned into a SCRAM-SHA-256 verifier inside the operator, and only the verifier is sent to Postgres. So the password itself never reaches the database server or its statement logs.
+- **Connection Secret:** the tenant's `headscale-db` Secret uses headscale's own `HEADSCALE_DATABASE_*` environment names, so change 3 can load it into the headscale pod as-is.
+- **Dev overlay:** a single Postgres instance with network policies, and a script that generates credentials at install time, so no credentials are committed.
+- **Tests:** they run against a real Postgres container and check that tenant A's role cannot connect to tenant B's database. Like everything else, they haven't been run yet.
+
+**Questions the worker raised, for the threat model (task 6.3):**
+- **Default databases:** tenant roles can still connect to the built-in `postgres` and `template1` databases. No tenant data is there, but the grant could be revoked.
+- **Secret permissions:** the operator can create Secrets anywhere in the cluster, and can read and edit any Secret named `headscale-db`.
+- **Admin role:** the admin is assumed to be a superuser. A non-superuser admin on PG16 needs extra role membership, which change 7's docs will cover.
+- **Lost Secrets:** a deleted `headscale-db` Secret is only recreated on the next tenant reconcile, because watching Secrets would need cluster-wide list/watch permission.
+
+The extra `openspec/changes/archive/` and `openspec/specs/` folders that showed up are just empty placeholders from `openspec init`; nothing was archived.
+
+**In progress:** change 3, `provision-tenant-headscale-instance`. The worker is writing:
+- the headscale config renderer;
+- the tenant's pod, storage and Service;
+- the admin API-key bootstrap through `headscale apikeys create`;
+- the tenant user and first pre-auth key through `gen/client/v1`;
+- the network-policy allowances headscale needs;
+- the metrics component.
+
+I passed it the fixed rules from changes 1 and 2: the Secret names, the pod labels and the restricted pod security.
+
+**KBD status:** Execute is active. 2 of the 7 real changes are complete (the counter reads 3 of 8 because of the phantom change). Current task: `provision-tenant-headscale-instance` task 1.
+
+## Root Cause
+
+No explicit root-cause section was captured; preserve this as a session record, not an inferred diagnosis.
+
+## Corrective Actions
+
+Review and promote only reusable findings.
+
+## Session Metadata
+
+- Harness: claude-code
+- Session: eb271aea-07f4-41c5-8fb1-08766dfe7135
+- Captured: 2026-11-11T06:19:39.359101Z
+- Project: /Volumes/T7/Projects/references/headscale
+
+## Changed Paths
+
+- AGENTS.md
+- CLAUDE.md
+- .agent-team/
+- .agents/
+- .codex/
+- .kbd-orchestrator/
+- .kimi-code/
+- .opencode/
+- .qwen/
+- openspec/changes/archive/
+- openspec/changes/multi-tenancy-operator-docs/
+- openspec/changes/provision-tenant-headscale-instance/
+- openspec/changes/route-tenant-hostnames/
+- openspec/changes/shared-derp-verify-fanout/
+- openspec/changes/tenant-isolation-acceptance/
+- openspec/specs/

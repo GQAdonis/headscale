@@ -1,0 +1,541 @@
+diff --git a/controlplane/hack/e2e/assert/nodes.go b/controlplane/hack/e2e/assert/nodes.go
+index 17eca654..22eb4fe0 100644
+--- a/controlplane/hack/e2e/assert/nodes.go
++++ b/controlplane/hack/e2e/assert/nodes.go
+@@ -112,7 +112,5 @@ func runSameNodes(args []string, _ io.Reader, stdout io.Writer) error {
+ 		return err
+ 	}
+ 
+-	fmt.Fprintf(stdout, "same-nodes: ok, %s kept id, keys and addresses and are online\n", *names)
+-
+-	return nil
++	return writeResult(stdout, "same-nodes: ok, %s kept id, keys and addresses and are online\n", *names)
+ }
+diff --git a/controlplane/hack/e2e/assert/outside.go b/controlplane/hack/e2e/assert/outside.go
+index f72c8a14..00798a28 100644
+--- a/controlplane/hack/e2e/assert/outside.go
++++ b/controlplane/hack/e2e/assert/outside.go
+@@ -71,7 +71,5 @@ func runOutside(args []string, _ io.Reader, stdout io.Writer) error {
+ 		return fmt.Errorf("%w: %s overlap %s", errViolated, strings.Join(overlapping, ","), outer)
+ 	}
+ 
+-	fmt.Fprintf(stdout, "outside: ok, %d prefixes outside %s\n", len(items), outer)
+-
+-	return nil
++	return writeResult(stdout, "outside: ok, %d prefixes outside %s\n", len(items), outer)
+ }
+diff --git a/controlplane/hack/e2e/assert/prefix.go b/controlplane/hack/e2e/assert/prefix.go
+index 0d10bd23..65777bde 100644
+--- a/controlplane/hack/e2e/assert/prefix.go
++++ b/controlplane/hack/e2e/assert/prefix.go
+@@ -65,9 +65,7 @@ func runPrefix(args []string, _ io.Reader, stdout io.Writer) error {
+ 			return fmt.Errorf("%w: %s is not within %s", errViolated, i, o)
+ 		}
+ 
+-		fmt.Fprintf(stdout, "prefix: ok, %s within %s\n", i, o)
+-
+-		return nil
++		return writeResult(stdout, "prefix: ok, %s within %s\n", i, o)
+ 	case *unassigned != "":
+ 		p, err := netip.ParsePrefix(*unassigned)
+ 		if err != nil {
+@@ -90,9 +88,7 @@ func runPrefix(args []string, _ io.Reader, stdout io.Writer) error {
+ 			return err
+ 		}
+ 
+-		fmt.Fprintln(stdout, a)
+-
+-		return nil
++		return writeResult(stdout, "%v\n", a)
+ 	default:
+ 		return fmt.Errorf("give -outer and -inner, or -unassigned")
+ 	}
+diff --git a/controlplane/hack/e2e/assert/selector.go b/controlplane/hack/e2e/assert/selector.go
+index 5beac3d7..c326ad73 100644
+--- a/controlplane/hack/e2e/assert/selector.go
++++ b/controlplane/hack/e2e/assert/selector.go
+@@ -115,7 +115,9 @@ func runMonitorSelect(args []string, stdin io.Reader, stdout io.Writer) error {
+ 	}
+ 
+ 	for _, s := range selected {
+-		fmt.Fprintln(stdout, s)
++		if err := writeResult(stdout, "%v\n", s); err != nil {
++			return err
++		}
+ 	}
+ 
+ 	for _, e := range splitKeys(*expect) {
+diff --git a/controlplane/hack/e2e/images/derpflood/main.go b/controlplane/hack/e2e/images/derpflood/main.go
+index b078df95..6830b9a0 100644
+--- a/controlplane/hack/e2e/images/derpflood/main.go
++++ b/controlplane/hack/e2e/images/derpflood/main.go
+@@ -7,12 +7,22 @@
+ // It prints one JSON summary line on stdout and exits 0 when it ran to the
+ // end; the harness judges the operator, not this program's counts.
+ //
++// With -key-file it is the registered-key relay probe of the lifecycle
++// scenarios LC-1 and LC-4 (OpenSpec change lifecycle-acceptance): every
++// connection uses the node private key read from that file (the key of a
++// client registered in a tenant, "privkey:<64 hex>"), one per wave, with
++// -wave-gap between waves, and the summary names the matching public node
++// key so the harness can check which key was probed. The private key is
++// never printed. Upstream derpprobe always generates fresh keys, so it
++// cannot probe a registered one.
++//
+ // This directory is its own Go module (go.mod without requirements): the
+ // image build resolves tailscale.com at the version of the repository root
+ // go.mod, and the controlplane module's ./... never compiles it.
+ package main
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"flag"
+@@ -42,6 +52,8 @@ type summary struct {
+ 	// connection reached the derper is diagnosable. It names the URL and
+ 	// the dial or TLS failure; node keys are fresh and never registered.
+ 	FirstConnectError string `json:"firstConnectError,omitempty"`
++	// NodeKey is the public node key probed with -key-file ("" otherwise).
++	NodeKey string `json:"nodeKey,omitempty"`
+ }
+ 
+ type counters struct {
+@@ -65,13 +77,29 @@ func main() {
+ 	minDuration := flag.Duration("min-duration", 0,
+ 		"Keep starting waves (at least -waves of them) until this much time has passed. "+
+ 			"A derper refuses unregistered keys within milliseconds, so without it the flood is over before anything can join during it.")
+-	waveGap := flag.Duration("wave-gap", time.Second, "Pause between waves started only to fill -min-duration.")
++	waveGap := flag.Duration("wave-gap", time.Second,
++		"Pause between waves started only to fill -min-duration; with -key-file, the pause between every two waves.")
++	keyFile := flag.String("key-file", "",
++		"File holding a node private key (privkey:<64 hex>) used for every connection instead of fresh keys.")
+ 	flag.Parse()
+ 
+ 	if *n < 1 || *waves < 1 {
+ 		log.Fatalf("derpflood: -n and -waves must be >= 1")
+ 	}
+ 
++	newKey := key.NewNode
++	nodeKey := ""
++
++	if *keyFile != "" {
++		priv, err := loadNodeKey(*keyFile)
++		if err != nil {
++			log.Fatalf("derpflood: %v", err)
++		}
++
++		newKey = func() key.NodePrivate { return priv }
++		nodeKey = priv.Public().String()
++	}
++
+ 	netMon := netmon.NewStatic()
+ 	quiet := func(string, ...any) {}
+ 	start := time.Now()
+@@ -80,7 +108,7 @@ func main() {
+ 
+ 	ran := 0
+ 	for ran < *waves || time.Since(start) < *minDuration {
+-		if ran >= *waves {
++		if ran >= *waves || (*keyFile != "" && ran > 0) {
+ 			time.Sleep(*waveGap)
+ 		}
+ 		ran++
+@@ -92,7 +120,7 @@ func main() {
+ 
+ 			go func() {
+ 				defer wg.Done()
+-				one(*url, *timeout, *hold, netMon, quiet, &c)
++				one(newKey(), *url, *timeout, *hold, netMon, quiet, &c)
+ 			}()
+ 		}
+ 
+@@ -110,6 +138,7 @@ func main() {
+ 		DurationSec: int64(time.Since(start).Seconds()),
+ 
+ 		FirstConnectError: c.firstErr,
++		NodeKey:           nodeKey,
+ 	}
+ 
+ 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+@@ -118,14 +147,29 @@ func main() {
+ 	}
+ }
+ 
+-// one connects with a fresh node key and waits for the server's first
+-// message: ServerInfo means admitted; an error after the connect means the
+-// derper closed the connection (refused by /verify, rate limited or
+-// overloaded, all of which deny).
+-func one(url string, timeout, hold time.Duration, netMon *netmon.Monitor, logf func(string, ...any), c *counters) {
++// loadNodeKey reads a node private key in its text form (privkey:<hex>).
++func loadNodeKey(path string) (key.NodePrivate, error) {
++	b, err := os.ReadFile(path) //nolint:gosec // G304: the path is a flag of this test tool.
++	if err != nil {
++		return key.NodePrivate{}, fmt.Errorf("read -key-file: %w", err)
++	}
++
++	var priv key.NodePrivate
++	if err := priv.UnmarshalText(bytes.TrimSpace(b)); err != nil {
++		return key.NodePrivate{}, fmt.Errorf("parse -key-file: %w", err)
++	}
++
++	return priv, nil
++}
++
++// one connects with node key priv (fresh, or the -key-file key) and waits
++// for the server's first message: ServerInfo means admitted; an error
++// after the connect means the derper closed the connection (refused by
++// /verify, rate limited or overloaded, all of which deny).
++func one(priv key.NodePrivate, url string, timeout, hold time.Duration, netMon *netmon.Monitor, logf func(string, ...any), c *counters) {
+ 	c.attempted.Add(1)
+ 
+-	dc, err := derphttp.NewClient(key.NewNode(), url, logf, netMon)
++	dc, err := derphttp.NewClient(priv, url, logf, netMon)
+ 	if err != nil {
+ 		c.connectFailed(err)
+ 
+diff --git a/controlplane/hack/e2e/images/headscale.Dockerfile b/controlplane/hack/e2e/images/headscale.Dockerfile
+index 3ce02341..b3a924c7 100644
+--- a/controlplane/hack/e2e/images/headscale.Dockerfile
++++ b/controlplane/hack/e2e/images/headscale.Dockerfile
+@@ -12,6 +12,12 @@
+ # Build from the repository root (run.sh does this):
+ #   docker build -f controlplane/hack/e2e/images/headscale.Dockerfile \
+ #     -t <registry>/headscale-dev:e2e .
++#
++# E2E_BUILD_LABEL (lifecycle-acceptance LC-5): the harness builds this file
++# twice from the same tree, with E2E_BUILD_LABEL=a (tag e2e, the operator
++# default) and E2E_BUILD_LABEL=b (tag e2e-b, the upgrade target). The label
++# is the only difference, so the binaries are identical and the image
++# digests differ.
+ ARG GO_VERSION=1.27.4
+ 
+ FROM docker.io/library/golang:${GO_VERSION} AS build
+@@ -24,6 +30,8 @@ RUN go build -trimpath -ldflags="-s -w" \
+       -o /out/headscale ./cmd/headscale
+ 
+ FROM gcr.io/distroless/base-debian13
++ARG E2E_BUILD_LABEL=a
++LABEL tools.know-me.e2e.build="${E2E_BUILD_LABEL}"
+ COPY --from=build /out/headscale /ko-app/headscale
+ ENV PATH=/ko-app:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ ENTRYPOINT ["/ko-app/headscale"]
+diff --git a/controlplane/hack/e2e/lib/bringup.sh b/controlplane/hack/e2e/lib/bringup.sh
+index 544a6187..02384150 100644
+--- a/controlplane/hack/e2e/lib/bringup.sh
++++ b/controlplane/hack/e2e/lib/bringup.sh
+@@ -129,10 +129,11 @@ registry_digest() {
+ 		tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}'
+ }
+ 
+-# local_push_digest NAME: the digest the local Docker daemon recorded for
+-# localhost:${REGISTRY_PORT}/NAME when it pushed it (RepoDigests).
++# local_push_digest NAME [TAG]: the digest the local Docker daemon recorded
++# for localhost:${REGISTRY_PORT}/NAME:TAG (default e2e) when it pushed it
++# (RepoDigests).
+ local_push_digest() {
+-	docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "localhost:${REGISTRY_PORT}/$1:e2e" 2>/dev/null |
++	docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "localhost:${REGISTRY_PORT}/$1:${2:-e2e}" 2>/dev/null |
+ 		sed -n "s|^localhost:${REGISTRY_PORT}/$1@\(sha256:[a-f0-9]\{64\}\)\$|\1|p" | head -n 1
+ }
+ 
+@@ -141,28 +142,31 @@ local_push_digest() {
+ # push produced; the registry must serve the same digest for the tag, or
+ # the step fails (review 6.4 N4: a digest read back from the tag alone
+ # would pin whatever another writer pushed in between). Both digests are
+-# recorded.
++# recorded. BUILD_TAG (default e2e) is the tag pushed and checked; the
++# second headscale build of LC-5 uses e2e-b in the same repository.
+ build_push() {
+-	local name=$1 ctx=$2 file=$3 digest local_digest
++	local name=$1 ctx=$2 file=$3 digest local_digest tag=${BUILD_TAG:-e2e}
+ 	shift 3
+-	local host_ref="localhost:${REGISTRY_PORT}/${name}:e2e"
++	local host_ref="localhost:${REGISTRY_PORT}/${name}:${tag}"
+ 	run_cmd --timeout 2400 -- docker build -f "${file}" "$@" -t "${host_ref}" "${ctx}"
+ 	if ((RC != 0)); then STEP_NOTE="docker build ${name} failed"; return 1; fi
+ 	run_cmd --timeout 600 -- docker push "${host_ref}"
+ 	if ((RC != 0)); then STEP_NOTE="docker push ${name} failed"; return 1; fi
+-	local_digest=$(local_push_digest "${name}")
+-	digest=$(registry_digest "${name}" e2e)
++	local_digest=$(local_push_digest "${name}" "${tag}")
++	digest=$(registry_digest "${name}" "${tag}")
+ 	if [[ ! ${local_digest} =~ ^sha256:[a-f0-9]{64}$ || ! ${digest} =~ ^sha256:[a-f0-9]{64}$ || ${digest} != "${local_digest}" ]]; then
+-		jq -cn --arg n "${name}" --arg l "${local_digest}" --arg d "${digest}" --arg f "${file}" \
+-			'{name: $n, localDigest: $l, registryDigest: $d, digestsMatch: false, dockerfile: $f, builtFrom: "this tree"}' \
++		jq -cn --arg n "${name}" --arg t "${tag}" --arg l "${local_digest}" --arg d "${digest}" --arg f "${file}" \
++			'{name: $n, tag: $t, localDigest: $l, registryDigest: $d, digestsMatch: false, dockerfile: $f, builtFrom: "this tree"}' \
+ 			>>"${RUN_DIR}/images-built.jsonl"
+ 		STEP_NOTE="${name}: local push digest '${local_digest}' and registry digest '${digest}' are missing or differ"
+ 		return 1
+ 	fi
+ 	IMG_REF="k3d-${REGISTRY_NAME}:${REGISTRY_PORT}/${name}@${digest}"
+-	jq -cn --arg n "${name}" --arg r "${IMG_REF}" --arg d "${digest}" --arg l "${local_digest}" --arg f "${file}" \
+-		'{name: $n, ref: $r, digest: $d, localDigest: $l, registryDigest: $d, digestsMatch: true,
+-		  pinnedBy: "local-push-digest==registry-digest", dockerfile: $f, builtFrom: "this tree"}' >>"${RUN_DIR}/images-built.jsonl"
++	jq -cn --arg n "${name}" --arg t "${tag}" --arg r "${IMG_REF}" --arg d "${digest}" --arg l "${local_digest}" --arg f "${file}" \
++		--arg label "${BUILD_LABEL:-}" \
++		'{name: $n, tag: $t, ref: $r, digest: $d, localDigest: $l, registryDigest: $d, digestsMatch: true,
++		  pinnedBy: "local-push-digest==registry-digest", dockerfile: $f, builtFrom: "this tree"}
++		 + (if $label == "" then {} else {buildLabel: $label} end)' >>"${RUN_DIR}/images-built.jsonl"
+ 	return 0
+ }
+ 
+@@ -170,8 +174,20 @@ build_images() {
+ 	TAILSCALE_GO_VERSION=$(awk '$1 == "tailscale.com" {print $2; exit}' "${REPO}/go.mod")
+ 	if [[ -z ${TAILSCALE_GO_VERSION} ]]; then STEP_NOTE="tailscale.com not found in go.mod"; return 1; fi
+ 
+-	build_push headscale-dev "${REPO}" "${E2E_DIR}/images/headscale.Dockerfile" || return 1
++	BUILD_LABEL=a build_push headscale-dev "${REPO}" "${E2E_DIR}/images/headscale.Dockerfile" \
++		--build-arg E2E_BUILD_LABEL=a || return 1
+ 	HEADSCALE_REF=${IMG_REF}
++	# LC-5: the same tree with a distinct build label, pushed to the same
++	# repository (tag e2e-b), so --allowed-image-repositories at its default
++	# (the repository of --headscale-image) admits it and only the digest
++	# differs. Both digests are freshness keys (images-built.jsonl).
++	BUILD_TAG=e2e-b BUILD_LABEL=b build_push headscale-dev "${REPO}" "${E2E_DIR}/images/headscale.Dockerfile" \
++		--build-arg E2E_BUILD_LABEL=b || return 1
++	HEADSCALE2_REF=${IMG_REF}
++	if [[ ${HEADSCALE2_REF#*@} == "${HEADSCALE_REF#*@}" ]]; then
++		STEP_NOTE="the second headscale build (label b) has the same digest as the first; LC-5 needs a different one"
++		return 1
++	fi
+ 	build_push headscale-controlplane "${REPO}" "${REPO}/controlplane/Dockerfile" || return 1
+ 	OPERATOR_REF=${IMG_REF}
+ 	build_push derper-dev "${REPO}/controlplane/hack/derper" "${REPO}/controlplane/hack/derper/Dockerfile" \
+@@ -361,6 +377,9 @@ ${config_patch}
+   - path: apiserver-egress.yaml
+   # Harness-only: the operator logs each /verify decision at V(1) with the
+   # node-key prefix; SC-7 needs "a verify call per connecting node".
++  # Lifecycle flags of the e2e run (lifecycle-acceptance design decision
++  # 2): a 90s grace period so purges finish within the run, and quarantine
++  # in force for the whole run. Two replicas come from deploy/base.
+   - target:
+       kind: Deployment
+       name: controlplane-operator
+@@ -368,6 +387,12 @@ ${config_patch}
+       - op: add
+         path: /spec/template/spec/containers/0/args/-
+         value: --zap-log-level=debug
++      - op: add
++        path: /spec/template/spec/containers/0/args/-
++        value: --deletion-grace-period=${E2E_DELETION_GRACE}
++      - op: add
++        path: /spec/template/spec/containers/0/args/-
++        value: --prefix-quarantine=${E2E_PREFIX_QUARANTINE}
+ EOF
+ 	if ! base_uses_config_generator; then
+ 		cat >"${OVERLAY}/operator-config.yaml" <<EOF
+@@ -487,12 +512,36 @@ dns_resolves() {
+ # ---------------------------------------------------------------------------
+ # Tenants and clients.
+ 
++# tenant_has_prefixes NAME: status carries both prefixes.
++tenant_has_prefixes() {
++	[[ -n $(k get tenant "$1" -o 'jsonpath={.status.ipv4Prefix}' 2>/dev/null) &&
++		-n $(k get tenant "$1" -o 'jsonpath={.status.ipv6Prefix}' 2>/dev/null) ]]
++}
++
++# apply_tenants: alpha and bravo, then (once both hold their prefixes)
++# gamma, the tenant LC-1..LC-3 delete. Created right after alpha and bravo,
++# gamma takes the next-lowest slots; LC-3 nevertheless reads the actual
++# ledger instead of assuming it.
+ apply_tenants() {
+ 	run_cmd -- kubectl --context "${KCTX}" apply -f "${E2E_DIR}/manifests/tenants.yaml"
+ 	if ((RC != 0)); then STEP_NOTE="apply tenants alpha and bravo"; return 1; fi
++	if ! poll 600 5 tenant_has_prefixes alpha || ! poll 600 5 tenant_has_prefixes bravo; then
++		STEP_NOTE="alpha or bravo got no address prefixes within 600s"
++		return 1
++	fi
++	create_tenant gamma || { STEP_NOTE="apply tenant gamma"; return 1; }
+ 	return 0
+ }
+ 
++# create_tenant NAME [TEMPLATE]: apply a Tenant from a template
++# (__NAME__ substituted; default manifests/lc-tenant.yaml).
++create_tenant() {
++	local name=$1 src=${2:-${E2E_DIR}/manifests/lc-tenant.yaml}
++	sed "s|__NAME__|${name}|g" "${src}" >"${WORK}/tenant-${name}.yaml"
++	run_cmd -- kubectl --context "${KCTX}" apply -f "${WORK}/tenant-${name}.yaml"
++	((RC == 0))
++}
++
+ # Admin keys are read once SC-1 has seen the tenants Ready.
+ ALPHA_ADMIN=""
+ BRAVO_ADMIN=""
+@@ -567,18 +616,36 @@ mint_preauth() {
+ 	rm -f "${API_BODY}" "${OUT}"
+ }
+ 
+-# key_secret NAME VALUE: Secret NAME in e2e-clients with key authkey,
+-# created from a private file (never argv) and labelled
+-# e2e.know-me.tools/key=true, so finish() deletes any that an early return
+-# or an abort left behind (review 6.4 N6).
++# key_secret NAME VALUE: Secret NAME in e2e-clients with key authkey and
++# label e2e.know-me.tools/key=true, created labelled in ONE server-side
++# apply from a mode-600 manifest (security review lifecycle R-07: creating
++# it and labelling it in a second step left an unlabelled key Secret behind
++# when the run aborted in between). The value reaches the manifest through
++# jq --rawfile from a mode-600 file, never argv; server-side apply keeps no
++# last-applied-configuration annotation, so the key is not copied into the
++# object's metadata. finish() deletes every labelled Secret, and every
++# e2e-clients Secret named *-key, that an early return or an abort left
++# behind (review 6.4 N6).
+ key_secret() {
+-	local f="${WORK}/key-${RANDOM}${RANDOM}"
+-	(umask 077 && printf '%s' "$2" >"${f}")
+-	k -n e2e-clients delete secret "$1" --ignore-not-found >/dev/null 2>&1
+-	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients create secret generic "$1" --from-file=authkey="${f}"
++	local f="${WORK}/key-${RANDOM}${RANDOM}" m="${WORK}/key-secret-${RANDOM}${RANDOM}.json" mrc
++	(
++		umask 077
++		printf '%s' "$2" >"${f}"
++		jq -n --arg n "$1" --rawfile v "${f}" \
++			'{apiVersion: "v1", kind: "Secret", type: "Opaque",
++			  metadata: {name: $n, namespace: "e2e-clients", labels: {"e2e.know-me.tools/key": "true"}},
++			  data: {authkey: ($v | @base64)}}' >"${m}"
++	)
++	mrc=$?
+ 	rm -f "${f}"
+-	((RC == 0)) || return 1
+-	run_cmd -- kubectl --context "${KCTX}" -n e2e-clients label secret "$1" e2e.know-me.tools/key=true --overwrite
++	if ((mrc != 0)); then
++		rm -f "${m}"
++		return 1
++	fi
++	# A leftover of an earlier use goes first, so no stale field survives.
++	k -n e2e-clients delete secret "$1" --ignore-not-found >/dev/null 2>&1
++	run_cmd -- kubectl --context "${KCTX}" apply --server-side --force-conflicts --field-manager=e2e-harness -f "${m}"
++	rm -f "${m}"
+ 	if ((RC != 0)); then
+ 		drop_key_secret "$1"
+ 		return 1
+@@ -642,6 +709,13 @@ join_clients() {
+ 	start_client alpha-c2 alpha "${key}" || { STEP_NOTE="alpha-c2 did not reach Running"; return 1; }
+ 	key=$(mint_preauth bravo) || { STEP_NOTE="minting a bravo pre-auth key failed"; return 1; }
+ 	start_client bravo-c2 bravo "${key}" || { STEP_NOTE="bravo-c2 did not reach Running"; return 1; }
++	# gamma-c1 (lifecycle-acceptance design decision 1): the registered
++	# client whose key LC-1 probes the relay with.
++	run_cmd --timeout 960 -- kubectl --context "${KCTX}" wait tenant/gamma --for=condition=Ready --timeout=900s
++	((RC == 0)) || { STEP_NOTE="tenant gamma not Ready within 900s"; return 1; }
++	register_tenant_secrets gamma
++	key=$(secret_value tenant-gamma tenant-preauth preauth-key) || { STEP_NOTE="Secret tenant-gamma/tenant-preauth unreadable"; return 1; }
++	start_client gamma-c1 gamma "${key}" || { STEP_NOTE="gamma-c1 did not reach Running"; return 1; }
+ 	unset key
+ 	return 0
+ }
+diff --git a/controlplane/hack/e2e/lib/common.sh b/controlplane/hack/e2e/lib/common.sh
+index f353fa27..93fe0cdd 100644
+--- a/controlplane/hack/e2e/lib/common.sh
++++ b/controlplane/hack/e2e/lib/common.sh
+@@ -55,6 +55,7 @@ redact() {
+ 		s/(Authorization:\s*Bearer\s+)[^\s"\\,]+/$1\[REDACTED]/gi;
+ 		s/(PGPASSWORD=)[^\s"\\,]+/$1\[REDACTED]/g;
+ 		s/(TS_AUTHKEY=)[^\s"\\,]+/$1\[REDACTED]/g;
++		s/privkey:[0-9a-f]{64}/privkey:[REDACTED]/g;
+ 	'
+ }
+ 
+@@ -63,6 +64,11 @@ redact() {
+ # a leak; display prefixes ("hskey-api-<12 hex>") do not match it.
+ HSKEY_SHAPE='hskey-(api|auth|client|oauthtok)-[0-9a-f]{12}-[0-9a-f]{64}'
+ 
++# PRIVKEY_SHAPE: a tailscale private key in text form (node or machine).
++# LC-1 and LC-4 read a registered client's node private key for the relay
++# probe; evidence_scan treats any match as a leak.
++PRIVKEY_SHAPE='privkey:[0-9a-f]{64}'
++
+ # redact_in_place FILE: rewrite FILE through redact().
+ redact_in_place() {
+ 	local f=$1
+@@ -77,16 +83,18 @@ save_evidence() {
+ 
+ # evidence_scan PATH...: print every regular file under PATH... that holds
+ # a registered secret (plain or base64, at least 6 characters, the same
+-# floor as redact()) or an hskey-shaped string. Returns 0 when nothing is
+-# found, 1 on a hit, 2 when the scan itself could not run.
++# floor as redact()) or an hskey-shaped string. Binary files are scanned
++# too (grep -a; security review lifecycle R-08): a key copied into an
++# archive or a non-UTF-8 log must not pass unseen. Returns 0 when nothing
++# is found, 1 on a hit, 2 when the scan itself could not run.
+ evidence_scan() {
+ 	local list="${WORK}/scan-secrets" hits="${WORK}/scan-hits" rc=0
+ 	awk 'length($0) >= 6' "${WORK}/secrets" >"${list}" 2>/dev/null || return 2
+ 	: >"${hits}"
+ 	if [[ -s ${list} ]]; then
+-		grep -rIlF -f "${list}" -- "$@" >>"${hits}" 2>/dev/null
++		grep -rlaF -f "${list}" -- "$@" >>"${hits}" 2>/dev/null
+ 	fi
+-	grep -rIlE -- "${HSKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
++	grep -rlaE -- "${HSKEY_SHAPE}|${PRIVKEY_SHAPE}" "$@" >>"${hits}" 2>/dev/null
+ 	rm -f "${list}"
+ 	if [[ -s ${hits} ]]; then
+ 		sort -u "${hits}"
+@@ -193,22 +201,20 @@ run_with_timeout() {
+ 	RC=$?
+ }
+ 
+-# delete_tenant NAME: delete a Tenant the harness created (re-review 6.6,
+-# NB2). The operator's deletion-guard finalizer is never removed by the
+-# operator (deletion is unsupported), so a waiting delete never returns.
+-# The delete is issued first, without waiting: once deletionTimestamp is
+-# set the operator can no longer re-add the finalizer, which it would do
+-# to a live Tenant between a finalizer patch and the delete. Then the
+-# finalizer is dropped and the Tenant must be gone within 60s. Idempotent:
+-# a missing Tenant succeeds. Namespace, database and other tenant
+-# resources are left for the caller.
++# delete_tenant NAME [TIMEOUT]: delete a Tenant the harness created through
++# the operator (lifecycle-acceptance: real deletion; re-review 6.6 NB2
++# re-verified). `kubectl delete tenant` is issued without waiting, then the
++# Tenant must be gone within TIMEOUT seconds (default: the grace period
++# plus 210s for the purge). Finalizers are never edited: the operator
++# quiesces, keeps everything for the grace period, purges what it owns
++# (skipping what it does not) and removes its own finalizer. Idempotent: a
++# missing Tenant succeeds.
+ delete_tenant() {
++	local timeout=${2:-$((GRACE_SECONDS + 210))}
+ 	k get tenant "$1" >/dev/null 2>&1 || return 0
+ 	run_cmd -- kubectl --context "${KCTX}" delete tenant "$1" --ignore-not-found --wait=false
+ 	((RC == 0)) || return 1
+-	run_cmd -- kubectl --context "${KCTX}" patch tenant "$1" --type=merge -p '{"metadata":{"finalizers":null}}'
+-	if ((RC != 0)) && ! grep -q 'NotFound' "${ERR}"; then return 1; fi
+-	poll 60 2 tenant_absent "$1"
++	poll "${timeout}" 5 tenant_absent "$1"
+ }
+ 
+ # tenant_absent NAME: true when the Tenant no longer exists.
+@@ -321,14 +327,18 @@ run_scenario() {
+ 	if [[ ${ov} == MISSING ]]; then part "${id}" oracle BLOCKED "harness" "oracle result not recorded"; ov=BLOCKED; fi
+ 	if [[ ${cv} == MISSING ]]; then part "${id}" negativeControl BLOCKED "harness" "negative control result not recorded"; cv=BLOCKED; fi
+ 
++	# PASS only when both parts are PASS. INCONCLUSIVE (LC-7: the leader
++	# kill missed the purge window on every attempt) is never PASS.
+ 	if [[ ${ov} == FAIL || ${cv} == FAIL ]]; then
+ 		verdict=FAIL
+ 	elif [[ ${ov} == BLOCKED || ${cv} == BLOCKED ]]; then
+ 		verdict=BLOCKED
+-	elif [[ ${ov} == NOT_EXERCISED || ${cv} == NOT_EXERCISED ]]; then
+-		verdict=NOT_EXERCISED
+-	else
++	elif [[ ${ov} == INCONCLUSIVE || ${cv} == INCONCLUSIVE ]]; then
++		verdict=INCONCLUSIVE
++	elif [[ ${ov} == PASS && ${cv} == PASS ]]; then
+ 		verdict=PASS
++	else
++		verdict=NOT_EXERCISED
+ 	fi
+ 
+ 	jq -n --arg id "${id}" --arg name "${name}" --arg v "${verdict}" --arg started "${started}" \
+@@ -349,7 +359,11 @@ run_scenario() {
+ 	# every other scenario, so its FAIL stops it too. BLOCKED isolation
+ 	# scenarios also stop: later results would be unjudgeable. Any SEC
+ 	# check FAIL stops the run (contract digest 2d31e402); the remaining
+-	# SEC checks are recorded NOT_EXERCISED.
++	# SEC checks are recorded NOT_EXERCISED. SEC-9..SEC-13 (lifecycle)
++	# follow the same rule. Lifecycle scenarios (LC-*) do not stop the run:
++	# each later one checks its own preconditions, and the overall verdict
++	# requires every scenario to PASS anyway. A failed restore of SEC-13's
++	# policy binding stops the run (lifecycle_restore_failed).
+ 	if [[ ${STOP} == false ]]; then
+ 		case "${id}:${verdict}" in
+ 		SC-1:FAIL | SC-1:BLOCKED | SC-4:FAIL | SC-5:FAIL | SC-6:FAIL | SC-7:FAIL | SC-11:FAIL | \

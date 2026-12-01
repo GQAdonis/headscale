@@ -1,0 +1,1191 @@
+diff --git a/controlplane/internal/verify/cache.go b/controlplane/internal/verify/cache.go
+new file mode 100644
+index 00000000..722dcff6
+--- /dev/null
++++ b/controlplane/internal/verify/cache.go
+@@ -0,0 +1,100 @@
++package verify
++
++import (
++	"sync"
++	"time"
++)
++
++// admitCache remembers admit decisions only, per node key, for a short TTL
++// (design decision 4). Denies are never stored, so a node that registers
++// after being denied is admitted on its next attempt.
++//
++// The TTL bounds reconnects only (security review 6.4, M1): a key removed
++// from its tenant may reconnect from the cache until its entry expires, but
++// the derper verifies a client only when it connects, so a session already
++// established survives the removal until it disconnects, cache or not. See
++// MaxCacheTTL for the full bound and how to force re-verification.
++//
++// The cache is bounded: when full, expired entries are swept and, if it is
++// still full, the new admit is simply not cached (the next request fans out
++// again). It never evicts live entries early, so its size cannot be used to
++// flush other keys' entries.
++type admitCache struct {
++	ttl        time.Duration
++	maxEntries int
++	now        func() time.Time
++
++	mu      sync.Mutex
++	entries map[string]time.Time // node key -> expiry
++}
++
++func newAdmitCache(ttl time.Duration, maxEntries int, now func() time.Time) *admitCache {
++	return &admitCache{
++		ttl:        ttl,
++		maxEntries: maxEntries,
++		now:        now,
++		entries:    make(map[string]time.Time),
++	}
++}
++
++// enabled reports whether caching is on (TTL and size both positive).
++func (c *admitCache) enabled() bool {
++	return c.ttl > 0 && c.maxEntries > 0
++}
++
++// admitted reports whether nodeKey has an unexpired admit.
++func (c *admitCache) admitted(nodeKey string) bool {
++	if !c.enabled() {
++		return false
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	expiry, ok := c.entries[nodeKey]
++	if !ok {
++		return false
++	}
++
++	if !c.now().Before(expiry) {
++		delete(c.entries, nodeKey)
++
++		return false
++	}
++
++	return true
++}
++
++// storeAdmit records an admit for nodeKey.
++func (c *admitCache) storeAdmit(nodeKey string) {
++	if !c.enabled() {
++		return
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	now := c.now()
++
++	if _, exists := c.entries[nodeKey]; !exists && len(c.entries) >= c.maxEntries {
++		for k, expiry := range c.entries {
++			if !now.Before(expiry) {
++				delete(c.entries, k)
++			}
++		}
++
++		if len(c.entries) >= c.maxEntries {
++			return
++		}
++	}
++
++	c.entries[nodeKey] = now.Add(c.ttl)
++}
++
++// len is the number of stored entries, expired ones included.
++func (c *admitCache) len() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	return len(c.entries)
++}
+diff --git a/controlplane/internal/verify/fanout.go b/controlplane/internal/verify/fanout.go
+new file mode 100644
+index 00000000..dac77753
+--- /dev/null
++++ b/controlplane/internal/verify/fanout.go
+@@ -0,0 +1,471 @@
++package verify
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"math/rand/v2"
++	"net"
++	"net/http"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/go-logr/logr"
++)
++
++// DerperVerifyTimeout is the derper's own, fixed timeout for one
++// verify-client-url call (tailscale.com/derp/derpserver). The fan-out's
++// overall deadline must stay below it so the derper always receives an
++// answer rather than timing out on its own.
++const DerperVerifyTimeout = 5 * time.Second
++
++// MaxCacheTTL bounds the admit cache TTL.
++//
++// It is not the whole revocation bound (security review 6.4, M1). The
++// derper checks admission only when a client connects: a node removed from
++// its tenant keeps any DERP session it already holds until it disconnects,
++// and may reconnect from the admit cache for up to the TTL (default 10s,
++// at most this value). headscale's /verify also admits every registered
++// node, expired ones included (hscontrol/handlers.go, VerifyHandler), so
++// expiring a node does not revoke relay access; deleting it does, at the
++// next connect. To force re-verification of every session, restart the
++// derper: kubectl -n controlplane-derp rollout restart deployment/derper.
++const MaxCacheTTL = time.Minute
++
++// Defaults for Config, used by the operator flags.
++const (
++	DefaultTenantTimeout = 2 * time.Second
++	DefaultDeadline      = 4 * time.Second
++	DefaultConcurrency   = 16
++	DefaultCacheTTL      = 10 * time.Second
++	DefaultCacheSize     = 10000
++	// DefaultGlobalInflight caps concurrent fan-outs across all requests.
++	DefaultGlobalInflight = 64
++	// DefaultPerSourceRate and DefaultPerSourceBurst rate-limit decisions
++	// per client address.
++	DefaultPerSourceRate  = 2.0
++	DefaultPerSourceBurst = 10
++)
++
++// Target is one Ready tenant's headscale /verify endpoint.
++type Target struct {
++	// Tenant is the tenant name (logs only).
++	Tenant string
++	// URL is the full verify URL, http://headscale.tenant-<name>.svc:8080/verify.
++	URL string
++}
++
++// TenantLister lists the Ready tenants to ask.
++type TenantLister interface {
++	ReadyTenants(ctx context.Context) ([]Target, error)
++}
++
++// Config bounds the fan-out.
++type Config struct {
++	// TenantTimeout bounds each tenant call.
++	TenantTimeout time.Duration
++	// Deadline bounds the whole decision; it must be below
++	// DerperVerifyTimeout and at least TenantTimeout.
++	Deadline time.Duration
++	// Concurrency caps simultaneous tenant calls per decision.
++	Concurrency int
++	// CacheTTL is how long an admit is remembered; 0 disables the cache.
++	CacheTTL time.Duration
++	// CacheSize caps cached admits; 0 disables the cache.
++	CacheSize int
++	// GlobalInflight caps fan-outs in progress across every request
++	// (security review 6.4, H2). A request arriving while it is reached is
++	// denied immediately (reason overloaded) instead of queueing, so a flood
++	// of unknown keys cannot grow goroutines and memory without bound.
++	GlobalInflight int
++	// PerSourceRate and PerSourceBurst rate-limit decisions per client
++	// address; over the limit a request is denied without a fan-out
++	// (reason rate_limited). Cached admits are not limited.
++	PerSourceRate  float64
++	PerSourceBurst int
++}
++
++// DefaultConfig returns the defaults above.
++func DefaultConfig() Config {
++	return Config{
++		TenantTimeout:  DefaultTenantTimeout,
++		Deadline:       DefaultDeadline,
++		Concurrency:    DefaultConcurrency,
++		CacheTTL:       DefaultCacheTTL,
++		CacheSize:      DefaultCacheSize,
++		GlobalInflight: DefaultGlobalInflight,
++		PerSourceRate:  DefaultPerSourceRate,
++		PerSourceBurst: DefaultPerSourceBurst,
++	}
++}
++
++// ErrInvalidConfig is returned by Config.Validate.
++var ErrInvalidConfig = errors.New("verify: invalid fan-out configuration")
++
++// Validate checks the bounds the design requires.
++func (c Config) Validate() error {
++	switch {
++	case c.TenantTimeout <= 0:
++		return fmt.Errorf("%w: tenant timeout %s must be positive", ErrInvalidConfig, c.TenantTimeout)
++	case c.Deadline < c.TenantTimeout:
++		return fmt.Errorf("%w: deadline %s is shorter than the tenant timeout %s", ErrInvalidConfig, c.Deadline, c.TenantTimeout)
++	case c.Deadline >= DerperVerifyTimeout:
++		return fmt.Errorf("%w: deadline %s must be below the derper's %s verify timeout", ErrInvalidConfig, c.Deadline, DerperVerifyTimeout)
++	case c.Concurrency < 1:
++		return fmt.Errorf("%w: concurrency %d must be at least 1", ErrInvalidConfig, c.Concurrency)
++	case c.CacheTTL < 0 || c.CacheTTL > MaxCacheTTL:
++		return fmt.Errorf("%w: cache TTL %s outside 0-%s", ErrInvalidConfig, c.CacheTTL, MaxCacheTTL)
++	case c.CacheSize < 0:
++		return fmt.Errorf("%w: cache size %d must not be negative", ErrInvalidConfig, c.CacheSize)
++	case c.GlobalInflight < 1:
++		return fmt.Errorf("%w: global in-flight limit %d must be at least 1", ErrInvalidConfig, c.GlobalInflight)
++	case !(c.PerSourceRate > 0): // written this way to reject NaN too
++		return fmt.Errorf("%w: per-source rate %g must be positive", ErrInvalidConfig, c.PerSourceRate)
++	case c.PerSourceBurst < 1:
++		return fmt.Errorf("%w: per-source burst %d must be at least 1", ErrInvalidConfig, c.PerSourceBurst)
++	}
++
++	return nil
++}
++
++// Decision is the fan-out's answer for one request.
++type Decision struct {
++	// Allow is sent to the derper.
++	Allow bool
++	// Reason is one of the Reason* constants.
++	Reason string
++	// FailReason is set when Reason is ReasonFailClosed: the most severe
++	// failure (an Outcome* failure kind).
++	FailReason string
++}
++
++// Fanout decides admit requests by asking every Ready tenant. It is safe
++// for concurrent use and serves as the /verify http.Handler.
++type Fanout struct {
++	lister   TenantLister
++	client   *http.Client
++	cfg      Config
++	cache    *admitCache
++	limiter  *sourceLimiter
++	inflight chan struct{}
++	metrics  *Metrics
++	log      logr.Logger
++	now      func() time.Time
++	// shuffle reorders a copy of the targets before every fan-out, so no
++	// tenant is always asked first or always queued last.
++	shuffle func([]Target)
++}
++
++// NewHTTPClient returns the client for tenant calls: no proxy (tenant
++// Services are cluster-internal and HTTP(S)_PROXY must not divert them),
++// no redirects (a 3xx is a non-200 failure) and bounded idle connections.
++// Per-call timeouts come from the request context.
++func NewHTTPClient() *http.Client {
++	transport := &http.Transport{
++		Proxy:                 nil,
++		DialContext:           (&net.Dialer{Timeout: DefaultTenantTimeout}).DialContext,
++		MaxIdleConns:          256,
++		MaxIdleConnsPerHost:   4,
++		IdleConnTimeout:       90 * time.Second,
++		ResponseHeaderTimeout: DefaultDeadline,
++		DisableCompression:    true,
++	}
++
++	return &http.Client{
++		Transport: transport,
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		},
++	}
++}
++
++// NewFanout validates cfg and returns a Fanout. A nil httpClient means
++// NewHTTPClient().
++func NewFanout(lister TenantLister, httpClient *http.Client, cfg Config, metrics *Metrics, log logr.Logger) (*Fanout, error) {
++	if err := cfg.Validate(); err != nil {
++		return nil, err
++	}
++
++	if lister == nil || metrics == nil {
++		return nil, fmt.Errorf("%w: lister and metrics are required", ErrInvalidConfig)
++	}
++
++	if httpClient == nil {
++		httpClient = NewHTTPClient()
++	}
++
++	return &Fanout{
++		lister:   lister,
++		client:   httpClient,
++		cfg:      cfg,
++		cache:    newAdmitCache(cfg.CacheTTL, cfg.CacheSize, time.Now),
++		limiter:  newSourceLimiter(cfg.PerSourceRate, cfg.PerSourceBurst, DefaultMaxSources),
++		inflight: make(chan struct{}, cfg.GlobalInflight),
++		metrics:  metrics,
++		log:      log,
++		now:      time.Now,
++		shuffle:  shuffleTargets,
++	}, nil
++}
++
++func shuffleTargets(targets []Target) {
++	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
++}
++
++// Decide applies the decision table (design decision 2):
++//
++//	at least one tenant admits          -> admit, outstanding calls cancelled
++//	no admit, any timeout/error/non-200 -> deny, fail-closed metric
++//	every tenant explicitly denies      -> deny
++//	no Ready tenant                     -> deny
++//
++// An unexpired cached admit short-circuits the fan-out. Denies are never
++// cached (spec "Admit-only caching": a newly registered node is admitted on
++// its next attempt). Before any fan-out, a client over its per-Source rate
++// is denied (rate_limited) and, when GlobalInflight fan-outs are already
++// running, the request is denied at once (overloaded); both are denies the
++// derper retries on reconnect.
++func (f *Fanout) Decide(ctx context.Context, req Request) Decision {
++	start := f.now()
++
++	d := f.decide(ctx, req)
++
++	f.metrics.Decisions.WithLabelValues(decisionLabel(d.Allow), d.Reason).Inc()
++
++	if d.Reason == ReasonFailClosed {
++		f.metrics.FailClosed.WithLabelValues(d.FailReason).Inc()
++	}
++
++	f.metrics.Duration.Observe(f.now().Sub(start).Seconds())
++
++	f.log.V(1).Info("verify decision",
++		"nodeKey", KeyPrefix(req.NodeKey),
++		"decision", decisionLabel(d.Allow),
++		"reason", d.Reason,
++		"failReason", d.FailReason)
++
++	return d
++}
++
++func (f *Fanout) decide(ctx context.Context, req Request) Decision {
++	if f.cache.admitted(req.NodeKey) {
++		return Decision{Allow: true, Reason: ReasonCache}
++	}
++
++	if !f.limiter.allow(req.Source, f.now()) {
++		return Decision{Reason: ReasonRateLimited}
++	}
++
++	select {
++	case f.inflight <- struct{}{}:
++		defer func() { <-f.inflight }()
++	default:
++		return Decision{Reason: ReasonOverloaded}
++	}
++
++	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
++	defer cancel()
++
++	targets, err := f.lister.ReadyTenants(ctx)
++	if err != nil {
++		f.log.Error(err, "list Ready tenants for /verify; denying (fail closed)")
++
++		return Decision{Reason: ReasonFailClosed, FailReason: OutcomeTenantList}
++	}
++
++	if len(targets) == 0 {
++		return Decision{Reason: ReasonNoTenants}
++	}
++
++	targets = slices.Clone(targets)
++	f.shuffle(targets)
++
++	d := f.fanOut(ctx, req, targets)
++	if d.Allow {
++		f.cache.storeAdmit(req.NodeKey)
++	}
++
++	return d
++}
++
++// fanOut calls targets with at most cfg.Concurrency calls in flight and
++// returns as soon as the outcome is decided. Every goroutine it starts has
++// exited when it returns.
++func (f *Fanout) fanOut(ctx context.Context, req Request, targets []Target) Decision {
++	ctx, cancel := context.WithCancel(ctx)
++
++	var wg sync.WaitGroup
++
++	// Cancel first, then wait: outstanding calls are cancelled on an early
++	// admit and no goroutine outlives the decision.
++	defer func() {
++		cancel()
++		wg.Wait()
++	}()
++
++	body := req.body()
++	// Buffered for every target so workers never block after an early return.
++	results := make(chan tenantResult, len(targets))
++	slots := make(chan struct{}, f.cfg.Concurrency)
++
++	wg.Add(1)
++
++	go func() {
++		defer wg.Done()
++
++		for _, t := range targets {
++			select {
++			case slots <- struct{}{}:
++			case <-ctx.Done():
++				return
++			}
++
++			wg.Add(1)
++
++			go func(t Target) {
++				defer wg.Done()
++				defer func() { <-slots }()
++
++				results <- tenantResult{tenant: t.Tenant, outcome: f.call(ctx, t, body)}
++			}(t)
++		}
++	}()
++
++	var received, denies int
++
++	failures := map[string]int{}
++
++	for received < len(targets) {
++		select {
++		case res := <-results:
++			received++
++
++			f.metrics.TenantCalls.WithLabelValues(res.outcome).Inc()
++
++			switch res.outcome {
++			case OutcomeAdmit:
++				f.recordAdmit(res.tenant, req)
++
++				return Decision{Allow: true, Reason: ReasonTenantAdmit}
++			case OutcomeDeny:
++				denies++
++			default:
++				failures[res.outcome]++
++			}
++		case <-ctx.Done():
++			// The overall deadline (or the derper hanging up) ends the
++			// decision; tenants that have not answered count as timeouts.
++			failures[OutcomeTimeout] += len(targets) - received
++			received = len(targets)
++		}
++	}
++
++	if len(failures) > 0 {
++		return Decision{Reason: ReasonFailClosed, FailReason: worstFailure(failures)}
++	}
++
++	return Decision{Reason: ReasonAllDeny}
++}
++
++// tenantResult is one tenant's answer.
++type tenantResult struct {
++	tenant  string
++	outcome string
++}
++
++// recordAdmit makes any-admit-wins observable (security review 6.4, M5;
++// accepted risk A2): a node key admitted by a tenant other than its own
++// shows up as an unexpected tenant in the per-tenant counter and the log.
++func (f *Fanout) recordAdmit(tenant string, req Request) {
++	f.metrics.TenantAdmits.WithLabelValues(tenant).Inc()
++	f.log.Info("verify admit", "tenant", tenant, "nodeKey", KeyPrefix(req.NodeKey))
++}
++
++// worstFailure picks the label for a fail-closed decision.
++func worstFailure(failures map[string]int) string {
++	for _, kind := range []string{OutcomeTimeout, OutcomeStatus, OutcomeError} {
++		if failures[kind] > 0 {
++			return kind
++		}
++	}
++
++	return OutcomeError
++}
++
++// call asks one tenant and classifies the answer.
++func (f *Fanout) call(ctx context.Context, t Target, body []byte) string {
++	ctx, cancel := context.WithTimeout(ctx, f.cfg.TenantTimeout)
++	defer cancel()
++
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, bytes.NewReader(body))
++	if err != nil {
++		f.log.V(1).Info("tenant /verify request", "tenant", t.Tenant, "error", err.Error())
++
++		return OutcomeError
++	}
++
++	req.Header.Set("Content-Type", "application/json")
++
++	resp, err := f.client.Do(req)
++	if err != nil {
++		return f.transportOutcome(t, err)
++	}
++	defer resp.Body.Close()
++
++	if resp.StatusCode != http.StatusOK {
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBodyBytes))
++		f.log.V(1).Info("tenant /verify status", "tenant", t.Tenant, "status", resp.StatusCode)
++
++		return OutcomeStatus
++	}
++
++	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
++	if err != nil {
++		return f.transportOutcome(t, err)
++	}
++
++	if len(raw) > MaxBodyBytes {
++		f.log.V(1).Info("tenant /verify response too large", "tenant", t.Tenant)
++
++		return OutcomeError
++	}
++
++	allow, err := parseResponse(raw)
++	if err != nil {
++		f.log.V(1).Info("tenant /verify response", "tenant", t.Tenant, "error", err.Error())
++
++		return OutcomeError
++	}
++
++	if allow {
++		return OutcomeAdmit
++	}
++
++	return OutcomeDeny
++}
++
++func (f *Fanout) transportOutcome(t Target, err error) string {
++	outcome := OutcomeError
++
++	var netErr net.Error
++	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
++		outcome = OutcomeTimeout
++	}
++
++	// Transport errors name the method and URL, never the body, so the
++	// node key cannot leak through them.
++	f.log.V(1).Info("tenant /verify call failed", "tenant", t.Tenant, "outcome", outcome, "error", err.Error())
++
++	return outcome
++}
++
++func decisionLabel(allow bool) string {
++	if allow {
++		return DecisionAdmit
++	}
++
++	return DecisionDeny
++}
+diff --git a/controlplane/internal/verify/handler.go b/controlplane/internal/verify/handler.go
+new file mode 100644
+index 00000000..aa59dbbe
+--- /dev/null
++++ b/controlplane/internal/verify/handler.go
+@@ -0,0 +1,60 @@
++package verify
++
++import (
++	"errors"
++	"io"
++	"net/http"
++)
++
++// Path is the endpoint the derper's -verify-client-url points at.
++const Path = "/verify"
++
++// ServeHTTP answers POST /verify. Every answer carries an admit-response
++// body; anything other than a validated request decided by the fan-out is
++// a deny (spec "Verify endpoint / Malformed request").
++func (f *Fanout) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodPost {
++		w.Header().Set("Allow", http.MethodPost)
++		f.reject(w, http.StatusMethodNotAllowed)
++
++		return
++	}
++
++	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
++	if err != nil {
++		status := http.StatusBadRequest
++
++		var tooLarge *http.MaxBytesError
++		if errors.As(err, &tooLarge) {
++			status = http.StatusRequestEntityTooLarge
++		}
++
++		f.reject(w, status)
++
++		return
++	}
++
++	req, err := ParseRequest(body)
++	if err != nil {
++		f.log.V(1).Info("malformed /verify request", "error", err.Error())
++		f.reject(w, http.StatusBadRequest)
++
++		return
++	}
++
++	d := f.Decide(r.Context(), req)
++	writeResponse(w, http.StatusOK, d.Allow)
++}
++
++// reject answers a request that never reached the fan-out.
++func (f *Fanout) reject(w http.ResponseWriter, status int) {
++	f.metrics.Decisions.WithLabelValues(DecisionDeny, ReasonMalformed).Inc()
++	writeResponse(w, status, false)
++}
++
++func writeResponse(w http.ResponseWriter, status int, allow bool) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	w.WriteHeader(status)
++	_, _ = w.Write(encodeResponse(allow))
++}
+diff --git a/controlplane/internal/verify/limiter.go b/controlplane/internal/verify/limiter.go
+new file mode 100644
+index 00000000..af512cf6
+--- /dev/null
++++ b/controlplane/internal/verify/limiter.go
+@@ -0,0 +1,85 @@
++package verify
++
++import (
++	"container/list"
++	"net/netip"
++	"sync"
++	"time"
++
++	"golang.org/x/time/rate"
++)
++
++// sourceLimiter rate-limits /verify decisions per client address (the
++// derper's Source field; security review 6.4, H2). One flooding client
++// cannot use up the fan-out for everyone else.
++//
++// It is bounded: at most maxSources addresses keep their own bucket, the
++// least recently seen is dropped when a new one arrives. Requests without a
++// valid Source all share one bucket, so omitting it gains nothing.
++type sourceLimiter struct {
++	limit      rate.Limit
++	burst      int
++	maxSources int
++
++	mu      sync.Mutex
++	order   *list.List // front = most recently used; values are string keys
++	entries map[string]*list.Element
++	buckets map[string]*rate.Limiter
++}
++
++// invalidSourceKey is the shared bucket for requests without a Source.
++const invalidSourceKey = "invalid"
++
++// DefaultMaxSources bounds the per-Source limiter table.
++const DefaultMaxSources = 10000
++
++func newSourceLimiter(perSecond float64, burst, maxSources int) *sourceLimiter {
++	return &sourceLimiter{
++		limit:      rate.Limit(perSecond),
++		burst:      burst,
++		maxSources: maxSources,
++		order:      list.New(),
++		entries:    make(map[string]*list.Element),
++		buckets:    make(map[string]*rate.Limiter),
++	}
++}
++
++// allow reports whether one more decision for source is within its rate at
++// time now.
++func (l *sourceLimiter) allow(source netip.Addr, now time.Time) bool {
++	key := invalidSourceKey
++	if source.IsValid() {
++		key = source.Unmap().String()
++	}
++
++	l.mu.Lock()
++	defer l.mu.Unlock()
++
++	if el, ok := l.entries[key]; ok {
++		l.order.MoveToFront(el)
++
++		return l.buckets[key].AllowN(now, 1)
++	}
++
++	if l.order.Len() >= l.maxSources {
++		oldest := l.order.Back()
++		oldKey, _ := oldest.Value.(string)
++		l.order.Remove(oldest)
++		delete(l.entries, oldKey)
++		delete(l.buckets, oldKey)
++	}
++
++	bucket := rate.NewLimiter(l.limit, l.burst)
++	l.entries[key] = l.order.PushFront(key)
++	l.buckets[key] = bucket
++
++	return bucket.AllowN(now, 1)
++}
++
++// len is the number of tracked sources.
++func (l *sourceLimiter) len() int {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++
++	return l.order.Len()
++}
+diff --git a/controlplane/internal/verify/lister.go b/controlplane/internal/verify/lister.go
+new file mode 100644
+index 00000000..4b4cba4f
+--- /dev/null
++++ b/controlplane/internal/verify/lister.go
+@@ -0,0 +1,60 @@
++package verify
++
++import (
++	"context"
++	"fmt"
++	"slices"
++	"strings"
++
++	"k8s.io/apimachinery/pkg/api/meta"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
++	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
++	"github.com/juanfont/headscale/controlplane/internal/naming"
++	"github.com/juanfont/headscale/controlplane/internal/workload"
++)
++
++// KubeTenantLister lists Ready tenants from a controller-runtime reader
++// (the manager's informer cache in the operator, so no API call per
++// request).
++type KubeTenantLister struct {
++	Reader client.Reader
++}
++
++var _ TenantLister = KubeTenantLister{}
++
++// TargetURL is the in-cluster /verify URL of a tenant's headscale Service.
++func TargetURL(tenant string) string {
++	return fmt.Sprintf("http://%s.%s.svc:%d%s",
++		workload.ServiceName, naming.Derive(tenant).Namespace, hsconfig.HTTPPort, Path)
++}
++
++// ReadyTenants returns one target per tenant whose Ready condition is True,
++// sorted by name. Names that fail validation are skipped (they cannot exist
++// past admission, but the name becomes part of a URL).
++func (l KubeTenantLister) ReadyTenants(ctx context.Context) ([]Target, error) {
++	var list tenancyv1alpha1.TenantList
++	if err := l.Reader.List(ctx, &list); err != nil {
++		return nil, fmt.Errorf("list tenants: %w", err)
++	}
++
++	targets := make([]Target, 0, len(list.Items))
++
++	for i := range list.Items {
++		t := &list.Items[i]
++		if !meta.IsStatusConditionTrue(t.Status.Conditions, tenancyv1alpha1.ConditionReady) {
++			continue
++		}
++
++		if naming.Validate(t.Name) != nil {
++			continue
++		}
++
++		targets = append(targets, Target{Tenant: t.Name, URL: TargetURL(t.Name)})
++	}
++
++	slices.SortFunc(targets, func(a, b Target) int { return strings.Compare(a.Tenant, b.Tenant) })
++
++	return targets, nil
++}
+diff --git a/controlplane/internal/verify/metrics.go b/controlplane/internal/verify/metrics.go
+new file mode 100644
+index 00000000..fb48330e
+--- /dev/null
++++ b/controlplane/internal/verify/metrics.go
+@@ -0,0 +1,107 @@
++package verify
++
++import (
++	"fmt"
++
++	"github.com/prometheus/client_golang/prometheus"
++)
++
++// Decision labels: decision is "admit" or "deny"; reason says why.
++const (
++	DecisionAdmit = "admit"
++	DecisionDeny  = "deny"
++
++	// ReasonTenantAdmit: at least one tenant admitted the node key.
++	ReasonTenantAdmit = "tenant_admit"
++	// ReasonCache: an unexpired cached admit.
++	ReasonCache = "cache"
++	// ReasonAllDeny: every Ready tenant explicitly denied.
++	ReasonAllDeny = "all_deny"
++	// ReasonFailClosed: no tenant admitted and at least one call failed.
++	ReasonFailClosed = "fail_closed"
++	// ReasonNoTenants: no tenant is Ready.
++	ReasonNoTenants = "no_tenants"
++	// ReasonMalformed: the request was rejected before any fan-out.
++	ReasonMalformed = "malformed"
++	// ReasonRateLimited: the client address exceeded its per-Source rate;
++	// denied without a fan-out.
++	ReasonRateLimited = "rate_limited"
++	// ReasonOverloaded: GlobalInflight fan-outs were already running;
++	// denied at once without queueing.
++	ReasonOverloaded = "overloaded"
++)
++
++// Tenant call outcomes; the failure kinds double as fail-closed reasons.
++const (
++	OutcomeAdmit   = "admit"
++	OutcomeDeny    = "deny"
++	OutcomeTimeout = "timeout"
++	OutcomeStatus  = "status"
++	OutcomeError   = "error"
++	// OutcomeTenantList is a fail-closed reason only: Ready tenants could
++	// not be listed.
++	OutcomeTenantList = "tenant_list"
++)
++
++// Metrics are the /verify fan-out's Prometheus series. Labels are bounded
++// enums, except the tenant label of TenantAdmits, which is bounded by the
++// number of Tenants. Node keys are never labels.
++type Metrics struct {
++	// Decisions counts answers sent to the derper.
++	//
++	// sum by (decision, reason) (rate(controlplane_verify_decisions_total[5m]))
++	Decisions *prometheus.CounterVec
++	// FailClosed counts denies caused by a failed or timed-out tenant call
++	// (one per decision, labelled by the most severe failure).
++	//
++	// Alert: rate(controlplane_verify_fail_closed_total[5m]) > 0 for 10m
++	FailClosed *prometheus.CounterVec
++	// TenantCalls counts individual tenant /verify calls by outcome.
++	TenantCalls *prometheus.CounterVec
++	// TenantAdmits counts admits by the tenant that admitted (security
++	// review 6.4, M5). Any Ready tenant's admit wins (accepted risk A2), so
++	// an admit by a tenant that should not know a key is visible here.
++	//
++	// sum by (tenant) (rate(controlplane_verify_tenant_admits_total[5m]))
++	TenantAdmits *prometheus.CounterVec
++	// Duration observes the time to decide, cache hits included.
++	//
++	// histogram_quantile(0.99, sum by (le) (rate(controlplane_verify_decision_duration_seconds_bucket[5m])))
++	Duration prometheus.Histogram
++}
++
++// NewMetrics creates the series and registers them with reg (the
++// controller-runtime registry in the operator, a fresh registry in tests).
++func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
++	m := &Metrics{
++		Decisions: prometheus.NewCounterVec(prometheus.CounterOpts{
++			Name: "controlplane_verify_decisions_total",
++			Help: "DERP client admission decisions answered by the /verify fan-out.",
++		}, []string{"decision", "reason"}),
++		FailClosed: prometheus.NewCounterVec(prometheus.CounterOpts{
++			Name: "controlplane_verify_fail_closed_total",
++			Help: "DERP admissions denied because a tenant /verify call failed or timed out (fail closed).",
++		}, []string{"reason"}),
++		TenantCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
++			Name: "controlplane_verify_tenant_calls_total",
++			Help: "Tenant headscale /verify calls made by the fan-out, by outcome.",
++		}, []string{"outcome"}),
++		TenantAdmits: prometheus.NewCounterVec(prometheus.CounterOpts{
++			Name: "controlplane_verify_tenant_admits_total",
++			Help: "DERP client admissions granted by the /verify fan-out, by the tenant whose headscale admitted the node key.",
++		}, []string{"tenant"}),
++		Duration: prometheus.NewHistogram(prometheus.HistogramOpts{
++			Name:    "controlplane_verify_decision_duration_seconds",
++			Help:    "Time taken to answer a DERP client admission request.",
++			Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4},
++		}),
++	}
++
++	for _, c := range []prometheus.Collector{m.Decisions, m.FailClosed, m.TenantCalls, m.TenantAdmits, m.Duration} {
++		if err := reg.Register(c); err != nil {
++			return nil, fmt.Errorf("register verify metrics: %w", err)
++		}
++	}
++
++	return m, nil
++}
+diff --git a/controlplane/internal/verify/protocol.go b/controlplane/internal/verify/protocol.go
+new file mode 100644
+index 00000000..9eff5daa
+--- /dev/null
++++ b/controlplane/internal/verify/protocol.go
+@@ -0,0 +1,161 @@
++// Package verify answers the shared derper's client-admission requests
++// (derper -verify-client-url) by fanning each one out to every Ready
++// tenant's headscale POST /verify (OpenSpec change shared-derp-verify-fanout,
++// decision 7a).
++//
++// Wire contract, confirmed against the pinned sources:
++//
++//   - The derper (tailscale.com/derp/derpserver, Server.verifyClient) POSTs
++//     tailcfg.DERPAdmitClientRequest {"NodePublic": "nodekey:<64 hex>",
++//     "Source": "<ip>"} with a fixed 5 s timeout. It admits the client only
++//     on HTTP 200 with a decodable tailcfg.DERPAdmitClientResponse whose
++//     Allow is true. Any other status, an undecodable body or Allow=false
++//     rejects the client. -verify-client-url-fail-open only covers transport
++//     errors and is set to false in deploy/, so every failure path denies.
++//   - headscale (hscontrol/handlers.go, VerifyHandler) accepts only POST,
++//     caps the body at 4 KiB (413 above), answers 400 on invalid JSON and
++//     otherwise 200 {"Allow": <node key registered in this instance>}.
++//
++// The JSON shapes are mirrored by small local structs instead of importing
++// tailscale.com/tailcfg: the control plane module does not otherwise depend
++// on tailscale.com, and the two fields have a stable text encoding
++// (key.NodePublic marshals as "nodekey:" plus 64 lowercase hex digits,
++// netip.Addr as its string form).
++package verify
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/netip"
++	"regexp"
++)
++
++// MaxBodyBytes caps request and response bodies, matching headscale's
++// verifyBodyLimit and the derper's response read limit.
++const MaxBodyBytes = 4 << 10
++
++// nodeKeyPrefix is key.NodePublic's text prefix.
++const nodeKeyPrefix = "nodekey:"
++
++// logKeyHexChars is how much of a node key's hex appears in logs.
++const logKeyHexChars = 8
++
++var nodeKeyPattern = regexp.MustCompile(`^nodekey:[0-9a-f]{64}$`)
++
++// ErrMalformedRequest is returned for bodies that are not a valid admit
++// request.
++var ErrMalformedRequest = errors.New("verify: malformed admit request")
++
++// admitRequest mirrors tailcfg.DERPAdmitClientRequest.
++type admitRequest struct {
++	NodePublic string `json:"NodePublic"`
++	Source     string `json:"Source"`
++}
++
++// Request is a validated admit request.
++type Request struct {
++	// NodeKey is the node public key in its "nodekey:<hex>" text form.
++	NodeKey string
++	// Source is the client's address as seen by the derper; it may be
++	// invalid (zero) when the derper sent none.
++	Source netip.Addr
++}
++
++// ParseRequest validates an admit request body. It never echoes the body
++// in errors.
++func ParseRequest(body []byte) (Request, error) {
++	if len(body) == 0 || len(body) > MaxBodyBytes {
++		return Request{}, fmt.Errorf("%w: body size %d", ErrMalformedRequest, len(body))
++	}
++
++	var raw admitRequest
++	if err := json.Unmarshal(body, &raw); err != nil {
++		return Request{}, fmt.Errorf("%w: invalid JSON", ErrMalformedRequest)
++	}
++
++	if !nodeKeyPattern.MatchString(raw.NodePublic) {
++		return Request{}, fmt.Errorf("%w: NodePublic is not a node public key", ErrMalformedRequest)
++	}
++
++	req := Request{NodeKey: raw.NodePublic}
++
++	if raw.Source != "" {
++		addr, err := netip.ParseAddr(raw.Source)
++		if err != nil {
++			return Request{}, fmt.Errorf("%w: Source is not an IP address", ErrMalformedRequest)
++		}
++
++		req.Source = addr
++	}
++
++	return req, nil
++}
++
++// body re-encodes the validated request for the tenant calls, so tenants
++// only ever see the normalised fields.
++func (r Request) body() []byte {
++	raw := admitRequest{NodePublic: r.NodeKey}
++	if r.Source.IsValid() {
++		raw.Source = r.Source.String()
++	}
++
++	// Marshalling two strings cannot fail.
++	b, _ := json.Marshal(raw)
++
++	return b
++}
++
++// KeyPrefix is the loggable form of a node key: the first hex digits only.
++func KeyPrefix(nodeKey string) string {
++	hex := nodeKey
++	if len(hex) > len(nodeKeyPrefix) && hex[:len(nodeKeyPrefix)] == nodeKeyPrefix {
++		hex = hex[len(nodeKeyPrefix):]
++	}
++
++	if len(hex) > logKeyHexChars {
++		hex = hex[:logKeyHexChars]
++	}
++
++	return nodeKeyPrefix + hex + "…"
++}
++
++// parseResponse decodes a tenant's 200 answer. The Allow key must match
++// exactly: encoding/json matches field names case-insensitively, so a body
++// such as {"allow":true} would otherwise decode as an admit even though it
++// is not the admit-client response headscale emits. Anything that is not
++// precisely {"Allow": <bool>} is malformed and the caller fails closed.
++func parseResponse(body []byte) (bool, error) {
++	var fields map[string]json.RawMessage
++
++	dec := json.NewDecoder(bytes.NewReader(body))
++	if err := dec.Decode(&fields); err != nil {
++		return false, fmt.Errorf("decode tenant response: %w", err)
++	}
++
++	raw, ok := fields["Allow"]
++	if !ok {
++		return false, errors.New("tenant response has no Allow field")
++	}
++
++	var allow *bool
++	if err := json.Unmarshal(raw, &allow); err != nil {
++		return false, fmt.Errorf("decode tenant response Allow: %w", err)
++	}
++
++	if allow == nil {
++		return false, errors.New("tenant response Allow is null")
++	}
++
++	return *allow, nil
++}
++
++// encodeResponse is the answer body sent to the derper.
++func encodeResponse(allow bool) []byte {
++	b, _ := json.Marshal(struct {
++		Allow bool `json:"Allow"`
++	}{Allow: allow})
++
++	return append(b, '\n')
++}
+diff --git a/controlplane/internal/verify/server.go b/controlplane/internal/verify/server.go
+new file mode 100644
+index 00000000..46776087
+--- /dev/null
++++ b/controlplane/internal/verify/server.go
+@@ -0,0 +1,99 @@
++package verify
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"time"
++
++	"github.com/go-logr/logr"
++	"sigs.k8s.io/controller-runtime/pkg/manager"
++)
++
++// Server timeouts. The derper's whole call is bounded at 5 s, so slow
++// clients are cut off well before they can hold connections open.
++const (
++	readHeaderTimeout = 2 * time.Second
++	readTimeout       = 5 * time.Second
++	writeTimeout      = 10 * time.Second
++	idleTimeout       = 60 * time.Second
++	maxHeaderBytes    = 8 << 10
++	shutdownTimeout   = 5 * time.Second
++)
++
++// Server is the /verify listener, a separate port from the metrics and
++// health servers so a NetworkPolicy can admit only derper pods to it
++// (design decision 5). It is added to the manager as a Runnable.
++type Server struct {
++	addr    string
++	handler http.Handler
++	log     logr.Logger
++}
++
++var (
++	_ manager.Runnable               = (*Server)(nil)
++	_ manager.LeaderElectionRunnable = (*Server)(nil)
++)
++
++// NewServer serves handler at Path on addr; every other path is 404.
++func NewServer(addr string, handler http.Handler, log logr.Logger) *Server {
++	mux := http.NewServeMux()
++	mux.Handle(Path, handler)
++
++	return &Server{addr: addr, handler: mux, log: log}
++}
++
++// NeedLeaderElection is false: every replica answers /verify from its own
++// informer cache, so the Service can load-balance across replicas.
++func (s *Server) NeedLeaderElection() bool {
++	return false
++}
++
++// Start serves until ctx is cancelled, then shuts down gracefully.
++func (s *Server) Start(ctx context.Context) error {
++	var lc net.ListenConfig
++
++	// Listening is immediate; a cancelled ctx is handled below by a
++	// graceful shutdown rather than a listen error.
++	ln, err := lc.Listen(context.WithoutCancel(ctx), "tcp", s.addr)
++	if err != nil {
++		return fmt.Errorf("verify server: listen on %s: %w", s.addr, err)
++	}
++
++	srv := &http.Server{
++		Handler:           s.handler,
++		ReadHeaderTimeout: readHeaderTimeout,
++		ReadTimeout:       readTimeout,
++		WriteTimeout:      writeTimeout,
++		IdleTimeout:       idleTimeout,
++		MaxHeaderBytes:    maxHeaderBytes,
++		BaseContext:       func(net.Listener) context.Context { return ctx },
++	}
++
++	served := make(chan error, 1)
++
++	go func() { served <- srv.Serve(ln) }()
++
++	s.log.Info("serving DERP client verification", "addr", ln.Addr().String(), "path", Path)
++
++	select {
++	case err := <-served:
++		return fmt.Errorf("verify server stopped: %w", err)
++	case <-ctx.Done():
++	}
++
++	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
++	defer cancel()
++
++	if err := srv.Shutdown(shutdownCtx); err != nil {
++		return fmt.Errorf("verify server shutdown: %w", err)
++	}
++
++	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
++		return fmt.Errorf("verify server: %w", err)
++	}
++
++	return nil
++}

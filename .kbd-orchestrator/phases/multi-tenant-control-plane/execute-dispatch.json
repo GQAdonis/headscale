@@ -1,0 +1,23 @@
+{
+  "phase": "multi-tenant-control-plane",
+  "dispatchedAt": "2026-11-11T05:42:57Z",
+  "backend": "openspec",
+  "harness": "claude-code",
+  "method": "VLBV",
+  "contractDigest": "946014fad6996bb08558dd4ce12f037f614b4fa1b10e43d50391acc649ca0732",
+  "branch": "mtcp/multi-tenant-control-plane",
+  "assignedChanges": [
+    "add-tenant-operator-foundation",
+    "provision-tenant-database",
+    "provision-tenant-headscale-instance",
+    "route-tenant-hostnames",
+    "shared-derp-verify-fanout",
+    "tenant-isolation-acceptance",
+    "multi-tenancy-operator-docs"
+  ],
+  "pendingWork": "all 30 tasks; boundary packet; final review; verify/archive",
+  "approvals": {
+    "boundaryRun": "authorized",
+    "commits": "feature branch, per change, no push"
+  }
+}

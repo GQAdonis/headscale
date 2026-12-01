@@ -1,0 +1,164 @@
+{
+  "schemaVersion": "2",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 347,
+  "derivedRevision": 347,
+  "frontier": {
+    "eb6117c6-cee9-41da-b241-197177b20dac": 347
+  },
+  "conflictCount": 0,
+  "phase": "multi-tenant-control-plane",
+  "phaseId": "multi-tenant-control-plane",
+  "parentPhase": null,
+  "last_updated": "2026-11-14T21:31:16.318559Z",
+  "last_updated_by": "kbd-runtime",
+  "changes_total": 8,
+  "changes_completed": 8,
+  "implementation_total": 8,
+  "implementation_completed": 8,
+  "completion": {
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 8,
+      "total": 8,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "certification": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "publication": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    }
+  },
+  "completionScopes": {
+    "completion": "phase",
+    "runCompletion": "run"
+  },
+  "runCompletion": {
+    "scope": "run",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 15,
+      "total": 15,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "COMPLETE",
+      "summary": "Boundary e2e official run 3 (evidence/20261113T080854Z): SC-1..11 + SEC-1..8 PASS, spike /ts2021 PASS, restores/evidenceScan/cleanup PASS. controlplane build/vet, make test, test-postgres, test-race, renders PASS. Root module: all pass except TestAPIv2/TSCLI BLOCKED-env (tscli from nix not installed).",
+      "blockers": []
+    },
+    "certification": {
+      "status": "COMPLETE",
+      "summary": "Final cumulative cross-model review (review/final/receipt.json): 8 slices k3.1-pro-highspeed + fixes confirmation PASS; 9 CRITICAL triaged (5 fixed fcbe64f6, 3 false positives, 1 spec/decision amended); 2 slices harness-native fallback after Kimi and operator-approved MiniMax-M3 both failed; WARNINGs logged. Security review 6.4/6.6 closed.",
+      "blockers": []
+    },
+    "publication": {
+      "status": "PENDING",
+      "summary": "Local branch mtcp/multi-tenant-control-plane only; no push/PR (operator decision).",
+      "blockers": []
+    }
+  },
+  "changes": [
+    {
+      "id": "",
+      "title": "",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 2,
+      "tasks_done": 2,
+      "last_task_completed": null,
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "add-tenant-operator-foundation",
+      "title": "Tenant CRD, operator skeleton, prefix allocator and module guardrails",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 6,
+      "tasks_done": 6,
+      "last_task_completed": "1.6 Add controlplane CI workflow (build, vet, test, race, lint, kustomize build), kept out of upstream PRs, and wire the module-scoped constraints",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "provision-tenant-database",
+      "title": "Per-tenant Postgres database and role on the operator-supplied server",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 4,
+      "tasks_done": 4,
+      "last_task_completed": "2.4 Add integration tests against an ephemeral Postgres proving tenant A's role cannot connect to tenant B's database",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "provision-tenant-headscale-instance",
+      "title": "Render, run and bootstrap one headscale instance per tenant",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 6,
+      "tasks_done": 6,
+      "last_task_completed": "3.6 Add envtest reconciler tests with fake exec and an httptest /api/v1 server, covering restart idempotence",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "route-tenant-hostnames",
+      "title": "Gateway API routing of <tenant>.know-me.tools including /ts2021",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 3,
+      "tasks_done": 3,
+      "last_task_completed": "4.3 Reconciler emits per-tenant HTTPRoute (hostname <t>.know-me.tools to the tenant Service) and the namespace selector allowing tenant routes",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "shared-derp-verify-fanout",
+      "title": "Shared derper with control-plane /verify fan-out",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 3,
+      "tasks_done": 3,
+      "last_task_completed": "5.3 Render the tenant derp.paths DERP map (region for derp.know-me.tools, urls empty) and include it in the config renderer golden tests",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "tenant-isolation-acceptance",
+      "title": "End-to-end isolation harness, threat model and security review",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 6,
+      "tasks_done": 6,
+      "last_task_completed": "6.6 Independent re-review of the remediations; tenant-isolation-acceptance is complete only when no blocking finding is open, and docs start only after that",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "multi-tenancy-operator-docs",
+      "title": "Operator documentation in docs/multi-tenancy/",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 2,
+      "tasks_done": 2,
+      "last_task_completed": "7.2 Cross-check every documented command and field against the implementation and e2e evidence; fix drift",
+      "next_task_pending": null,
+      "blockers": []
+    }
+  ],
+  "children": {},
+  "migrationStatus": null
+}

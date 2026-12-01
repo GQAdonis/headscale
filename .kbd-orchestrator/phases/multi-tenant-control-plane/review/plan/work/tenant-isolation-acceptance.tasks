@@ -1,0 +1,6 @@
+1	0	6.1 Write the e2e harness bring-up (k3d, cert-manager, Envoy Gateway, dev overlay, CA trust; CoreDNS records: tenant hostnames → Gateway, derp.know-me.tools → derper Service) with idempotent teardown
+2	0	6.2 Implement scenario checks SC-1..SC-11 with negative controls and JSON evidence output
+3	0	6.3 Write the tenant-isolation threat model in .agent-team/findings/security/threat-model.md (RBAC incl. cluster-wide pods/exec, Secrets, NetworkPolicy, derper verify, Postgres roles, API key lifetime)
+4	0	6.4 Security review of the complete implementation; record findings with severity in .agent-team/findings/security/
+5	0	6.5 Remediate every blocking security finding in the owning change's code and record the fix evidence against the finding ID
+6	0	6.6 Independent re-review of the remediations; tenant-isolation-acceptance is complete only when no blocking finding is open, and docs start only after that

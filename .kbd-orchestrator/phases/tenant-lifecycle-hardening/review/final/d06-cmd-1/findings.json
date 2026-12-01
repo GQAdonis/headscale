@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 289,
+      "claim": "API-key expiration validation returns at the first positive term and therefore accepts values containing later invalid or overflowing terms.",
+      "evidence": "validateAPIKeyExpiration loops over headscaleDurationTerm.FindAllStringSubmatch but executes `if n > 0 { return nil }`. For example, `--api-key-expiration=1d999999999999999999999999999999h` matches headscaleDuration and returns nil on `1d` without parsing the overflowing second term, allowing startup with a value the downstream duration parser cannot use.",
+      "suggested_fix": "Parse every term before returning, recording whether any term was positive; reject any term parse failure and return success only after the entire value has been validated. Preferably also validate the aggregate duration's range."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/cmd/operator/main.go",
+      "line": 1,
+      "claim": "The new lifecycle parsing, expiration validation, and readiness behavior has no accompanying tests.",
+      "evidence": "The diff adds only controlplane/cmd/operator/main.go and no test file, despite the `tests-for-new-features` constraint requiring tests for new behavior. This leaves boundary cases such as zero/negative lifecycle values, quarantine zero, duration overflow, and the validation early-return path unverified.",
+      "suggested_fix": "Add table-driven tests for lifecycleOptions.config, parseHeadscaleDuration, and validateAPIKeyExpiration covering defaults, zero and negative values, malformed and overflowing values, composite durations, and immediate-quarantine disablement; add focused tests for the new readiness checkers where practical."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

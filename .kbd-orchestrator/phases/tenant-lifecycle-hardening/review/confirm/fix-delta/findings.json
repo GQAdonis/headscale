@@ -1,0 +1,27 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "checked_classes": [
+    "Spec violations \u2014 the scoped changes address the one-pass purge condition write and the R-03 residual rule narrowing; no unmet criterion is demonstrated by this delta.",
+    "Correctness \u2014 the finalizer presence check, status-patch error handling, finalizer removal ordering, wildcard matching, scope handling, and empty-rule rejection show no concrete logic error.",
+    "Regressions \u2014 the stricter policy predicate retains valid wildcard and cluster-scope coverage, while the early return without the deletion finalizer preserves the no-op path; no dependent behavior in the packet is shown to break.",
+    "Security \u2014 the guard now requires coverage of core-group v1 namespaces, DELETE, cluster or unrestricted scope, and no resourceNames narrowing; existing unnarrowed-match and validation checks remain invoked.",
+    "Constraint breaches \u2014 the delta touches only controlplane controller code and tests and introduces no migrations, generated-file edits, deploy credentials, prohibited core imports, dependency changes, or hardcoded secrets; compilation and test execution cannot be confirmed from the packet alone.",
+    "Silent failure \u2014 status-patch failures other than NotFound are returned with context, NotFound is limited to an already absent Tenant, and no new swallowed purge or policy-validation error is evident."
+  ],
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

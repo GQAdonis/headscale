@@ -1,0 +1,460 @@
+{
+  "schemaVersion": "2",
+  "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+  "runId": "multi-tenant-control-plane-20261109T230627Z",
+  "revision": 47,
+  "frontier": {
+    "eb6117c6-cee9-41da-b241-197177b20dac": 47
+  },
+  "replicaHeads": {
+    "eb6117c6-cee9-41da-b241-197177b20dac": {
+      "eventId": "6b63cab9-b5d3-4595-9344-f2f0514b967f",
+      "integrityHash": "b775fa1586d96dd76de101574b70204288f2033fd8867e9263a30bb8178673fd",
+      "lamport": 47
+    }
+  },
+  "lastEventId": "6b63cab9-b5d3-4595-9344-f2f0514b967f",
+  "lastEventHash": "b775fa1586d96dd76de101574b70204288f2033fd8867e9263a30bb8178673fd",
+  "lastEventAt": "2026-11-11T04:36:34.657848Z",
+  "phaseDefinitionOrder": [
+    "multi-tenant-control-plane"
+  ],
+  "lifecycle": "ready",
+  "planRevision": 1,
+  "checkpoint": null,
+  "exactNextWork": "/kbd-assess multi-tenant-control-plane",
+  "activePath": {
+    "phasePath": [
+      "multi-tenant-control-plane"
+    ],
+    "phaseId": "multi-tenant-control-plane",
+    "stageId": "plan",
+    "changeId": "add-tenant-operator-foundation",
+    "taskId": "1"
+  },
+  "phases": {
+    "multi-tenant-control-plane": {
+      "id": "multi-tenant-control-plane",
+      "slug": "multi-tenant-control-plane",
+      "title": "multi-tenant-control-plane",
+      "parentPhaseId": null,
+      "status": "pending",
+      "stages": {
+        "assess": {
+          "id": "assess",
+          "title": "Assess multi-tenant-control-plane",
+          "sequence": 0,
+          "status": "complete"
+        },
+        "plan": {
+          "id": "plan",
+          "title": "Plan multi-tenant-control-plane",
+          "sequence": 0,
+          "status": "in_progress"
+        }
+      },
+      "changes": {
+        "": {
+          "id": "",
+          "title": "",
+          "sequence": 1,
+          "status": "complete",
+          "implementationStatus": "complete",
+          "tasks": {
+            "0": {
+              "id": "0",
+              "title": " ",
+              "sequence": 0,
+              "status": "cancelled",
+              "summary": null
+            },
+            "1": {
+              "id": "1",
+              "title": " ",
+              "sequence": 1,
+              "status": "cancelled",
+              "summary": null
+            }
+          }
+        },
+        "add-tenant-operator-foundation": {
+          "id": "add-tenant-operator-foundation",
+          "title": "Tenant CRD, operator skeleton, prefix allocator and module guardrails",
+          "sequence": 1,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "1.1 Scaffold controlplane/ module: go.mod with replace => ../, manager main, controller-gen as a go tool, Makefile generate/manifests targets",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "1.2 Define Tenant v1alpha1 types and CRD: name DNS label <=40 chars, reserved names derp/api/ts/www/auth/admin/controlplane rejected by CEL; admission tests at 40 (accepted) and 41 (rejected) characters; status conditions, hostname, magicDNSBaseDomain, ipv4Prefix, ipv6Prefix",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            },
+            "3": {
+              "id": "3",
+              "title": "1.3 Implement prefix allocator over a ConfigMap ledger with resourceVersion conflicts, plus unit tests for concurrent allocation, reuse after restart and pool exhaustion",
+              "sequence": 3,
+              "status": "pending",
+              "summary": null
+            },
+            "4": {
+              "id": "4",
+              "title": "1.4 Implement Tenant reconciler skeleton: namespace tenant-<name> with tenant labels, prefix allocation into status, deletion finalizer reporting DeletionNotSupported, envtest suite",
+              "sequence": 4,
+              "status": "pending",
+              "summary": null
+            },
+            "5": {
+              "id": "5",
+              "title": "1.5 Write deploy/base: CRD, ServiceAccount, least-privilege ClusterRole (incl. pods/exec), operator Deployment, default-deny NetworkPolicy template, kustomization",
+              "sequence": 5,
+              "status": "pending",
+              "summary": null
+            },
+            "6": {
+              "id": "6",
+              "title": "1.6 Add controlplane CI workflow (build, vet, test, race, lint, kustomize build), kept out of upstream PRs, and wire the module-scoped constraints",
+              "sequence": 6,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        },
+        "multi-tenancy-operator-docs": {
+          "id": "multi-tenancy-operator-docs",
+          "title": "Operator documentation in docs/multi-tenancy/",
+          "sequence": 7,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "7.1 Write docs/multi-tenancy/{index,install,tenants,derp,metrics,limitations,troubleshooting}.md from the e2e transcript",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "7.2 Cross-check every documented command and field against the implementation and e2e evidence; fix drift",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        },
+        "provision-tenant-database": {
+          "id": "provision-tenant-database",
+          "title": "Per-tenant Postgres database and role on the operator-supplied server",
+          "sequence": 2,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "2.1 Implement Postgres provisioner: quoted identifiers, idempotent CREATE ROLE/DATABASE, REVOKE CONNECT FROM PUBLIC, random password, never logged",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "2.2 Write the per-tenant headscale-db Secret and DatabaseReady condition with requeue on failure",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            },
+            "3": {
+              "id": "3",
+              "title": "2.3 Add deploy/overlays/dev Postgres StatefulSet and controlplane/hack/dev-secrets.sh that generates the admin Secret at install time",
+              "sequence": 3,
+              "status": "pending",
+              "summary": null
+            },
+            "4": {
+              "id": "4",
+              "title": "2.4 Add integration tests against an ephemeral Postgres proving tenant A's role cannot connect to tenant B's database",
+              "sequence": 4,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        },
+        "provision-tenant-headscale-instance": {
+          "id": "provision-tenant-headscale-instance",
+          "title": "Render, run and bootstrap one headscale instance per tenant",
+          "sequence": 3,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "3.1 Implement the config renderer with server_url/base_domain safety rules mirrored from headscale and golden-file tests",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "3.2 Build workload objects: ConfigMap, PVC, Deployment (Recreate, non-root, pinned image digest), Service with http and metrics ports labelled tenant=<name>",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            },
+            "3": {
+              "id": "3",
+              "title": "3.3 Implement API-key bootstrap via pod exec of `headscale apikeys create`, storing the headscale-admin Secret; verify an existing key via /api/v1 and re-mint on 401",
+              "sequence": 3,
+              "status": "pending",
+              "summary": null
+            },
+            "4": {
+              "id": "4",
+              "title": "3.4 Use gen/client/v1 to create the tenant user and a single-use pre-auth key Secret; record Secret names (never values) in status and set Ready",
+              "sequence": 4,
+              "status": "pending",
+              "summary": null
+            },
+            "5": {
+              "id": "5",
+              "title": "3.5 Add deploy/components/monitoring with ServiceMonitor and scrape annotations keyed on tenant label",
+              "sequence": 5,
+              "status": "pending",
+              "summary": null
+            },
+            "6": {
+              "id": "6",
+              "title": "3.6 Add envtest reconciler tests with fake exec and an httptest /api/v1 server, covering restart idempotence",
+              "sequence": 6,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        },
+        "route-tenant-hostnames": {
+          "id": "route-tenant-hostnames",
+          "title": "Gateway API routing of <tenant>.know-me.tools including /ts2021",
+          "sequence": 4,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "4.1 Spike on k3d: stock headscale behind Envoy Gateway, real tailscale client registers through /ts2021; record the exact upgrade configuration that works",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "4.2 Write deploy gateway: GatewayClass, shared Gateway listener, wildcard Certificate, ClusterIssuer (prod DNS-01 placeholder, dev self-signed CA), upgrade policy from 4.1",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            },
+            "3": {
+              "id": "3",
+              "title": "4.3 Reconciler emits per-tenant HTTPRoute (hostname <t>.know-me.tools to the tenant Service) and the namespace selector allowing tenant routes",
+              "sequence": 3,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        },
+        "shared-derp-verify-fanout": {
+          "id": "shared-derp-verify-fanout",
+          "title": "Shared derper with control-plane /verify fan-out",
+          "sequence": 5,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "5.1 Implement /verify fan-out handler with this decision table: any explicit admit → admit and cancel outstanding calls; otherwise any timeout/error → deny (fail closed, counted in a metric); all explicit deny → deny. Bounded concurrency, per-tenant timeout, short TTL cache for admits only. Unit tests for admit+timeout, deny+timeout, all-error, all-deny",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "5.2 Write deploy derper: Deployment (pinned derper build), Certificate for derp.know-me.tools, LoadBalancer 443/3478, NetworkPolicy derper->operator:verify and operator->tenant:8080",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            },
+            "3": {
+              "id": "3",
+              "title": "5.3 Render the tenant derp.paths DERP map (region for derp.know-me.tools, urls empty) and include it in the config renderer golden tests",
+              "sequence": 3,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        },
+        "tenant-isolation-acceptance": {
+          "id": "tenant-isolation-acceptance",
+          "title": "End-to-end isolation harness, threat model and security review",
+          "sequence": 6,
+          "status": "pending",
+          "implementationStatus": "pending",
+          "tasks": {
+            "1": {
+              "id": "1",
+              "title": "6.1 Write the e2e harness bring-up (k3d, cert-manager, Envoy Gateway, dev overlay, CA trust; CoreDNS records: tenant hostnames → Gateway, derp.know-me.tools → derper Service) with idempotent teardown",
+              "sequence": 1,
+              "status": "pending",
+              "summary": null
+            },
+            "2": {
+              "id": "2",
+              "title": "6.2 Implement scenario checks SC-1..SC-11 with negative controls and JSON evidence output",
+              "sequence": 2,
+              "status": "pending",
+              "summary": null
+            },
+            "3": {
+              "id": "3",
+              "title": "6.3 Write the tenant-isolation threat model in .agent-team/findings/security/threat-model.md (RBAC incl. cluster-wide pods/exec, Secrets, NetworkPolicy, derper verify, Postgres roles, API key lifetime)",
+              "sequence": 3,
+              "status": "pending",
+              "summary": null
+            },
+            "4": {
+              "id": "4",
+              "title": "6.4 Security review of the complete implementation; record findings with severity in .agent-team/findings/security/",
+              "sequence": 4,
+              "status": "pending",
+              "summary": null
+            },
+            "5": {
+              "id": "5",
+              "title": "6.5 Remediate every blocking security finding in the owning change's code and record the fix evidence against the finding ID",
+              "sequence": 5,
+              "status": "pending",
+              "summary": null
+            },
+            "6": {
+              "id": "6",
+              "title": "6.6 Independent re-review of the remediations; tenant-isolation-acceptance is complete only when no blocking finding is open, and docs start only after that",
+              "sequence": 6,
+              "status": "pending",
+              "summary": null
+            }
+          }
+        }
+      },
+      "legacyReadOnly": false
+    }
+  },
+  "completion": {
+    "implementation": {
+      "completed": 1,
+      "total": 8,
+      "status": "in_progress",
+      "summary": null,
+      "blockers": []
+    },
+    "evidence": {
+      "completed": 0,
+      "total": 0,
+      "status": "pending",
+      "summary": null,
+      "blockers": []
+    },
+    "certification": {
+      "completed": 0,
+      "total": 0,
+      "status": "pending",
+      "summary": null,
+      "blockers": []
+    },
+    "publication": {
+      "completed": 0,
+      "total": 0,
+      "status": "pending",
+      "summary": null,
+      "blockers": []
+    }
+  },
+  "decisions": {},
+  "blockers": {},
+  "claims": {},
+  "submodulePins": {},
+  "replicaView": {
+    "replicaId": "eb6117c6-cee9-41da-b241-197177b20dac",
+    "localHead": "48416ce0894ef7bef0ef9c064609b4aa76a0d9b6",
+    "activePathStatus": "unknown",
+    "submodules": {}
+  },
+  "conflicts": {},
+  "devices": {
+    "ed25519:2c27c749aebaedf4ffa5dfe5b5021f360eb1356153f34a2f490883cfa7c32349": {
+      "deviceId": "unknown-device",
+      "keyId": "ed25519:2c27c749aebaedf4ffa5dfe5b5021f360eb1356153f34a2f490883cfa7c32349",
+      "publicKey": "871iU0Bs/8a3DP+tqTdJ4mW+QH5tyT7Qu8BA7zzadzc=",
+      "status": "active",
+      "enrolledAtRevision": 1,
+      "revokedAtRevision": null
+    }
+  },
+  "operatorKeyIds": [
+    "ed25519:2c27c749aebaedf4ffa5dfe5b5021f360eb1356153f34a2f490883cfa7c32349"
+  ],
+  "commandRevisions": {
+    "4121ca7f-fd1c-4463-b067-0b0c7d744ff8": 1,
+    "assess-enter-1794265587": 3,
+    "kbd-assess-mtcp-20261110T230430Z": 4,
+    "legacy-import-v2-multi-tenant-control-plane-20261109T230627Z": 2,
+    "plan-cancel-bad-task-0-1794371740": 9,
+    "plan-cancel-bad-task-1-1794371740": 10,
+    "plan-chg--1794353192": 6,
+    "plan-chg-add-tenant-operator-foundation-1794371774": 11,
+    "plan-chg-multi-tenancy-operator-docs-1794371774": 45,
+    "plan-chg-provision-tenant-database-1794371774": 18,
+    "plan-chg-provision-tenant-headscale-instance-1794371774": 23,
+    "plan-chg-route-tenant-hostnames-1794371774": 30,
+    "plan-chg-shared-derp-verify-fanout-1794371774": 34,
+    "plan-chg-tenant-isolation-acceptance-1794371774": 38,
+    "plan-enter-1794352291": 5,
+    "plan-task--0-1794353192": 8,
+    "plan-task--1-1794353192": 7,
+    "plan-task-add-tenant-operator-foundation-1-1794371774": 12,
+    "plan-task-add-tenant-operator-foundation-2-1794371774": 13,
+    "plan-task-add-tenant-operator-foundation-3-1794371774": 14,
+    "plan-task-add-tenant-operator-foundation-4-1794371774": 15,
+    "plan-task-add-tenant-operator-foundation-5-1794371774": 16,
+    "plan-task-add-tenant-operator-foundation-6-1794371774": 17,
+    "plan-task-multi-tenancy-operator-docs-1-1794371774": 46,
+    "plan-task-multi-tenancy-operator-docs-2-1794371774": 47,
+    "plan-task-provision-tenant-database-1-1794371774": 19,
+    "plan-task-provision-tenant-database-2-1794371774": 20,
+    "plan-task-provision-tenant-database-3-1794371774": 21,
+    "plan-task-provision-tenant-database-4-1794371774": 22,
+    "plan-task-provision-tenant-headscale-instance-1-1794371774": 24,
+    "plan-task-provision-tenant-headscale-instance-2-1794371774": 25,
+    "plan-task-provision-tenant-headscale-instance-3-1794371774": 26,
+    "plan-task-provision-tenant-headscale-instance-4-1794371774": 27,
+    "plan-task-provision-tenant-headscale-instance-5-1794371774": 28,
+    "plan-task-provision-tenant-headscale-instance-6-1794371774": 29,
+    "plan-task-route-tenant-hostnames-1-1794371774": 31,
+    "plan-task-route-tenant-hostnames-2-1794371774": 32,
+    "plan-task-route-tenant-hostnames-3-1794371774": 33,
+    "plan-task-shared-derp-verify-fanout-1-1794371774": 35,
+    "plan-task-shared-derp-verify-fanout-2-1794371774": 36,
+    "plan-task-shared-derp-verify-fanout-3-1794371774": 37,
+    "plan-task-tenant-isolation-acceptance-1-1794371774": 39,
+    "plan-task-tenant-isolation-acceptance-2-1794371774": 40,
+    "plan-task-tenant-isolation-acceptance-3-1794371774": 41,
+    "plan-task-tenant-isolation-acceptance-4-1794371774": 42,
+    "plan-task-tenant-isolation-acceptance-5-1794371774": 43,
+    "plan-task-tenant-isolation-acceptance-6-1794371774": 44
+  }
+}

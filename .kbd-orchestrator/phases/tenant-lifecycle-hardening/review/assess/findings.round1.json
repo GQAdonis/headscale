@@ -1,0 +1,50 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "assessment.md",
+      "claim": "The delete assessment omits the IPv6 `/64` lifecycle explicitly required by G-01, allowing the plan to overlook IPv6 release and reuse safety.",
+      "evidence": "G-01 requires releasing \"the /22 and /64 prefixes\". The artifact's IPAM section discusses only a generic ConfigMap ledger, while its concrete reuse risk is limited to \"a recycled `/22`\"; neither the value scenarios nor the prefix-reuse decision names `/64`.",
+      "suggested_fix": "Assess the allocation ledger, release operation, retention, and quarantine behavior for both address families. Extend V-1, V-R1, and the prefix-reuse decision with explicit `/22` and `/64` acceptance checks."
+    },
+    {
+      "severity": "CRITICAL",
+      "file": "assessment.md",
+      "claim": "Delete-retention option 2(c) is internally inconsistent because it promises to keep the PVC while deleting the namespace containing that PVC.",
+      "evidence": "The assessment states that \"PVC `headscale-data` ... lives in `tenant-<name>`\" and that \"Removing the namespace cascades\", but question 2(c) offers \"keep the DB and PVC, release only compute and the namespace, with a manual purge\".",
+      "suggested_fix": "Either retain the namespace and PVC while removing or scaling down compute, or define a separate snapshot/PV-retention design with reclaim-policy, reattachment, restore, and purge semantics. Do not present namespace deletion plus PVC retention as an unqualified option."
+    },
+    {
+      "severity": "WARNING",
+      "file": "assessment.md",
+      "claim": "G-04 is not decomposed into an actionable debt inventory, so the plan cannot reliably enumerate or verify the work needed to close it.",
+      "evidence": "The assessment gives only aggregate counts\u2014\"Final-review WARNINGs: 21 across 10 slices\"\u2014and two examples, despite saying six items are named in the reflection. Other explicit goal items are reduced to \"REVOKE contention: retried, not serialized\" and \"Gateway API discovery: happens once at operator start\", without code locations, failure semantics, or acceptance criteria.",
+      "suggested_fix": "Inventory every warning by source finding and disposition, and give REVOKE, Gateway discovery, QA, CI, vendor-hash, and re-review work concrete locations, required outcomes, and verification steps."
+    },
+    {
+      "severity": "WARNING",
+      "file": "assessment.md",
+      "claim": "The spec-gap analysis lists `operator-docs` and `tenant-isolation-acceptance` but never assesses either, leaving likely documentation and acceptance-spec deltas undiscovered.",
+      "evidence": "The summary names both specs, then provides bullets only for `tenant-model`, `tenant-database`, `tenant-instance`, `shared-derp`, and `tenant-routing`, plus backup/restore. This omission coincides with a manual deletion runbook under G-01 and G-05's new lifecycle/relay acceptance scenarios and changed SEC-7 teardown.",
+      "suggested_fix": "State explicitly whether each omitted spec needs a MODIFIED delta. Cover lifecycle and relay runbooks in `operator-docs`, and final-scenario, evidence, retention, and teardown requirements in `tenant-isolation-acceptance`."
+    },
+    {
+      "severity": "CRITICAL",
+      "file": "assessment.md",
+      "claim": "The proposed G-05 acceptance inputs do not preserve the goal's requirement that all scenarios pass, and the recorded security-scenario baseline is unclear.",
+      "evidence": "G-05 requires \"all scenarios PASS on the final code with recorded evidence\", and the assessment says the harness runs \"SC-1..11 and SEC-1..8\". Yet the contract requires only new V-scenarios and \"SEC-1..8 still PASS\", omitting SC-1..11. It also records \"SEC-6 FAIL, removed in `5a7edb77`\" while later treating SEC-1..8 as the passing baseline without explaining whether SEC-6 was replaced or renumbered.",
+      "suggested_fix": "Provide an explicit current scenario inventory and require a final evidence run covering every existing SC and SEC scenario plus every adopted lifecycle/relay scenario. Clarify SEC-6's current disposition rather than referring to an ambiguous SEC-1..8 range."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  }
+}

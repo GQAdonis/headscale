@@ -1,0 +1,6 @@
+1	0	1.1 Scaffold controlplane/ module: go.mod with replace => ../, manager main, controller-gen as a go tool, Makefile generate/manifests targets
+2	0	1.2 Define Tenant v1alpha1 types and CRD: name DNS label <=40 chars, reserved names derp/api/ts/www/auth/admin/controlplane rejected by CEL; admission tests at 40 (accepted) and 41 (rejected) characters; status conditions, hostname, magicDNSBaseDomain, ipv4Prefix, ipv6Prefix
+3	0	1.3 Implement prefix allocator over a ConfigMap ledger with resourceVersion conflicts, plus unit tests for concurrent allocation, reuse after restart and pool exhaustion
+4	0	1.4 Implement Tenant reconciler skeleton: namespace tenant-<name> with tenant labels, prefix allocation into status, deletion finalizer reporting DeletionNotSupported, envtest suite
+5	0	1.5 Write deploy/base: CRD, ServiceAccount, least-privilege ClusterRole (incl. pods/exec), operator Deployment, default-deny NetworkPolicy template, kustomization
+6	0	1.6 Add controlplane CI workflow (build, vet, test, race, lint, kustomize build), kept out of upstream PRs, and wire the module-scoped constraints

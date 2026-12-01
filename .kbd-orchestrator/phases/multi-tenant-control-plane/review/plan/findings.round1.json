@@ -1,0 +1,62 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "plan.md",
+      "claim": "SC-7 bypasses the deployed derper, so the shared DERP deployment and its client-verification wiring can be broken while the acceptance scenario still passes.",
+      "evidence": "Change 5 promises to 'Deploy a derper at derp.know-me.tools' with '-verify-client-url-fail-open=false', but SC-7's oracle is only 'POST operator /verify' and its negative control also queries '/verify' directly. No scenario forces a client through the shared derper or verifies that the derper actually calls the control-plane endpoint.",
+      "suggested_fix": "Add acceptance through the actual derper: force a new same-tenant client connection to relay through it, demonstrate registered-node admission and unknown-node denial, and make the operator or tenant fan-out unavailable to demonstrate that the derper itself denies new clients. Also assert that tenant DERP maps contain no public fallback."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "The planned delivery does not satisfy G-03's DNS-01 wildcard-TLS requirement.",
+      "evidence": "G-03 requires 'wildcard TLS for `*.know-me.tools` from cert-manager DNS-01', while Scope cuts states: 'Prod issuer stays a placeholder and only the dev self-signed path is exercised.' The sole boundary e2e run uses that dev overlay, so no functional DNS-01 issuer or certificate issuance is delivered or validated.",
+      "suggested_fix": "Either provide a concrete DNS-01 issuer configuration and an executable issuance check, or explicitly amend G-03 and the phase completion criteria to limit this phase to self-signed dev TLS plus an unvalidated production template."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "SC-5's negative control refers to a bravo peer that the test fixture never creates, so it cannot establish that the cross-tenant ping target is alive and reachable.",
+      "evidence": "Change 6 creates 'two tailscale clients to alpha and one to bravo', and SC-3 requires bravo to contain exactly one node, yet SC-5 says 'bravo-c1 pinging its own peer path succeeds'. With only bravo-c1, there is no same-tenant peer path to exercise.",
+      "suggested_fix": "Add bravo-c2 and demonstrate bravo-c1 to bravo-c2 connectivity during SC-5, or replace the control with one that simultaneously proves bravo-c1's tailnet data path is operational while alpha-c1's cross-tenant probe fails."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "SC-8's negative control is internally inconsistent and does not validate the disjoint-prefix oracle.",
+      "evidence": "SC-8 specifies: 'Allocator unit test with conflict injection disabled demonstrates a duplicate allocation.' Disabling conflict injection does not itself demonstrate a duplicate or show that optimistic-concurrency conflict handling prevents one, and this unit-test arrangement does not show that the e2e pairwise-disjoint assertion can detect duplicate prefixes.",
+      "suggested_fix": "Use a fixture containing duplicate prefixes that must make the SC-8 assertion fail. Separately test real or injected ResourceVersion conflicts with retries enabled, proving that concurrent allocation still returns disjoint prefixes."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "No planned work owns fixing and re-reviewing blocking security findings, although G-07 requires that none remain open.",
+      "evidence": "Change 6 schedules task 6.4 as a 'review only after the complete implementation', after which change 7 can proceed. Its described work is to write the threat model and review the implementation; the only stated repair allowance is '3 repair attempts per failing scenario', which does not cover security-review findings.",
+      "suggested_fix": "Add an explicit remediation and independent re-review loop to change 6, and make completion of change 6\u2014and the start of documentation\u2014conditional on all blocking findings being closed with recorded evidence."
+    },
+    {
+      "severity": "WARNING",
+      "file": "plan.md",
+      "claim": "The Tenant admission rules allow names for which the derived namespace name is invalid.",
+      "evidence": "Change 1 permits 'DNS-label names' and creates 'namespace tenant-<name>'. A DNS label can be 63 characters, but the seven-character 'tenant-' prefix leaves at most 56 characters for the tenant name in a valid 63-character namespace name. The same unbounded derivation is used for 'hs_<tenant>' database identifiers, which can also exceed PostgreSQL's identifier limit.",
+      "suggested_fix": "Constrain Tenant names to at most 56 characters and validate all derived identifier limits, or generate bounded, collision-safe resource names. Add admission and reconciler tests for the maximum accepted length and the first rejected length."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

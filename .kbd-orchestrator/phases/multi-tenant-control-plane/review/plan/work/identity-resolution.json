@@ -1,0 +1,31 @@
+{
+  "sources": {
+    "": "1a73d7a75bfff400ca0a73c70ba9f9c183f7b0b2940634470f145102ddec039d",
+    "multi-tenancy-operator-docs": "b3558a73897f5e8971ab70956f980d95247f35f9507a9148473528d2e13a9ece"
+  },
+  "survivorKey": "multi-tenancy-operator-docs",
+  "targetKey": "multi-tenancy-operator-docs",
+  "taskMappings": [
+    {
+      "sourceKey": "multi-tenancy-operator-docs",
+      "sourceTaskKey": "1",
+      "targetTaskKey": "1"
+    },
+    {
+      "sourceKey": "multi-tenancy-operator-docs",
+      "sourceTaskKey": "2",
+      "targetTaskKey": "2"
+    },
+    {
+      "sourceKey": "",
+      "sourceTaskKey": "0",
+      "targetTaskKey": "phantom-0"
+    },
+    {
+      "sourceKey": "",
+      "sourceTaskKey": "1",
+      "targetTaskKey": "phantom-1"
+    }
+  ],
+  "receiptMappings": []
+}

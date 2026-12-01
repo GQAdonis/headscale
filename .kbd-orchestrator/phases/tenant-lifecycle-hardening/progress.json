@@ -1,0 +1,153 @@
+{
+  "schemaVersion": "2",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 350,
+  "derivedRevision": 350,
+  "frontier": {
+    "eb6117c6-cee9-41da-b241-197177b20dac": 350
+  },
+  "conflictCount": 0,
+  "phase": "tenant-lifecycle-hardening",
+  "phaseId": "tenant-lifecycle-hardening",
+  "parentPhase": null,
+  "last_updated": "2026-11-30T02:06:42.971505Z",
+  "last_updated_by": "kbd-runtime",
+  "changes_total": 7,
+  "changes_completed": 7,
+  "implementation_total": 7,
+  "implementation_completed": 7,
+  "completion": {
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 7,
+      "total": 7,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "certification": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "publication": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    }
+  },
+  "completionScopes": {
+    "completion": "phase",
+    "runCompletion": "run"
+  },
+  "runCompletion": {
+    "scope": "run",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 15,
+      "total": 15,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "COMPLETE",
+      "summary": "Boundary e2e official run 3 (evidence/20261113T080854Z): SC-1..11 + SEC-1..8 PASS, spike /ts2021 PASS, restores/evidenceScan/cleanup PASS. controlplane build/vet, make test, test-postgres, test-race, renders PASS. Root module: all pass except TestAPIv2/TSCLI BLOCKED-env (tscli from nix not installed).",
+      "blockers": []
+    },
+    "certification": {
+      "status": "COMPLETE",
+      "summary": "Final cumulative cross-model review (review/final/receipt.json): 8 slices k3.1-pro-highspeed + fixes confirmation PASS; 9 CRITICAL triaged (5 fixed fcbe64f6, 3 false positives, 1 spec/decision amended); 2 slices harness-native fallback after Kimi and operator-approved MiniMax-M3 both failed; WARNINGs logged. Security review 6.4/6.6 closed.",
+      "blockers": []
+    },
+    "publication": {
+      "status": "PENDING",
+      "summary": "Local branch mtcp/multi-tenant-control-plane only; no push/PR (operator decision).",
+      "blockers": []
+    }
+  },
+  "changes": [
+    {
+      "id": "harden-operator-correctness",
+      "title": "harden-operator-correctness",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 5,
+      "tasks_done": 5,
+      "last_task_completed": "1.5 Tooling. Owner: controlplane-engineer",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "extend-tenant-lifecycle-api",
+      "title": "extend-tenant-lifecycle-api",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 2,
+      "tasks_done": 2,
+      "last_task_completed": "2.2 Tests. Owner: controlplane-engineer",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "release-tenant-resources",
+      "title": "release-tenant-resources",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 4,
+      "tasks_done": 4,
+      "last_task_completed": "3.4 `/verify` eligibility. Owner: controlplane-engineer",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "tenant-suspend-resume",
+      "title": "tenant-suspend-resume",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 1,
+      "tasks_done": 1,
+      "last_task_completed": "4.1 Suspend and resume. Owner: controlplane-engineer",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "per-tenant-headscale-version",
+      "title": "per-tenant-headscale-version",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 1,
+      "tasks_done": 1,
+      "last_task_completed": "5.1 Image override. Owner: controlplane-engineer",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "lifecycle-acceptance",
+      "title": "lifecycle-acceptance",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 4,
+      "tasks_done": 4,
+      "last_task_completed": "6.4 Remediation of blocking findings, and a re-review. Owner: controlplane-engineer",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "lifecycle-operator-docs",
+      "title": "lifecycle-operator-docs",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 2,
+      "tasks_done": 2,
+      "last_task_completed": "7.2 (**post-boundary**) Replace every `PENDING-BOUNDARY` marker with the boundary run's evidence (run ID, scenario verdicts), and do a verification reading of every page against the code. This runs af",
+      "next_task_pending": null,
+      "blockers": []
+    }
+  ],
+  "children": {},
+  "migrationStatus": null
+}

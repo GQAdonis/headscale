@@ -1,0 +1,512 @@
+{
+  "contractVersion": "1",
+  "kind": "kbd.adopted-contract",
+  "identity": {
+    "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "phaseId": "tenant-lifecycle-hardening",
+    "planRevision": 1,
+    "contractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a"
+  },
+  "digestNormalization": {
+    "algorithm": "sha256",
+    "command": "jq -S -c 'del(.identity.contractDigest) | del(.identity.planRevision)'",
+    "stalenessRule": "REJECT-STALE when the digest differs from the latest non-superseded adoption decision for this contract path"
+  },
+  "adoptionSource": "Explicit operator answers in session eb271aea (2026-11-14) to the 9 assessment questions: scope lifecycle+debt (G-02, G-03 excluded); retention grace-then-drop (168h default); prefix quarantine both families (720h default); suspend scales to 0 and denies relay; per-tenant image roll-forward; separate CI workflow; vendor hash Dockerfile-only; method VLBV",
+  "decisionOwner": "Travis James (operator)",
+  "amendmentPolicy": "Material changes (scope, scenarios, budgets, routes) require a signed amend-contract manifest and --supersedes; amendments are merged into plan.md before re-review",
+  "releaseClaim": {
+    "userOperation": "A cluster administrator deletes, suspends/resumes or upgrades one tenant through its Tenant object; deletion quiesces at once, keeps the tenant's data for a grace period, then purges its database, role, namespace and PVC and quarantines its /22 and /64; no lifecycle operation affects another tenant; the previous isolation guarantees still hold.",
+    "supportedEnvironments": [
+      "Kubernetes 1.35 with Gateway API (Envoy Gateway v1.9.3) and cert-manager v1.21.3; verified on k3d 5.9.0 / OrbStack",
+      "Operator-supplied PostgreSQL server (dev: in-cluster single instance)"
+    ],
+    "currentCapabilities": "Create only (multi-tenant-control-plane, closed PASS, e2e 19/19 evidence/20261113T080854Z). Delete blocked by the deletion-guard finalizer; no suspend, no per-tenant image; 21 final-review WARNINGs and 9 debt items open (debt-inventory.md).",
+    "explicitUnknowns": [
+      "Whether tscli can be installed on the boundary machine (D-07; blocks tests-pass)",
+      "Exact tscli version pinned by flake.lock nixpkgs",
+      "Whether a push for a GitHub CI run will be authorized (DB-3 CI run NOT_EXERCISED otherwise)"
+    ]
+  },
+  "statusVocabulary": [
+    "PASS",
+    "FAIL",
+    "BLOCKED",
+    "NOT_EXERCISED"
+  ],
+  "scenarioMatrix": [
+    {
+      "id": "LC-1",
+      "name": "Delete quiesces and holds data",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-1)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "gamma-c1 Running; its registered key probed (all admitted) until every operator replica logged `verify decision=admit` for it, at most 20 waves; if the derper's `/verify` client reaches only some replicas, every replica that denies the key after the transition must be one that admitted it during priming and must deny with the attributed reason (else INCONCLUSIVE); `kubectl delete tenant gamma` (with the group); within 60 s of gamma's deletionTimestamp `Deleting=True/GracePeriod`, Deployment replicas 0, no HTTPRoute; `purgeAfter - deletionTimestamp` in 90..105 s; `https://gamma.know-me.tools/health` not 200; `hs_gamma` database and role kept, the role with `rolcanlogin = f` (L6, review-lifecycle R-10), namespace (Active) and PVC kept; the same key probed: all refused, a deny with `reason=tenant_deleting` logged by the replica that answered (named), the summed counter `{decision=\"deny\",reason=\"tenant_deleting\"}` up by at least 1, per-replica deltas recorded",
+      "negativeControl": "in the same window bravo-c1's registered key is admitted; alpha-c1 pings alpha-c2",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-2",
+      "name": "Purge after grace releases everything",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-2)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "After `purgeAfter`: Tenant gamma is gone; namespace tenant-gamma is gone; `pg_database`/`pg_roles` contain no `hs_gamma`; the IPAM ledger has no gamma allocation and exactly one quarantine record holding gamma's previous `/22` **and** `/64` with `releasedAt` set",
+      "negativeControl": "`hs_alpha` and `hs_bravo` still exist and alpha's role connects to `hs_alpha`; alpha and bravo stay Ready",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-3",
+      "name": "Released prefixes are quarantined",
+      "ownerTask": "release-tenant-resources/1",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-3)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "Just before delta is created, the harness computes from the ledger the lowest IPv4 and IPv6 slots that are neither allocated nor quarantined, and records them. It asserts that gamma's quarantined `/22` and `/64` are below those slots, so gamma's slots would be the lowest choice if quarantine were ignored. Then delta's `ipv4Prefix` and `ipv6Prefix` both differ from gamma's and equal the recorded lowest non-quarantined slots",
+      "negativeControl": "Unit test (in the boundary `go test`): with quarantine 0 the same release-then-allocate sequence returns gamma's slots, proving the check detects reuse",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-4",
+      "name": "Suspend denies, resume restores",
+      "ownerTask": "tenant-suspend-resume/1",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-4)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "alpha-c1's registered key probed (all admitted) until every operator replica logged `verify decision=admit` for it, at most 20 waves; if the derper's `/verify` client reaches only some replicas, every replica that denies the key while alpha is suspended must be one that admitted it during priming and must deny with the attributed reason (else INCONCLUSIVE). Before suspend, `derpprobe` with alpha-c1's registered private key is admitted (`verify decision=admit` for that key). `kubectl patch tenant alpha --type merge -p '{\"spec\":{\"suspend\":true}}'` → within 60s `Suspended=True`, `Ready=False/Suspended`, replicas 0; the same probe with the same key is refused, with `verify decision=deny reason=tenant_suspended` and that counter increased. Then `suspend:false` → alpha-c1/alpha-c2 return online with the same node IDs and IPs and no re-auth; the alpha pre-auth key ID annotation is unchanged; the probe is admitted again",
+      "negativeControl": "While alpha is suspended, a probe with bravo-c1's key is admitted, bravo-c1 pings bravo-c2, and bravo's pod UID is unchanged",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-5",
+      "name": "Per-tenant upgrade rolls forward",
+      "ownerTask": "per-tenant-headscale-version/1",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-5)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "Setting `spec.headscaleImage` on bravo to the second build's digest changes only tenant-bravo's Deployment image; `status.headscaleImage` reports it after the rollout; bravo-c1/bravo-c2 return online with the same node IDs; alpha's pod UID and image are unchanged",
+      "negativeControl": "`spec.headscaleImage: headscale:tag-without-digest` is rejected at admission (CEL) and the Tenant is unchanged",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-6",
+      "name": "Purge with Postgres unreachable never half-releases",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-6)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "epsilon deleted; before purgeAfter the Postgres rule of NetworkPolicy `controlplane-system/controlplane-operator-egress` is removed by a JSON patch (with a `test` op; saved as `lc6-egress-patch.json`) and the operator's open Postgres sessions are terminated; after purgeAfter `Deleting=False/PurgeFailed` with a message containing `1 (drop database and role hs_epsilon)` (the step-1 wording of `purge()` in `internal/controller/delete.go`: the failure is at step 1, review-lifecycle R-09), `hs_epsilon` still in `pg_database`, the finalizer kept, namespace tenant-epsilon Active, epsilon's allocation still in the ledger and no quarantine record",
+      "negativeControl": "the saved rules merged back (restore pushed first), a poke: epsilon purges as in LC-2",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-7",
+      "name": "Leader loss mid-purge releases exactly once",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-7)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "With 2 operator replicas, delete Tenant zeta. The harness kills the leader pod only after observing partial purge progress: `hs_zeta` is dropped while namespace tenant-zeta still exists or is Terminating. It records the leader identity before and after and the purge step at kill time. zeta is then fully purged (LC-2 oracle for zeta) and the ledger has exactly one quarantine record for zeta's prefixes. If the kill did not land mid-purge, the attempt is INCONCLUSIVE and retried (within the repair budget), never PASS",
+      "negativeControl": "envtest (in boundary `go test`): two reconcilers on the same Tenant with a shared ledger yield exactly one quarantine record; the same test with the idempotency guard disabled (test hook) yields a detected duplicate",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-8",
+      "name": "Malformed ledger key never half-releases (L7)",
+      "ownerTask": "release-tenant-resources/1",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-8)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "`quarantine.x.0` with a malformed value merged into the ledger (restore pushed first); kappa deleted; after purgeAfter `Deleting=False/PurgeFailed` with a message naming step `3 (release`, kappa's allocation and the bad key still in the ledger; live tenants' Ready recorded as an observation",
+      "negativeControl": "the bad key removed (merge patch to null), a poke: kappa purges as in LC-2",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "LC-9",
+      "name": "Grace clock cannot be shortened (L5)",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario LC-9)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "iota is created with `purge-after: 2000-01-01T00:00:00Z`; after `kubectl delete`, `status.purgeAfter >= deletionTimestamp + 90 s`; the annotation is patched back to 2000-01-01 inside the grace period (its read-back within 30 s is recorded); the operator's `Purged` event for iota is at least 90 s after the deletionTimestamp",
+      "negativeControl": "the clock does run: iota is purged as in LC-2",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-9",
+      "name": "Operator namespace deletion is confined",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-9)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "VAP `tenant-namespace-identity` has `failurePolicy: Fail` and a rule matching namespace DELETE; its binding exists with `validationActions` containing `Deny` and no `matchResources`; `kubectl delete namespace <ns> --dry-run=server --as <operator SA>`: `default` is refused (Kubernetes' namespace protection refuses it before admission; the refusing component is recorded), and a non-tenant namespace `sec9-plain` and an unlabelled namespace `tenant-fake` (both created as cluster-admin, removed afterwards) are each refused by `tenant-namespace-identity`",
+      "negativeControl": "the same dry-run on `tenant-alpha` is allowed (it stays Active)",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-10",
+      "name": "Nulled database stamp does not wedge purge (L3)",
+      "ownerTask": "release-tenant-resources/2",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-10)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "eta deleted after the fixture; purged as in LC-2; a Warning `DatabaseStampMissing` event for eta",
+      "negativeControl": "the fixture (recorded before the deletes): `hs_eta` carried eta's `tenant-uid` stamp, tenant role `hs_eta` ran `COMMENT ON DATABASE hs_eta IS NULL` successfully, the stamp reads NULL afterwards",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-11",
+      "name": "Cross-database grant does not block role drop (L4)",
+      "ownerTask": "release-tenant-resources/2",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-11)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "theta deleted after the fixture; purged as in LC-2 (role `hs_theta` gone); `hs_bravo` exists, bravo Ready, `/api/v1/health` 200; the harness then drops its fixture table",
+      "negativeControl": "the fixture: as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11` and `GRANT SELECT … TO hs_theta`; `has_table_privilege` true and a `pg_shdepend` row of hs_theta in hs_bravo",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-12",
+      "name": "Non-allowlisted image override refused (L14)",
+      "ownerTask": "per-tenant-headscale-version/1",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-12)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "delta's `spec.headscaleImage` set to `registry.invalid/e2e/headscale@sha256:<64 a>` (digest-pinned, so CEL admits it; the repository is not allowlisted): `InstanceReady=False/ConfigInvalid`; the Deployment image and generation unchanged 10 s later",
+      "negativeControl": "the override removed: delta back to `InstanceReady=True` and Ready",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-13",
+      "name": "Purge holds without the namespace-delete guard (L2, R-04)",
+      "ownerTask": "release-tenant-resources/3",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-13)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "sec13 deleted; 15 s before purgeAfter binding `tenant-namespace-identity` is saved and deleted (restore pushed first); `Deleting=False/PurgeFailed` naming the namespace delete guard; namespace tenant-sec13 Active without a deletionTimestamp; while the guard is broken `hs_sec13` is still in `pg_database` and `pg_roles` (count 1 each: the guard is checked before step 1 when the namespace exists, review-lifecycle R-04); the binding restored and its live `.spec` compared with the saved copy's `.spec` (equal, with `Deny`; R-11) before anything else runs. A failed restore or a `.spec` mismatch stops the run, and the EXIT trap retries it",
+      "negativeControl": "after the restore, a poke: sec13 purges as in LC-2",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-14",
+      "name": "Forged foreign stamp on own database does not wedge purge (R-01)",
+      "ownerTask": "release-tenant-resources/2",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-14)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "sec10b deleted after the fixture; purged as in LC-2 (`hs_sec10b` dropped, role gone) although its stamp names a foreign UID; a Warning `DatabaseStampForged` event for sec10b; the role's stamp and the database owner before the delete are recorded",
+      "negativeControl": "the fixture, recorded before the delete: `hs_sec10b` carried sec10b's own stamp, tenant role `hs_sec10b` ran `COMMENT ON DATABASE hs_sec10b IS 'tenancy.know-me.tools/tenant-uid=00000000-0000-0000-0000-000000000000'` successfully, and the comment reads exactly that value",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "SEC-15",
+      "name": "Peer-tenant database settings cannot block role drop (R-02, RR-01)",
+      "ownerTask": "release-tenant-resources/2",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SEC-15)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "three sub-cases, each with a fresh tenant created when SEC-15 starts: **ro** (sec11b-ro) as `hs_bravo` `ALTER DATABASE hs_bravo SET default_transaction_read_only = on`; then **nc** (sec11b-nc) `ALTER DATABASE hs_bravo ALLOW_CONNECTIONS false`; then **role** (sec11b-role) as `hs_bravo` `ALTER DATABASE hs_bravo SET role = 'hs_bravo'` (RR-01: the admin would assume that role at session start in hs_bravo and `DROP OWNED` would be denied). hs_bravo's `datallowconn` and database-level settings (including `role`) are recorded first; each tenant is deleted, the tamper applied 10 s before its purgeAfter (restore pushed first), the tenant purges as in LC-2 (role gone); the tamper is undone as the superuser as soon as the tenant is gone, and hs_bravo's `datallowconn` and settings must equal the recorded ones, bravo Ready (within 300 s) and `/api/v1/health` 200 before the next sub-case. ro: bravo's sessions opened under the tamper are terminated after the restore (they keep the read-only default). nc (RR-06): the state right after the purge must equal the state read back after the tamper (`datallowconn` false: the operator closed what it opened), and the tenant must have a Warning `DependentDatabaseReopened` event naming hs_bravo and no `DependentDatabaseLeftOpen` event. The last `Deleting` message seen (R-02 names the blocking database) is recorded. Each sub-case's verdict is recorded as observation `subcase.ro`, `subcase.nc`, `subcase.role`; SEC-15 is PASS only when all three pass. A failed restore stops the run",
+      "negativeControl": "the fixtures: before the deletes, as `hs_bravo` in `hs_bravo`, `CREATE TABLE e2e_sec11b` and `GRANT SELECT … TO hs_sec11b_ro` / `hs_sec11b_nc` / `hs_sec11b_role` (privilege true, a `pg_shdepend` row each); before each purge the tamper reads back as the superuser (`default_transaction_read_only=on`; `datallowconn` false; `role=hs_bravo`) while the tenant still exists in `Deleting=True/GracePeriod`, so the tamper landed before the purge (RR-06). Postgres refuses `ALLOW_CONNECTIONS false` for the session's own database and a tenant role connects only to its own: when `hs_bravo` is refused, the superuser sets the same state and the evidence says so",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "DB-1",
+      "name": "ServiceMonitor keeps tenant targets (W-12)",
+      "ownerTask": "harden-operator-correctness/3",
+      "productionEntry": "bash controlplane/hack/check_monitoring_render.sh",
+      "realCollaborators": [
+        "kustomize",
+        "Prometheus Operator ServiceMonitor schema"
+      ],
+      "oracle": "`kustomize build deploy/overlays/dev-monitoring` renders the final relabel rule with an explicit non-empty `regex` that matches only an empty tenant label; the render check asserts it",
+      "negativeControl": "The render check fails when fed the pre-fix ServiceMonitor fixture (regex omitted)",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "DB-2",
+      "name": "Gateway API discovered after start (D-02)",
+      "ownerTask": "harden-operator-correctness/1",
+      "productionEntry": "cd controlplane && go test ./internal/... (envtest DB-2)",
+      "realCollaborators": [
+        "envtest kube-apiserver 1.35",
+        "Gateway API CRDs v1"
+      ],
+      "oracle": "envtest (in boundary `go test`): manager starts without Gateway API CRDs; the CRDs are installed afterwards; the route stage of a Tenant converges without restarting the manager",
+      "negativeControl": "The same test with discovery disabled (test hook) leaves the route stage at reason `GatewayAPIUnavailable`",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "DB-3",
+      "name": "CI workflow runs the module checks (D-03)",
+      "ownerTask": "harden-operator-correctness/5",
+      "productionEntry": "actionlint .github/workflows/controlplane.yml && ! actionlint controlplane/hack/fixtures/ci-broken-on.yml",
+      "realCollaborators": [
+        "actionlint"
+      ],
+      "oracle": "`actionlint .github/workflows/controlplane.yml` exits 0 and the workflow's run steps contain the controlplane build, vet, test, lint and kustomize-render commands; a CI run on GitHub is NOT_EXERCISED unless a push is authorized",
+      "negativeControl": "actionlint fails on a fixture copy with a broken `on:` block",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    },
+    {
+      "id": "REG-1",
+      "name": "Previous scenarios still pass",
+      "ownerTask": "lifecycle-acceptance/2",
+      "productionEntry": "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence <path> (scenario SC-1..SC-11, SEC-1..SEC-8)",
+      "realCollaborators": [
+        "k3d 5.9.0 (k3s 1.35)",
+        "kube-router NetworkPolicy",
+        "headscale built from this tree (two builds)",
+        "tailscale client image",
+        "Envoy Gateway v1.9.3",
+        "cert-manager v1.21.3",
+        "PostgreSQL",
+        "derper"
+      ],
+      "oracle": "SC-1..SC-11 and SEC-1..SEC-8 each report PASS **in the same run** as the scenarios above. SEC-7's restore deletes `sec7c` and `sec7f` through the operator without touching finalizers: both Tenants disappear, `hs_sec7c` is purged (owned), and the foreign `hs_sec7f` database and role still exist afterwards (skipped as not owned) until the harness removes its own fixture",
+      "negativeControl": "Each regression scenario keeps its previous-phase negative control",
+      "fixtures": "Fresh k3d cluster tlh-e2e; tenants alpha, bravo (clients alpha-c1/c2, bravo-c1/c2, DERP-only alpha-c3), gamma (client gamma-c1), delta, epsilon, zeta; operator with 2 replicas and --deletion-grace-period=90s --prefix-quarantine=720h; images pinned by local==registry digest",
+      "evidence": "argv, exit code, redacted stdout/stderr excerpt and verdict per scenario in evidence/<UTC stamp>/e2e.json"
+    }
+  ],
+  "functionalScope": [
+    "harden-operator-correctness: 21 final-review WARNINGs, REVOKE contention, late Gateway API discovery, CI workflow, tooling",
+    "extend-tenant-lifecycle-api: spec.suspend, spec.headscaleImage, lifecycle status, --deletion-grace-period, --prefix-quarantine",
+    "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility",
+    "tenant-suspend-resume: suspend scales to 0 and denies relay; resume restores",
+    "per-tenant-headscale-version: per-tenant digest-pinned image, roll forward",
+    "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+    "lifecycle-operator-docs: runbooks and limitations for delete, suspend, upgrade, flags, CI"
+  ],
+  "resilienceScope": {
+    "policy": "Adopted requirements never defer via budget overflow (exhaustion => checkpoint + BLOCKED); only never-adopted optional items may defer.",
+    "deferredOptional": [
+      "Immediate purge before grace expiry",
+      "Grafana dashboards and alerts"
+    ]
+  },
+  "exclusions": [
+    "Relay hardening: derper HA, certificate reload, accept-loop flood limiting (G-02, next phase)",
+    "Production DNS-01 validation (G-03, next phase)",
+    "Backup/restore product feature; upgrade rollback",
+    "Tenant self-service API; multi-cluster",
+    "KBD phantom-row repair (D-08) and review tooling config (D-09): operator tooling"
+  ],
+  "requiredSafetyChecks": [
+    "Blocking constraints in .kbd-orchestrator/constraints.md with no exemption, including tests-pass (root go test ./..., needs tscli), controlplane-build-passes, controlplane-tests-pass, deploy-renders, no-credentials-in-deploy, controlplane-isolated-from-core",
+    "LC-6, LC-7, LC-8 PASS: no prefix released before DB/role drop and namespace removal are confirmed; exactly one quarantine record per purge",
+    "SEC-9 PASS: operator namespace deletion confined to labelled tenant-* namespaces",
+    "REG-1: SC-1..SC-11 and SEC-1..SEC-8 PASS in the same run as the lifecycle scenarios",
+    "refine-validate receipt per change (D-05)",
+    "Independent cross-model diff review with no open CRITICAL findings; D-06 slices re-reviewed cross-model",
+    "Security review 6.3 closed, blocking findings fixed and re-reviewed (6.4)",
+    "Re-run rule: any product fix after the boundary re-runs the full packet before verify/archive",
+    "Confirmation cycle: post-gate fixes get one cross-model review of the fix delta; a second BLOCK escalates to the operator",
+    "Purge never drops a database or role not stamped with the Tenant's UID (skipped as not owned)",
+    "Threat-model and security-review scenarios LC-8, LC-9, SEC-10..SEC-15 PASS (threat-model §8, review-lifecycle.md, rereview-lifecycle.md)"
+  ],
+  "budgets": {
+    "timeMinutes": 900,
+    "toolCalls": 2500,
+    "repairAttempts": 3,
+    "noProgressLimit": 3,
+    "tokenBudget": "UNKNOWN",
+    "tokenFallback": "toolCalls ceiling governs",
+    "exhaustion": "checkpoint + BLOCKED; never silent PASS; docs/state may be saved without running product tests"
+  },
+  "evidenceInvalidation": "Keyed on contract digest, plan revision, per-change spec digest, git tree hash of controlplane/, deploy/ and .github/workflows/controlplane.yml (operator image digest), both headscale build digests, tailscale-client and derper image digests, Envoy Gateway, cert-manager and k3d versions; any product change after the boundary re-runs the full packet into a new dated folder; docs-only changes re-run only the docs reading; history preserved",
+  "workerRoutes": {
+    "agent": "claude-code native team subagents (.claude/agents)",
+    "model": "anthropic/claude-opus-5-5 (docs: anthropic/claude-sonnet-5-5)",
+    "billing": "operator Claude subscription; Kimi coding plan and MiniMax plan for review",
+    "subagents": "controlplane-engineer, security-reviewer, docs-writer; independent review moonshot/k3.1-pro-highspeed (fallback minimax/MiniMax-M3, then harness-native recorded as same-family) via liter-llm",
+    "reviewRoundsMax": 2
+  },
+  "boundaryPacket": {
+    "postImplementationOnly": true,
+    "singleRun": true,
+    "commands": [
+      "go build ./... && go test ./...",
+      "cd controlplane && go build ./... && go vet ./... && go test ./...",
+      "for d in deploy/base deploy/overlays/*/; do kustomize build \"$d\" >/dev/null || exit 1; done",
+      "actionlint .github/workflows/controlplane.yml && ! actionlint controlplane/hack/fixtures/ci-broken-on.yml",
+      "bash controlplane/hack/check_monitoring_render.sh",
+      "bash controlplane/hack/e2e/run.sh --cluster tlh-e2e --evidence .kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/<UTC stamp>/e2e.json"
+    ],
+    "expectedEffects": [
+      "Local k3d cluster tlh-e2e created and populated, then deleted at cleanup",
+      "Container images pulled and two headscale images built from this tree",
+      "Tenants gamma, epsilon, zeta deleted and purged inside the cluster (their in-cluster DBs dropped)",
+      "Operator→Postgres egress blocked temporarily for LC-6; operator leader pod deleted for LC-7; Postgres stopped for SEC-5; derper flooded for SEC-6",
+      "evidence/<UTC stamp>/e2e.json written under this phase"
+    ],
+    "requiredApprovals": "Operator authorization for the agent-run k3d run and for installing tscli (machine change), recorded in execution.md before the run",
+    "receipts": [
+      "evidence/e2e.json",
+      "per-command exit codes in execution.md",
+      "image digests"
+    ],
+    "cleanup": [
+      "k3d cluster delete tlh-e2e"
+    ],
+    "stopConditions": [
+      "Any blocking constraint fails or is BLOCKED (including tests-pass without tscli)",
+      "Docker/k3d unavailable → BLOCKED (not FAIL)",
+      "LC-6, LC-7 or SEC-9 FAIL → stop, record, do not continue",
+      "Any REG isolation scenario (SC-4..SC-7, SC-11) or SEC check FAIL → stop, record",
+      "Budget exhaustion"
+    ]
+  },
+  "status": {
+    "implementationComplete": false
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "file": ".kimi-code/agents/spec-architect.md",
+      "before": null,
+      "afterSha256": "b0b3e58896f454bfa697cc7147b04d429cc24e812867037d6989047d6933d37f"
+    },
+    {
+      "file": ".kimi-code/agents/controlplane-engineer.md",
+      "before": null,
+      "afterSha256": "8c4f6a6a0cb16c91c9c410d1cc6d1f52c9cf4e155a058acc04ea3e923b7584f7"
+    },
+    {
+      "file": ".kimi-code/agents/core-engineer.md",
+      "before": null,
+      "afterSha256": "f45820a21dbc5833abc858f196f2e168b4e2bd3ec31231df1c40f7a7f5fce7e1"
+    },
+    {
+      "file": ".kimi-code/agents/security-reviewer.md",
+      "before": null,
+      "afterSha256": "ecc3ea48de8f4eb29ee809f8aa5a6c9670adc62262e8ce3e14d3fab630fa131f"
+    },
+    {
+      "file": ".kimi-code/agents/docs-writer.md",
+      "before": null,
+      "afterSha256": "908210991b09c638138515702af1530da82cbe6a874a6c0067cc2ffc8dbcbb2c"
+    },
+    {
+      "file": ".kimi-code/agents/reviewer.md",
+      "before": null,
+      "afterSha256": "8b64d0a8516159f576bd096410915e853e48e3debab6f623981c024deddf79e7"
+    },
+    {
+      "file": ".agent-team/project-routing.json",
+      "before": "{\n  \"schemaVersion\": 1,\n  \"activeTeam\": \"headscale-mt\",\n  \"manifest\": \".agent-team/headscale-mt/team.json\",\n  \"target\": \"opencode\",\n  \"nativeDefinitions\": [\n    \".opencode/agents/spec-architect.md\",\n    \".opencode/agents/controlplane-engineer.md\",\n    \".opencode/agents/core-engineer.md\",\n    \".opencode/agents/security-reviewer.md\",\n    \".opencode/agents/docs-writer.md\",\n    \".opencode/agents/reviewer.md\"\n  ],\n  \"instructionFiles\": [\n    \"AGENTS.md\",\n    \"CLAUDE.md\"\n  ],\n  \"delegation\": \"native-definitions\",\n  \"limitations\": [\n    \"Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.\",\n    \"When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.\",\n    \"Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API.\"\n  ]\n}\n",
+      "afterSha256": "e65543f6aecae207ee750eb1bc7925930a5f500d18b71f35e7f9a2e48e296e06"
+    }
+  ]
+}

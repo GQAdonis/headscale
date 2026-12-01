@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/pgprovision/provisioner.go",
+      "line": 320,
+      "claim": "The advisory-lock wait is not bounded by the provisioner itself: PostgreSQL defaults lock_timeout to 0, so with the default setting and a deadline-free context a stuck lock holder can block role creation indefinitely and ErrCapacityLockBusy is never returned.",
+      "evidence": "capacityLockSQL merely executes pg_advisory_xact_lock and its comment says the wait is bounded by \"the connection's lock_timeout\", but the new transaction issues BEGIN followed directly by capacityLockSQL; no SET LOCAL lock_timeout or equivalent connection setup appears in the diff.",
+      "suggested_fix": "Set a finite lock_timeout for the creation transaction, for example with SET LOCAL lock_timeout before acquiring the advisory lock, and add a test that a contending holder produces an errors.Is(err, ErrCapacityLockBusy) result within that bound."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/route.go",
+      "line": 124,
+      "claim": "No regression tests accompany the new behavior, contrary to the tests-for-new-features constraint.",
+      "evidence": "The diff changes route acceptance, pre-auth expiry ordering, advisory-lock capacity serialization, fan-out deadline handling, strict JSON parsing, and namespace-identity admission, but contains no *_test.go changes; in particular there are no cases proving that a foreign ControllerName or stale ObservedGeneration cannot produce RouteReady.",
+      "suggested_fix": "Add focused tests for stale and current route generations, matching and foreign controller names, used-and-expired pre-auth keys, buffered admits at cancellation, trailing JSON, concurrent capacity creation, and operator attempts to remove or alter the namespace identity values."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

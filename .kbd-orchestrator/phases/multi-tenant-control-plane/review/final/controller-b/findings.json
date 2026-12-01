@@ -1,0 +1,44 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/controller/route.go",
+      "line": 114,
+      "claim": "Route readiness can be inferred from stale or wrong-controller status, allowing a Tenant to become Ready before its current HTTPRoute has actually been accepted.",
+      "evidence": "After upserting the spec, ensureRoute immediately calls routeAcceptance. The condition loop checks only cond == nil and cond.Status; it never requires cond.ObservedGeneration == route.Generation. findParentStatus also selects only by parent name, namespace and section name, ignoring RouteParentStatus.ControllerName. Consequently, an update can retain Accepted=True and ResolvedRefs=True from the previous generation, or select another controller's entry for the same parent, and return succeeded. This violates the readiness requirement that Ready=True only when every provisioning stage has actually succeeded.",
+      "suggested_fix": "Require Accepted and ResolvedRefs conditions for the current route generation and select status for the intended Gateway controller; after changing the spec, report RouteProgressing until that status is observed."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/route.go",
+      "line": 172,
+      "claim": "The drift predicate treats API-server defaulting inside compared route fields as operator-owned drift, which can cause perpetual HTTPRoute updates and watch-triggered reconciles.",
+      "evidence": "routeSpecInSync DeepEquals complete ParentRefs, Matches and BackendRefs values. Those structures contain defaulted optional fields\u2014for example, an omitted BackendRef weight can be read back as a pointer to the default value while the desired object retains nil\u2014so DeepEqual remains false even when the effective configuration is identical. Because SetupWithManager watches HTTPRoutes, each resulting update can trigger another reconcile, contradicting the function's claim that a converged route is never rewritten in a loop.",
+      "suggested_fix": "Normalize Gateway API defaults before comparison or compare only explicitly owned scalar fields with effective-default semantics; add a test using an API-defaulted existing HTTPRoute and a minimally rendered desired route."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/tenant_controller.go",
+      "line": 1,
+      "claim": "The substantial new reconciliation, credential and routing behavior has no accompanying test changes, including regression coverage explicitly required by the remediation specification.",
+      "evidence": "The diff adds database.go, networkpolicy.go, route.go and tenant_controller.go but no _test.go file. H1 explicitly requires TestEnsureDatabase_IgnoresPasswordFromForeignSecret, and DefaultDenyNetworkPolicy's own comment references TestDefaultDenyTemplateMatchesReconciler; neither test is added here. This breaches the warning constraint tests-for-new-features and leaves the stale-status and defaulting cases above uncovered.",
+      "suggested_fix": "Add controller tests for foreign-Secret password handling, database Secret convergence, default-deny rendering, stale/multi-controller route status, API-defaulted route specs, finalizer deletion behavior and stage failure/readiness transitions."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

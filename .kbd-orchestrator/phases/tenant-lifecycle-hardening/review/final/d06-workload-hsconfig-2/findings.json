@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/workload/networkpolicy.go",
+      "line": 216,
+      "claim": "NetworkPolicies fails open for an empty monitoring selector instead of enforcing the validation that makes the generated policy safe.",
+      "evidence": "Validate explicitly rejects len(c.MonitoringNamespaceLabels) == 0 because it \"would admit every namespace\", but NetworkPolicies neither calls Validate nor documents it as a precondition and constructs NamespaceSelector with MatchLabels: copyLabels(cfg.MonitoringNamespaceLabels). For an empty map this is an empty namespace selector, which matches every namespace and allows ingress to hsconfig.MetricsPort from all of them.",
+      "suggested_fix": "Make NetworkPolicies validate cfg and return an error, or otherwise fail closed on invalid configuration; alternatively introduce a validated configuration type so invalid selectors cannot reach the builder."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/workload/networkpolicy.go",
+      "line": 34,
+      "claim": "The new workload and network-policy behavior has no accompanying tests, including the namespace-prefix coupling that the code explicitly claims is pinned by one.",
+      "evidence": "The diff adds only networkpolicy.go and workload.go and no _test.go files, despite the scope stating that tests are included and the tests-for-new-features constraint requiring tests for new behavior. The tenantNamespacePrefix comment specifically says the internal/naming prefix is \"pinned by a test\", but no such test is added here.",
+      "suggested_fix": "Add table-driven tests for NetworkConfig.Validate, empty-selector handling, generated ingress/egress rules, image validation, labels/selectors, PVC defaults, and the tenant namespace prefix/default deployment configuration contract."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

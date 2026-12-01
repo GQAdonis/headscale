@@ -1,0 +1,4 @@
+1	0	2.1 Implement Postgres provisioner: quoted identifiers, idempotent CREATE ROLE/DATABASE, REVOKE CONNECT FROM PUBLIC, random password, never logged
+2	0	2.2 Write the per-tenant headscale-db Secret and DatabaseReady condition with requeue on failure
+3	0	2.3 Add deploy/overlays/dev Postgres StatefulSet and controlplane/hack/dev-secrets.sh that generates the admin Secret at install time
+4	0	2.4 Add integration tests against an ephemeral Postgres proving tenant A's role cannot connect to tenant B's database

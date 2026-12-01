@@ -1,0 +1,34 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/controller/delete_hardening.go",
+      "claim": "The L2 guard can return nil for a policy that does not actually match core, cluster-scoped Namespace DELETE requests, so it does not establish the promised fail-closed confinement.",
+      "evidence": "policyEnforcesNamespaceDelete checks only `slices.Contains(rule.Resources, \"namespaces\")` and `slices.Contains(rule.Operations, admissionregistrationv1.Delete)`. It does not inspect the rule's APIGroups, APIVersions, Scope, or ResourceNames. For example, an otherwise accepted rule with `scope: Namespaced`, `apiGroups: [\"apps\"]`, or a restrictive `resourceNames` passes this predicate but cannot confine deletion of arbitrary core/v1 namespaces. The supplied security re-review explicitly identifies this residual: \"the rule check accepts a rule whose `apiGroups`, `resourceNames` or `scope` exclude core namespaces.\"",
+      "suggested_fix": "Require at least one rule that effectively covers core-group v1 namespaces at cluster scope with DELETE and no resourceNames restriction, accounting for wildcard equivalents; alternatively compare the complete expected rule shape. Add negative tests for narrowed apiGroups, apiVersions, scope, and resourceNames."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/delete_hardening.go",
+      "claim": "The new security-guard, login-revocation, and grace-clock behavior has no accompanying tests in the change.",
+      "evidence": "The diff adds only `delete_hardening.go` and no `_test.go` changes, despite the `tests-for-new-features` constraint requiring tests for new behavior and the source comment referring to an envtest `TestEnvtest_*` guard case that checks the shipped policy expressions.",
+      "suggested_fix": "Add table-driven tests for guard acceptance and each narrowing/read-failure case, DisableLogin capability and error paths, and purgeAfterFor boundaries including pre-deletion annotations, shortening attempts, malformed annotations, and first-quiesce behavior."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

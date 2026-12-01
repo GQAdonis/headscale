@@ -1,0 +1,6 @@
+[judge] WARN: canonical judge/producer identity is incomplete; independence is degraded
+[MODEL_ROUTING] phase=adv-review-judge class=frontier model=MiniMax-M3 producer=claude-opus-5-5
+[judge] WARN: judge request to http://localhost:4000/v1 did not complete after
+[judge]       1 attempt(s), final timeout 500s (HTTP 000).
+[judge]       Raise ADV_JUDGE_TIMEOUT or ADV_JUDGE_RETRIES, or reduce the
+[judge]       packet size — unavailable (exit 3)

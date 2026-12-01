@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "BLOCK",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "file": "controlplane/internal/controller/tenant_controller.go",
+      "line": 358,
+      "claim": "A suspended Tenant reports a failed-stage Ready reason instead of the required Suspended reason whenever any provisioning stage also fails.",
+      "evidence": "The acceptance criterion requires that while spec.suspend is true the Tenant reports Ready=False with reason Suspended. The default switch arm sets failed for any unsuccessful, non-suspended stage, and the ReasonSuspended assignment is nested under `if failed == nil`/`if suspended`. Thus, for example, a suspended Tenant whose route stage reports GatewayAPIUnavailable bypasses this block and takes the existing failed-stage Ready path. The new comment explicitly documents this unintended spec exception: `Ready is False/Suspended unless a stage failed`.",
+      "suggested_fix": "When suspended, set Ready=False with ReasonSuspended regardless of another stage's failure, while retaining the individual failed-stage condition and returning its error or requeue result."
+    },
+    {
+      "severity": "WARNING",
+      "file": "controlplane/internal/controller/tenant_controller.go",
+      "line": 363,
+      "claim": "The successful suspended reconciliation path silently discards the stage result's requested requeue.",
+      "evidence": "The new branch returns `ctrl.Result{}, res.err`, whereas the normal path returns `ctrl.Result{RequeueAfter: res.requeueAfter}`. Consequently, any stage result carrying a requeueAfter on this path loses its timer and will not reconcile again until an unrelated watch event or error occurs.",
+      "suggested_fix": "Preserve the stage result in the suspended return: `return ctrl.Result{RequeueAfter: res.requeueAfter}, res.err`."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

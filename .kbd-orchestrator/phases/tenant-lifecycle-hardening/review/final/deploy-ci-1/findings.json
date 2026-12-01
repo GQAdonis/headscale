@@ -1,0 +1,36 @@
+{
+  "mode": "diff",
+  "verdict": "PASS",
+  "judge_model": "k3.1-pro-highspeed",
+  "producer_model": "claude-opus-5-5",
+  "isolation_mode": "rest-gateway:http://localhost:4000/v1",
+  "cross_model_check": "unverified-producer-unknown",
+  "findings": [
+    {
+      "severity": "WARNING",
+      "file": "controlplane/hack/fixtures/ci-broken-on.yml",
+      "line": 1,
+      "claim": "The DB-3 actionlint negative control is never exercised, so CI does not verify either the real workflow's trigger syntax or actionlint's ability to reject the broken fixture.",
+      "evidence": "The fixture header says `actionlint MUST fail on this file`, but the added `.github/workflows/controlplane.yml` contains only `go`, `lint`, and `deploy` jobs; none installs or invokes `actionlint` on either the workflow or this fixture.",
+      "suggested_fix": "Add a workflow-lint step that runs actionlint on `.github/workflows/controlplane.yml`, then runs it on `controlplane/hack/fixtures/ci-broken-on.yml` and fails if that negative-control invocation succeeds."
+    },
+    {
+      "severity": "WARNING",
+      "file": ".github/workflows/controlplane.yml",
+      "line": 14,
+      "claim": "Root module-only changes can bypass the only controlplane CI even though the nested module replaces the core module with the repository root.",
+      "evidence": "Both `push.paths` and `pull_request.paths` include only `controlplane/**`, `deploy/**`, `gen/client/v1/**`, and the workflow itself. The constraints state that `controlplane/` is a nested module with `replace => ../`; consequently a change limited to root `go.mod` or `go.sum` can alter the controlplane module graph or required Go version without triggering this workflow.",
+      "suggested_fix": "Add `go.mod` and `go.sum` to both path filters so root module-graph changes run the controlplane build, vet, tests, lint, and tidy checks."
+    }
+  ],
+  "judge_identity": {
+    "providerConnectionId": "kimi-coding-plan",
+    "providerId": "moonshot",
+    "modelId": "k3.1-pro-highspeed"
+  },
+  "sycophancy_screen": {
+    "reject_cap": 2,
+    "cap_overridden": false,
+    "cap_default": 2
+  }
+}

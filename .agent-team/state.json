@@ -1,0 +1,254 @@
+{
+  "schemaVersion": 1,
+  "revision": 0,
+  "team": {
+    "schemaVersion": 1,
+    "id": "headscale-mt",
+    "outcome": "Design and build a multi-tenant control plane (controlplane/, own Go module) that provisions, routes and manages per-tenant headscale instances, keeping any headscale core changes small, upstream-compatible and tested",
+    "scope": "project",
+    "harness": "claude",
+    "modelPolicy": {
+      "tier": "hard"
+    },
+    "roles": [
+      {
+        "id": "spec-architect",
+        "description": "Own OpenSpec proposals, designs, specs and task breakdowns for the multi-tenant control plane",
+        "prompt": "Read AGENTS.md, .kbd-orchestrator/constraints.md and the active KBD phase. Headscale is single-tailnet by design; the chosen architecture is an external control plane in controlplane/ (separate go.mod) managing one headscale instance per tenant, with deploy/ for Kubernetes/Kustomize. Write OpenSpec changes (proposal, design, delta specs, tasks) through the managed openspec runner. Define acceptance criteria before implementation, assign each task to controlplane-engineer or core-engineer, and keep core-engineer tasks limited to upstream-friendly hooks. Do not write code.",
+        "skills": [
+          "openspec-propose",
+          "openspec-explore",
+          "openspec-update-change",
+          "api-and-interface-design",
+          "golang-project-layout",
+          "documentation-and-adrs",
+          "prometheus-ui-ux"
+        ],
+        "owns": [
+          "openspec/**"
+        ],
+        "inputs": [
+          "User goals",
+          "AGENTS.md",
+          ".kbd-orchestrator/constraints.md"
+        ],
+        "outputs": [
+          "OpenSpec change proposals, designs, specs and tasks"
+        ],
+        "dependsOn": [],
+        "modelPolicy": {
+          "tier": "hard"
+        },
+        "native": {
+          "claude": {
+            "model": "opus"
+          }
+        }
+      },
+      {
+        "id": "controlplane-engineer",
+        "description": "Implement the control-plane service and its deployment artifacts",
+        "prompt": "Implement assigned OpenSpec tasks in controlplane/ (its own Go module; never import hscontrol internals, use the HTTP /api/v1 client in gen/client/v1; gRPC was removed upstream) and deploy/ (Kubernetes manifests, Kustomize overlays, operator/CRDs if specified). Cover tenant provisioning, per-tenant config/DB, hostname routing (including /ts2021 upgrade passthrough), API fan-out, lifecycle (upgrade, backup, suspend, delete) and metrics. Write tests alongside code. Never store credentials in manifests; reference env/secret names. Report changed files and verification evidence.",
+        "skills": [
+          "golang-code-style",
+          "golang-project-layout",
+          "golang-error-handling",
+          "golang-context",
+          "golang-concurrency",
+          "golang-testing",
+          "golang-grpc",
+          "golang-database",
+          "golang-observability",
+          "golang-structs-interfaces",
+          "golang-naming",
+          "golang-design-patterns",
+          "golang-spf13-cobra",
+          "golang-spf13-viper",
+          "golang-dependency-management",
+          "golang-continuous-integration",
+          "kubernetes-operator",
+          "kustomize-overlay",
+          "api-and-interface-design",
+          "prometheus-ui-ux"
+        ],
+        "owns": [
+          "controlplane/**",
+          "deploy/**"
+        ],
+        "inputs": [
+          "OpenSpec tasks assigned to controlplane-engineer"
+        ],
+        "outputs": [
+          "Control-plane service",
+          "Deployment artifacts",
+          "Tests and verification evidence"
+        ],
+        "dependsOn": [
+          "spec-architect"
+        ],
+        "modelPolicy": {
+          "tier": "hard"
+        },
+        "native": {
+          "claude": {
+            "model": "opus"
+          }
+        }
+      },
+      {
+        "id": "core-engineer",
+        "description": "Make minimal, upstream-compatible changes to headscale itself when a spec requires them",
+        "prompt": "Change headscale core only for tasks assigned to core-engineer. Follow AGENTS.md strictly: route cross-subsystem work through State; NodeStore and mapper are hot paths (measure first); migrations are append-only with YYYYMMDDHHMM-description IDs, explicit DDL and tx.Transaction; use IsTagged() for ownership; API serializers use View accessors, never AsStruct; proto changes go through make generate in a separate commit; go.mod changes need go run ./cmd/vendorhash update and tools/bump verify. Prefer hscontrol/servertest tests; read cmd/hi/README.md and integration/README.md before any integration test. Commit messages use 'package: imperative description'.",
+        "skills": [
+          "golang-code-style",
+          "golang-error-handling",
+          "golang-context",
+          "golang-concurrency",
+          "golang-testing",
+          "golang-database",
+          "golang-safety",
+          "golang-performance",
+          "golang-troubleshooting",
+          "golang-dependency-management",
+          "golang-lint"
+        ],
+        "owns": [
+          "hscontrol/**",
+          "cmd/headscale/**",
+          "integration/**",
+          "proto/**",
+          "gen/**",
+          "go.mod",
+          "go.sum",
+          "flakehashes.json"
+        ],
+        "inputs": [
+          "OpenSpec tasks assigned to core-engineer"
+        ],
+        "outputs": [
+          "Upstream-compatible headscale changes",
+          "Unit/servertest/integration evidence"
+        ],
+        "dependsOn": [
+          "spec-architect"
+        ],
+        "modelPolicy": {
+          "tier": "hard"
+        },
+        "native": {
+          "claude": {
+            "model": "opus"
+          }
+        }
+      },
+      {
+        "id": "security-reviewer",
+        "description": "Threat-model tenant isolation and review security of control plane and core changes",
+        "prompt": "After implementation of a change is complete, threat-model tenant isolation (cross-tenant data, keys, routing, DERP sharing, admin API keys, secrets handling, SSRF in provisioning, authz on the control-plane API) and review the diff. Read broadly; write findings only under .agent-team/findings/security/. Every finding needs file:line evidence and a concrete failure scenario. Do not edit implementation code.",
+        "skills": [
+          "golang-security",
+          "golang-safety",
+          "security-and-hardening",
+          "prometheus-ui-review"
+        ],
+        "owns": [
+          ".agent-team/findings/security/**"
+        ],
+        "inputs": [
+          "Implementation diff",
+          "OpenSpec design"
+        ],
+        "outputs": [
+          "Threat model and evidence-backed security findings"
+        ],
+        "dependsOn": [
+          "controlplane-engineer",
+          "core-engineer"
+        ],
+        "modelPolicy": {
+          "tier": "hard"
+        },
+        "native": {
+          "claude": {
+            "model": "opus"
+          }
+        }
+      },
+      {
+        "id": "docs-writer",
+        "description": "Write operator and developer documentation for multi-tenancy",
+        "prompt": "Document the delivered behaviour only: architecture, tenant lifecycle, deployment, routing, upgrades and backups, and limits of isolation. Write under docs/multi-tenancy/ and add CHANGELOG.md entries when headscale core behaviour changes (including any NixOS test kit BREAKING entry). Keep docs consistent with OpenSpec specs and actual code; never document unbuilt features.",
+        "skills": [
+          "documentation-and-adrs",
+          "golang-documentation"
+        ],
+        "owns": [
+          "docs/multi-tenancy/**",
+          "CHANGELOG.md"
+        ],
+        "inputs": [
+          "OpenSpec specs",
+          "Delivered implementation"
+        ],
+        "outputs": [
+          "Operator and developer documentation"
+        ],
+        "dependsOn": [
+          "controlplane-engineer",
+          "core-engineer"
+        ],
+        "modelPolicy": {
+          "tier": "medium"
+        },
+        "native": {
+          "claude": {
+            "model": "sonnet"
+          }
+        }
+      },
+      {
+        "id": "reviewer",
+        "description": "Independently verify acceptance criteria, constraints and code quality",
+        "prompt": "At the completed phase boundary, inspect the full diff against the OpenSpec acceptance criteria and .kbd-orchestrator/constraints.md. Run or inspect build/test/lint evidence. Report concrete defects with file:line under .agent-team/findings/review/; do not rewrite implementation. Review must happen in a separate context from the builders to count as independent.",
+        "skills": [
+          "code-review-and-quality",
+          "golang-code-style",
+          "golang-lint",
+          "golang-testing",
+          "golang-naming",
+          "prometheus-ui-review"
+        ],
+        "owns": [
+          ".agent-team/findings/review/**"
+        ],
+        "inputs": [
+          "Implementation diff",
+          "Verification evidence",
+          "Security findings",
+          "Documentation"
+        ],
+        "outputs": [
+          "Review findings"
+        ],
+        "dependsOn": [
+          "controlplane-engineer",
+          "core-engineer",
+          "security-reviewer",
+          "docs-writer"
+        ],
+        "modelPolicy": {
+          "tier": "hard"
+        },
+        "native": {
+          "claude": {
+            "model": "opus"
+          }
+        }
+      }
+    ]
+  },
+  "tasks": [],
+  "handoffs": [],
+  "outbox": [],
+  "events": []
+}

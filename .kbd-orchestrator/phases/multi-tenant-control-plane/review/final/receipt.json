@@ -1,0 +1,107 @@
+{
+  "phase": "multi-tenant-control-plane",
+  "scope": "git diff main...HEAD (production code, tests/generated excluded), 10 slices + fixes confirmation",
+  "slices": [
+    {
+      "slice": "api-exec",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 1,
+        "WARNING": 1
+      }
+    },
+    {
+      "slice": "cmd",
+      "verdict": "PASS",
+      "judge": "anthropic/claude-opus-5-5 (fresh-context subagent)",
+      "isolation": "harness-native",
+      "severities": {
+        "WARNING": 4,
+        "SUGGESTION": 3
+      }
+    },
+    {
+      "slice": "controller-a",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 1,
+        "WARNING": 3
+      }
+    },
+    {
+      "slice": "controller-b",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 1,
+        "WARNING": 2
+      }
+    },
+    {
+      "slice": "deploy-base",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 1,
+        "WARNING": 1
+      }
+    },
+    {
+      "slice": "deploy-components",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 1,
+        "WARNING": 1
+      }
+    },
+    {
+      "slice": "fixes",
+      "verdict": "PASS",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "WARNING": 2
+      }
+    },
+    {
+      "slice": "pgprovision",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 2,
+        "WARNING": 2
+      }
+    },
+    {
+      "slice": "verify",
+      "verdict": "BLOCK",
+      "judge": "k3.1-pro-highspeed",
+      "isolation": "rest-gateway:http://localhost:4000/v1",
+      "severities": {
+        "CRITICAL": 2,
+        "WARNING": 2
+      }
+    },
+    {
+      "slice": "workload-hsconfig",
+      "verdict": "PASS",
+      "judge": "anthropic/claude-opus-5-5 (fresh-context subagent)",
+      "isolation": "harness-native",
+      "severities": {
+        "WARNING": 3,
+        "SUGGESTION": 1
+      }
+    }
+  ],
+  "criticalResolution": "9 CRITICAL in first pass: 5 valid fixed in fcbe64f6 (confirmation slice 'fixes' PASS), 3 false positives and 1 spec/decision conflict resolved per triage.md",
+  "overall": "PASS after fixes; WARNINGs logged"
+}

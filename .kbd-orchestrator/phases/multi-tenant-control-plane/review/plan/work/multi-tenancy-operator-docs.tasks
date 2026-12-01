@@ -1,0 +1,2 @@
+1	0	7.1 Write docs/multi-tenancy/{index,install,tenants,derp,metrics,limitations,troubleshooting}.md from the e2e transcript
+2	0	7.2 Cross-check every documented command and field against the implementation and e2e evidence; fix drift
