@@ -60,6 +60,8 @@ jobs:
       derper: ${{ steps.derper.outputs.digest }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Azure login (Service Principal, client secret)
         uses: azure/login@v2.3.1
@@ -125,6 +127,8 @@ jobs:
       DERPER_DIGEST: ${{ needs.build-and-push.outputs.derper }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: controlplane/go.mod
