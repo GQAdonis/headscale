@@ -27,6 +27,9 @@ core unchanged and adds, beside it:
 | MCP server                 | `headscale-mcp`, typed MCP tools for headscale and for `Tenant` objects. Its most powerful writes are off by default.                                                                                                              | `controlplane/cmd/headscale-mcp/`                                                                                           |
 | Production deploy          | A GitHub Actions workflow that builds the images and deploys the control plane to the `ssr` AKS cluster.                                                                                                                           | `.github/workflows/deploy-ssr.yml`, `deploy/overlays/ssr/`                                                                  |
 
+**Documentation:** <https://gqadonis.github.io/headscale/>, built from `main`. It holds
+upstream's documentation plus the fork's pages.
+
 Install the agent skills:
 
 ```sh
@@ -35,8 +38,8 @@ codex plugin marketplace add GQAdonis/headscale     # Codex
 ```
 
 The fork tracks upstream by merging its `main` (last merged: `93e49a03`,
-2026-11-30). Fork-only workflows are `controlplane.yml`, `deploy-ssr.yml` and
-`agent-skills.yml`; they are kept out of pull requests to upstream. A push to
+2026-11-30). Fork-only workflows are `controlplane.yml`, `deploy-ssr.yml`,
+`agent-skills.yml` and `docs-pages.yml`; they are kept out of pull requests to upstream. A push to
 `main` that touches `controlplane/`, `deploy/`, `gen/client/v1/` or
 `deploy-ssr.yml` deploys to production and restarts tenants that do not pin
 their own headscale image.

@@ -7,7 +7,7 @@ before pasting; the directories change them.
 
 - **Name:** Headscale
 - **Repository:** https://github.com/GQAdonis/headscale
-- **Documentation:** https://github.com/GQAdonis/headscale/tree/main/agent-skills
+- **Documentation:** https://gqadonis.github.io/headscale/ref/integration/agent-skills/
 - **License:** BSD-3-Clause
 - **Category:** DevOps / Infrastructure / Networking
 - **Keywords:** headscale, tailscale, wireguard, vpn, mesh network, kubernetes, multi-tenant, operator, mcp

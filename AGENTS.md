@@ -115,7 +115,9 @@ Commits.
   `.github/workflows/deploy-ssr.yml` deploys to production and restarts tenants.
 - `agent-skills/`: Agent Skills and plugins. Edit shared scripts in `agent-skills/lib/`, then run
   `agent-skills/hack/sync.sh` and `agent-skills/hack/validate.py`.
-- Docs for all of it: `docs/multi-tenancy/`, `docs/ref/integration/agent-skills.md`.
+- Docs for all of it: `docs/multi-tenancy/`, `docs/ref/integration/agent-skills.md`. They are published to
+  <https://gqadonis.github.io/headscale/> by `.github/workflows/docs-pages.yml` from `mkdocs.fork.yml`, which inherits
+  `mkdocs.yml`. Change the fork's URLs and plugins in `mkdocs.fork.yml`, never in `mkdocs.yml`.
 
 Pull requests go to `GQAdonis/headscale`, never upstream. Track upstream by merging its `main`, not rebasing: the
 fork's history is published.

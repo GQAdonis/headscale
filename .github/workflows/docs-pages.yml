@@ -1,0 +1,60 @@
+# Builds the documentation with mkdocs.fork.yml and publishes it to GitHub
+# Pages at https://gqadonis.github.io/headscale/. Replaces upstream's
+# docs-deploy.yml (mike and a gh-pages branch), which stays disabled here.
+#
+# Fork-only, like controlplane.yml: excluded from upstream pull requests.
+name: docs pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "mkdocs.fork.yml"
+      - ".github/docs-pages/**"
+      - ".github/workflows/docs-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time; a running deploy is never cancelled half-way.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build site
+    if: github.repository == 'GQAdonis/headscale'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: 3.x
+      - name: install dependencies
+        run: pip install -r docs/requirements.txt
+      - name: build
+        run: mkdocs build --strict -f mkdocs.fork.yml
+      - uses: actions/upload-pages-artifact@v5.0.0
+        with:
+          path: site
+
+  deploy:
+    name: deploy to pages
+    if: github.repository == 'GQAdonis/headscale'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5.0.1

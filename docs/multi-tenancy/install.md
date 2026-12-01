@@ -449,13 +449,14 @@ the operator under another namespace or ServiceAccount needs the same overlay pa
 
 ## Continuous integration
 
-The fork adds three workflows to the repository's own. They are kept out of pull requests to upstream headscale.
+The fork adds four workflows to the repository's own. They are kept out of pull requests to upstream headscale.
 
 | Workflow           | Runs when                                                                                                | What it does                                                                                                                                                                                                            |
 | ------------------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `controlplane.yml` | `controlplane/**`, `deploy/**`, `gen/client/v1/**` or the workflow change                                | Builds, tests and lints the operator and renders `deploy/` (jobs below). Publishes nothing.                                                                                                                             |
 | `deploy-ssr.yml`   | A push to `main` touching `controlplane/**`, `deploy/**`, `gen/client/v1/**` or the workflow; or by hand | Builds the operator, headscale and derper images, pushes them to the `ssr` registry and deploys `deploy/overlays/ssr` with each image pinned by digest. See [the production install](manual.md#the-production-install). |
 | `agent-skills.yml` | Changes to `agent-skills/**`, the plugin marketplaces or the MCP server; an `mcp-v*` tag                 | Validates the agent skills; on a tag, builds `headscale-mcp` for Linux and macOS, attests its provenance and publishes a release. See [AI agent skills](../ref/integration/agent-skills.md).                            |
+| `docs-pages.yml`   | A push to `main` touching `docs/**`, `mkdocs.yml`, `mkdocs.fork.yml` or the workflow; or by hand         | Builds the documentation with `mkdocs.fork.yml` and publishes it to GitHub Pages at <https://gqadonis.github.io/headscale/>. It replaces upstream's `Deploy docs`. It never deploys the control plane.                  |
 
 `controlplane.yml` is separate from the repository's own workflows because those run from the repository root, and the
 root `go build ./...` and `go test ./...` never descend into `controlplane/`, which has its own `go.mod`. Its three jobs:
@@ -486,7 +487,8 @@ free, these upstream workflows are disabled in the repository's Actions settings
 - `Check integration tests workflow` (`check-tests.yaml`), which only checks the `integration` matrix
 - `Nix Flake Checks` (`nix-checks.yml`) and `NixOS Module Tests` (`nix-module-test.yml`)
 - `tailscale-action integration` (`tailscale-action-integration.yaml`), which ran on every push to `main`
-- `Deploy docs` (`docs-deploy.yml`), which publishes upstream's documentation site
+- `Deploy docs` (`docs-deploy.yml`), which publishes upstream's documentation site with `mike` to a `gh-pages` branch;
+  `docs-pages.yml` publishes the fork's site instead
 - `Vouch - Check PR` (`vouch-check-pr.yml`), which auto-closes pull requests from authors not on upstream's vouch list
 
 The workflow files stay unchanged. Disabling is a setting, not an edit, so upstream syncs merge them without conflicts and
