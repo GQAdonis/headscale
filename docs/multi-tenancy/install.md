@@ -475,6 +475,40 @@ macOS the root `go test` needs a short `TMPDIR`, and `hscontrol/servertest` need
     `deploy/**`. An upstream sync that regenerates the API client, or a change to the workflow alone, therefore deploys
     too. Every deploy builds a new headscale image and restarts each tenant without its own `spec.headscaleImage`.
 
+### Upstream workflows disabled in the fork
+
+The fork runs on GitHub-hosted runners only, and a personal account gets 20 concurrent jobs. Upstream's CI came in with
+the upstream syncs, and on its own it filled every runner. One `integration` run is 184 jobs and about 500 runner-minutes,
+so `deploy-ssr.yml` queued behind it for over half an hour. GitHub has no job priority. To keep the deploy's runners
+free, these upstream workflows are disabled in the repository's Actions settings (`gh workflow disable`):
+
+- `integration` (`test-integration.yaml`) and `integration-android` (`test-integration-android.yaml`)
+- `Check integration tests workflow` (`check-tests.yaml`), which only checks the `integration` matrix
+- `Nix Flake Checks` (`nix-checks.yml`) and `NixOS Module Tests` (`nix-module-test.yml`)
+- `tailscale-action integration` (`tailscale-action-integration.yaml`), which ran on every push to `main`
+- `Deploy docs` (`docs-deploy.yml`), which publishes upstream's documentation site
+- `Vouch - Check PR` (`vouch-check-pr.yml`), which auto-closes pull requests from authors not on upstream's vouch list
+
+The workflow files stay unchanged. Disabling is a setting, not an edit, so upstream syncs merge them without conflicts and
+they stay disabled. `Build`, `Server Tests`, `Check Generated Files` and `Release checks` still run on pull requests and
+pushes to `main`, and `Test documentation build` on pull requests. They catch most regressions in the core code. CI no
+longer runs `zizmor`, which was a `Nix Flake Checks` job. The pre-commit hooks still run it locally. A push to `main` now uses
+about 14 jobs, so the deploy gets a runner straight away. Upstream's scheduled and issue workflows (`stale`,
+`needs-more-info`, `Version Bump` and others) stay enabled because they skip outside `juanfont/headscale`.
+
+Nothing runs the integration suite automatically any more. Run it for an upstream sync or any pull request that changes
+`hscontrol/`. Either run single tests locally with `go run ./cmd/hi` (see `cmd/hi/README.md`), or enable the workflow for
+that pull request and disable it again afterwards:
+
+```sh
+gh workflow enable test-integration.yaml --repo GQAdonis/headscale
+gh run rerun <run-id> --repo GQAdonis/headscale   # or push a commit to the pull request
+gh workflow disable test-integration.yaml --repo GQAdonis/headscale   # once the run is done
+```
+
+Do not merge while it is running: merging does not cancel a pull request's runs, so they keep their runners and the
+deploy queues behind them. Check what is enabled with `gh workflow list --all --repo GQAdonis/headscale`.
+
 ### Writing workflow steps
 
 The fork follows upstream's rules in `.github/AGENTS.md`, which the `actions-lock` and `zizmor` checks enforce:
@@ -487,7 +521,8 @@ The fork follows upstream's rules in `.github/AGENTS.md`, which the `actions-loc
 ### Known failing checks
 
 These checks fail on the fork's `main` and are not caused by the control plane or the agent skills. Upstream's CI passes
-them on the identical core code.
+them on the identical core code. The first five are jobs of `Nix Flake Checks`, which is now disabled in the fork (see
+above). They fail again if it is re-enabled.
 
 | Check                                        | Failure                                                                                  | Status                                                              |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
