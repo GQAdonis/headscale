@@ -110,3 +110,59 @@ Each tenant metrics Service SHALL expose headscale metrics and carry label `tena
 #### Scenario: Non-tenant Service not selected
 - **WHEN** a Service without the `tenant` label exists in the cluster
 - **THEN** the monitoring selector does not select it
+
+### Requirement: Admin API key expiration is positive
+The operator MUST refuse to start when `--api-key-expiration` is zero or negative, in any accepted unit, and SHALL name the flag in the error.
+
+#### Scenario: Zero expiration refused
+- **WHEN** the operator is started with `--api-key-expiration=0d`
+- **THEN** it exits with an error naming `--api-key-expiration` and does not reconcile any Tenant
+
+#### Scenario: Positive expiration accepted
+- **WHEN** the operator is started with `--api-key-expiration=90d`
+- **THEN** it starts normally
+
+### Requirement: Admin key write failure recovery
+If writing Secret `headscale-admin` fails after a new admin API key was minted, the system MUST NOT leave that key valid and untracked. It SHALL expire the key, or record its non-secret prefix and expire it on the next reconcile, and the key value MUST NOT be logged.
+
+#### Scenario: Secret write fails after mint
+- **WHEN** the operator mints an admin key and the `headscale-admin` Secret write fails
+- **THEN** that key is expired in the tenant instance before or during the next reconcile, the next successful reconcile leaves exactly one valid operator-minted admin key, and no log or event contains the key value
+
+#### Scenario: Stable status after replacement
+- **WHEN** an admin key has been replaced successfully and the Tenant is reconciled again without changes
+- **THEN** the `AdminKeyReady` condition message and status are unchanged by that reconcile
+
+### Requirement: Suspend and resume
+While `spec.suspend` is true and the Tenant has no deletion timestamp, the system SHALL run its instance with 0 replicas, report `Suspended=True` and `Ready=False` reason `Suspended`, and MUST NOT mint or rotate keys. Clearing it SHALL restore one replica with the same PVC and stored keys. A deleting Tenant MUST stay at 0 replicas whatever `spec.suspend` says.
+
+#### Scenario: Suspend (LC-4 oracle, first half)
+- **WHEN** `kubectl patch tenant alpha --type merge -p '{"spec":{"suspend":true}}'` is run
+- **THEN** within 60 seconds alpha shows `Suspended=True`, `Ready=False` with reason `Suspended`, and its Deployment has 0 replicas, and the admin-key and pre-auth conditions are not set to a failure reason
+
+#### Scenario: Resume keeps nodes and keys (LC-4 oracle, second half)
+- **WHEN** alpha is then patched to `spec.suspend: false`
+- **THEN** alpha-c1 and alpha-c2 return online with the same node IDs and IPs and no re-auth, the alpha pre-auth key ID annotation is unchanged, no new pre-auth or admin key is created, and alpha returns to `Ready=True`
+
+#### Scenario: Other tenants unaffected (LC-4 negative control)
+- **WHEN** alpha is suspended
+- **THEN** bravo-c1 pings bravo-c2 successfully and bravo's headscale pod UID is unchanged
+
+#### Scenario: Delete takes precedence
+- **WHEN** a Tenant with a deletion timestamp in its grace period is patched to `spec.suspend: false`
+- **THEN** its Deployment stays at 0 replicas and its `Deleting` condition is unchanged
+
+### Requirement: Per-tenant headscale image
+The system SHALL run a tenant's instance with `spec.headscaleImage` when set, otherwise with the operator's default image, and MUST change no other tenant's workload. It SHALL report `InstanceReady=False` reason `Upgrading` during the rollout, and set `status.headscaleImage` only once the new image is running.
+
+#### Scenario: Per-tenant upgrade rolls forward (LC-5 oracle)
+- **WHEN** `spec.headscaleImage` on bravo is set to the second build's digest
+- **THEN** only tenant-bravo's Deployment image changes, `status.headscaleImage` reports that digest after the rollout completes, bravo-c1 and bravo-c2 return online with the same node IDs, and alpha's headscale pod UID and image are unchanged
+
+#### Scenario: Status not reported before rollout completes
+- **WHEN** bravo's new image has been set but its pod is not yet available
+- **THEN** `InstanceReady` is `False` with reason `Upgrading` and `status.headscaleImage` still holds the previous image
+
+#### Scenario: Default fallback
+- **WHEN** `spec.headscaleImage` is cleared on bravo
+- **THEN** bravo's Deployment returns to the operator's `--headscale-image`, and `status.headscaleImage` reports it after the rollout

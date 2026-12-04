@@ -13,7 +13,7 @@ The operator SHALL serve `POST /verify` accepting the derper's admit-client requ
 - **THEN** it answers with `Allow: false` or an error status, and never admits
 
 ### Requirement: Fan-out decision
-For each request the operator SHALL ask every Ready tenant's headscale `/verify` and decide: admit if any tenant admits; otherwise deny if any call timed out or failed; deny if all tenants deny; deny if no tenant is Ready.
+For each request the operator SHALL ask every Ready tenant that is neither deleting (non-zero `metadata.deletionTimestamp`) nor suspended (`spec.suspend: true`) and decide: admit if any of them admits; otherwise deny if any call timed out or failed; deny if all deny; deny if no such tenant exists. Eligibility MUST be read from those fields, not from status conditions.
 
 #### Scenario: Admit plus timeout
 - **WHEN** one tenant admits and another times out
@@ -35,12 +35,29 @@ For each request the operator SHALL ask every Ready tenant's headscale `/verify`
 - **WHEN** a node key registered in no tenant connects to the derper while `/verify` is reachable
 - **THEN** the derper refuses the client
 
+#### Scenario: Deleting tenant's key denied
+- **WHEN** gamma-c1's registered node key was admitted before `kubectl delete tenant gamma`, and the same key is presented after the delete
+- **THEN** the derper refuses it, the operator logs `decision=deny reason=tenant_deleting` for that key, and `controlplane_verify_decisions_total{decision="deny",reason="tenant_deleting"}` increases by at least 1
+- **AND** in the same window bravo-c1's registered key is admitted
+
+#### Scenario: Suspended tenant's key denied
+- **WHEN** alpha-c1's registered node key was admitted and Tenant `alpha` is then patched to `spec.suspend: true`
+- **THEN** the same key is refused with `decision=deny reason=tenant_suspended` and that counter increases, while bravo-c1's key is still admitted
+
+#### Scenario: Cached admit not honored after delete
+- **WHEN** a key was admitted by tenant `gamma` within the admit-cache TTL and `gamma` then gets a deletion timestamp
+- **THEN** the next verify for that key is denied without waiting for the cache entry to expire
+
 ### Requirement: Bounded and observable fan-out
-The fan-out MUST bound concurrent tenant calls, apply a per-tenant timeout and an overall deadline shorter than the derper's verify timeout, and SHALL expose metrics for decisions and fail-closed denials.
+The fan-out MUST bound concurrent tenant calls, apply a per-tenant timeout and an overall deadline shorter than the derper's verify timeout, and SHALL expose metrics for decisions and fail-closed denials. The per-tenant call metric SHALL count every tenant call dispatched, including calls cancelled because a decision was reached early.
 
 #### Scenario: Slow tenant
 - **WHEN** one tenant never answers and no tenant admits
 - **THEN** the operator answers deny before the overall deadline
+
+#### Scenario: Early admit still counts every call
+- **WHEN** three tenants are called for one request and the first answer is an admit, so the other two calls are cancelled
+- **THEN** the tenant-call metric increases by three for that request
 
 ### Requirement: Admit-only caching
 The operator SHALL cache only admit decisions, per node key, for a short bounded TTL, and MUST NOT cache deny decisions.
