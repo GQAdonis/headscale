@@ -1,0 +1,1 @@
+Sign with: ssh-keygen -Y sign -f <operator-private-key> -n prometheus-kbd-scope-amendment .kbd-orchestrator/phases/tenant-lifecycle-hardening/review/plan/work/supersede-exit-1.manifest.json

@@ -1,10 +1,26 @@
 # Phase Reflection: tenant-lifecycle-hardening
 
 **Project:** headscale (multi-tenant control plane)
-**Date:** 2026-11-29
+**Date:** 2026-11-29 (closure addendum 2026-12-04)
 **Phase completion:** 60% (3 of 5 goals met in the planned scope; 2 goals descoped at plan time)
 **Changes completed:** 7 / 7 (tasks 19 / 19, reconcile clean: runtime, projection and backend agree)
-**Disposition:** OPEN. The phase is not closed, and this reflection does not close it.
+**Disposition:** CLOSED_SUPERSEDED at revision 351 (2026-12-04), by signed operator exit. See the closure addendum; the sections below it were written on 2026-11-29, before the final boundary run, and are kept as the record of that date.
+
+## Closure addendum (2026-12-04)
+
+Facts from the canonical disposition (`prometheus kbd phase disposition --id tenant-lifecycle-hardening --json`, `.closure.operatorExit`), closure key `6d5d0e34e13ee57b43f57793d644a7b538fb329c1e62e8dd7bfb15d76772a469`:
+
+- **Operator decision:** "accept the budget overrun and close the phase". The evaluator had refused closure as `REFUSED_BLOCKED` with `budget-exceeded`: 966 of 900 minutes, an estimate self-reported by the lead. Tool calls 1900 of 2500 (estimate), repair attempts 1 of 3, no-progress cycles 0.
+- **Exercised verdicts:** all 20 bound scenarios PASS (LC-1..9, SEC-9..15, DB-1..3, REG-1) in boundary run `20261130T001014Z` on `450958ae`, each recorded with its evidence digest. The 19 earlier scenarios (SC-1..11, SEC-1..8) also passed in that run under REG-1.
+- **Withdrawn:** scope item `lifecycle-operator-docs` (destination `technical-debt`). The documentation was delivered, but no boundary scenario exercised it.
+- **Limits:** verified on k3d 5.9.0 / OrbStack with an in-cluster PostgreSQL only; the packet's root-module step failed on its first pass and passed on the re-run; G-02 and G-03 were excluded at plan time; the technical debt below stays open; the exit authorizes no release, push or publication.
+- **Outcome class:** the phase is closed by operator decision, not by a PASS closure. Behaviour acceptance and release eligibility are not claimed.
+
+What this supersedes below:
+
+- Delta 1, 2 and 3 and Root Cause 1: a full packet ran on the final code `450958ae` on 2026-11-30 and every step passed, the root step on its re-run. Evidence is no longer stale and SEC-6 was exercised at that commit.
+- Delta 8: canonical state is at revision 352, the closure packet exists, and the 7 OpenSpec changes were archived on 2026-12-04.
+- The goal table below is updated to the closed state.
 
 ## Delta
 
@@ -72,11 +88,11 @@ Recurring constraint findings: none recorded as violations. `tests-pass` passed 
 
 | Goal | Status | Notes |
 | ------ | ------------------- | --------------- |
-| G-01 Tenant lifecycle (delete with retention, suspend/resume, per-tenant version) | PARTIAL | Implemented (changes 2–5). LC-1..LC-9 PASS in three e2e runs, the latest on `824f797a`. Not accepted: no closure, and no passing full packet on current code. |
+| G-01 Tenant lifecycle (delete with retention, suspend/resume, per-tenant version) | MET | Implemented (changes 2–5). LC-1..LC-9 PASS in boundary run `20261130T001014Z` on the final code `450958ae`. Closed by operator exit, not by a PASS closure. |
 | G-02 Relay hardening | NOT MET | Excluded at plan time (operator decision 1). No work done. |
 | G-03 Production DNS-01 | NOT MET | Excluded at plan time. No work done. |
 | G-04 Close logged debt | PARTIAL | 21 WARNINGs, D-01..D-03, D-05, D-06, D-07 addressed; D-04 closed as a documented decision. D-06 cross-model re-review covered 12 of 19 slices. D-08 and D-09 not addressed. New debt logged below. |
-| G-05 Boundary e2e extended; all scenarios PASS on the final code | PARTIAL | Harness extended (LC-1..9, SEC-9..15, REG-1). 36/36 PASS on `824f797a`, not on the final code `450958ae`; the same packet's root step failed. |
+| G-05 Boundary e2e extended; all scenarios PASS on the final code | MET | Harness extended (LC-1..9, SEC-9..15, REG-1). 39/39 PASS on `450958ae` in run `20261130T001014Z`; the packet's root step failed on its first pass and passed on the re-run. |
 
 ## Delivered Changes
 
@@ -90,7 +106,7 @@ All by Claude Code (lead plus `controlplane-engineer`, `docs-writer`, `reviewer`
 - `lifecycle-acceptance` — e2e scenarios, security review 6.4 and its remediation
 - `lifecycle-operator-docs` — operator documentation with boundary evidence
 
-None is archived; all 7 remain under `openspec/changes/`.
+All 7 were archived on 2026-12-04 under `openspec/changes/archive/2026-12-04-*`, and their deltas are applied to `openspec/specs/`.
 
 ## Technical Debt
 
