@@ -2,13 +2,13 @@
   "schemaVersion": "1",
   "generatedBy": "kbd-runtime",
   "projectionContractVersion": 2,
-  "sourceRevision": 350,
-  "derivedRevision": 350,
+  "sourceRevision": 353,
+  "derivedRevision": 353,
   "frontier": {
-    "eb6117c6-cee9-41da-b241-197177b20dac": 350
+    "eb6117c6-cee9-41da-b241-197177b20dac": 353
   },
   "conflictCount": 0,
-  "updatedAt": "2026-11-30T02:06:42.971505Z",
+  "updatedAt": "2026-12-04T08:35:37.600784Z",
   "cursor": [
     "tenant-lifecycle-hardening",
     "execute"
@@ -123,7 +123,7 @@
         "type": "phase",
         "id": "tenant-lifecycle-hardening",
         "canonicalId": "tenant-lifecycle-hardening",
-        "status": "IN_PROGRESS",
+        "status": "COMPLETE",
         "progress": {
           "done": 7,
           "total": 7

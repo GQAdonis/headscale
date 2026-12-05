@@ -1,14 +1,354 @@
 {
   "schemaVersion": 1,
   "kind": "kbd.closure-view",
-  "generatedAt": "2026-11-30T02:06:43.227Z",
+  "generatedAt": "2026-12-04T08:34:24.494Z",
   "authority": "derived view; the canonical disposition recorded by prometheus kbd phase close is authoritative",
   "phaseId": "tenant-lifecycle-hardening",
   "contractVersion": "1",
   "contractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a",
-  "evidenceDigest": "e217aca867e53b2a1b93a663f1075cfb501c44fd7ef22a5d489c08f4a3fb48af",
-  "disposition": "REFUSED_BLOCKED",
-  "reason": "budget-exceeded(exceeded:timeMinutes(966>900,estimate)) ceilings={\"timeMinutes\":900,\"toolCalls\":2500,\"repairAttempts\":3,\"noProgressLimit\":3} source=self-reported by the lead. Through the first boundary (2026-11-14): 455 min and 1450 tool calls, as previously reported. Added since: 361 min of boundary re-runs measured from packet timelines and e2e start/finish times (20261114T232149Z 40, 20261114T235817Z 17, 20261115T001613Z 33, 20261115T005252Z 77, 20261115T161927Z 77, 20261130T001014Z 117 including the root re-run and isolation runs), plus an estimated 150 min of lead and subagent work on the final review, six fix commits, four confirmation rounds and reflection; and an estimated 450 tool calls. repairAttempts = highest number of boundary repair cycles for any scenario after a FAIL or INCONCLUSIVE (SEC-9 1, LC-1/LC-4 1, SEC-6 1). noProgress = repair cycles without progress (none).",
+  "operatorExit": {
+    "schemaVersion": "1",
+    "kind": "kbd.scope-authority",
+    "namespace": "prometheus-kbd-scope-amendment",
+    "action": "supersede-exit",
+    "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
+    "runId": "multi-tenant-control-plane-20261109T230627Z",
+    "phaseId": "tenant-lifecycle-hardening",
+    "boundContractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a",
+    "operatorDecision": {
+      "reference": "operator instruction in the Claude Code session of 2026-12-03",
+      "text": "accept the budget overrun and close the phase"
+    },
+    "exercised": [
+      {
+        "id": "SEC-9",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "SEC-10",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "SEC-11",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "SEC-12",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "per-tenant-headscale-version: per-tenant digest-pinned image, roll forward"
+        ]
+      },
+      {
+        "id": "SEC-13",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "SEC-14",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "SEC-15",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-1",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-2",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-3",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "extend-tenant-lifecycle-api: spec.suspend, spec.headscaleImage, lifecycle status, --deletion-grace-period, --prefix-quarantine",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-4",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "extend-tenant-lifecycle-api: spec.suspend, spec.headscaleImage, lifecycle status, --deletion-grace-period, --prefix-quarantine",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "tenant-suspend-resume: suspend scales to 0 and denies relay; resume restores"
+        ]
+      },
+      {
+        "id": "LC-5",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "extend-tenant-lifecycle-api: spec.suspend, spec.headscaleImage, lifecycle status, --deletion-grace-period, --prefix-quarantine",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "per-tenant-headscale-version: per-tenant digest-pinned image, roll forward"
+        ]
+      },
+      {
+        "id": "LC-6",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-7",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-8",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "LC-9",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "extend-tenant-lifecycle-api: spec.suspend, spec.headscaleImage, lifecycle status, --deletion-grace-period, --prefix-quarantine",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review",
+          "release-tenant-resources: grace-period delete, ownership-guarded purge, quarantined dual-family prefix release, /verify eligibility"
+        ]
+      },
+      {
+        "id": "REG-1",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z/e2e.json",
+            "sha256": "b7bc4275e117e316bb3fd4c7249f65c7876f01f6fa8f8a5e80545ef8841754ba"
+          }
+        ],
+        "scopeRefs": [
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review"
+        ]
+      },
+      {
+        "id": "DB-1",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z-packet/5-monitoring.log",
+            "sha256": "81adaa431302159d301d9617156b555ba1060f527f37beeaba31c4b3204eaed5"
+          },
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z-packet/5-monitoring.status",
+            "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+          }
+        ],
+        "scopeRefs": [
+          "harden-operator-correctness: 21 final-review WARNINGs, REVOKE contention, late Gateway API discovery, CI workflow, tooling",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review"
+        ]
+      },
+      {
+        "id": "DB-2",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z-packet/2-cp.log",
+            "sha256": "99d2742ce2a4abae009b16511f836de1536ce41f34c7983815812a969b6783e0"
+          },
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z-packet/2-cp.status",
+            "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+          }
+        ],
+        "scopeRefs": [
+          "harden-operator-correctness: 21 final-review WARNINGs, REVOKE contention, late Gateway API discovery, CI workflow, tooling",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review"
+        ]
+      },
+      {
+        "id": "DB-3",
+        "verdict": "PASS",
+        "evidence": [
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z-packet/4-actionlint.log",
+            "sha256": "7c04b6c8ee83dd9f8712a44ad56efc3cfcd2e8abe87b1c15985d02d89fabd8a0"
+          },
+          {
+            "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/evidence/20261130T001014Z-packet/4-actionlint.status",
+            "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+          }
+        ],
+        "scopeRefs": [
+          "harden-operator-correctness: 21 final-review WARNINGs, REVOKE contention, late Gateway API discovery, CI workflow, tooling",
+          "lifecycle-acceptance: threat model, e2e LC-1..LC-7, SEC-9, DB-1..DB-3, regression, security review"
+        ]
+      }
+    ],
+    "withdrawn": [
+      {
+        "id": "lifecycle-operator-docs: runbooks and limitations for delete, suspend, upgrade, flags, CI",
+        "kind": "scope",
+        "destination": "technical-debt"
+      }
+    ],
+    "budgetAccounting": {
+      "class": "estimated",
+      "values": {
+        "noProgress": 0,
+        "repairAttempts": 1,
+        "timeMinutes": 966,
+        "toolCalls": 1900
+      }
+    },
+    "limits": [
+      "Time budget exceeded and accepted by the operator: 966 of 900 minutes. The figure is an estimate self-reported by the lead, not a measurement. Tool calls 1900 of 2500 (estimate), repair attempts 1 of 3, no-progress cycles 0 of 3.",
+      "Verdicts are from boundary run 20261130T001014Z on k3d 5.9.0 / OrbStack with an in-cluster single-instance PostgreSQL. No production cluster was exercised.",
+      "The root-module step of that packet failed on its first run and passed on the re-run.",
+      "Operator documentation (lifecycle-operator-docs) was delivered but no boundary scenario exercised it; it is withdrawn from the verified scope.",
+      "Relay hardening (G-02) and production DNS-01 validation (G-03) were excluded at plan time and are not part of this closure.",
+      "Technical debt listed in reflection.md remains open, including D-08, D-09 and the cross-model re-review that covered 12 of 19 slices.",
+      "This exit does not authorize a release, push or publication."
+    ],
+    "reason": "Operator accepts the time-budget overrun and closes the phase; every bound scenario passed at the boundary",
+    "approver": "travis@tribehealthsolutions.com",
+    "timestamp": "2026-12-03T22:32:51Z",
+    "nonce": "a9c34804c53795219187197b46ed92ae"
+  },
+  "evidenceDigest": null,
+  "disposition": "CLOSED_SUPERSEDED",
+  "reason": "operator-decision",
   "states": {
     "implementationComplete": false,
     "behaviorAccepted": false,

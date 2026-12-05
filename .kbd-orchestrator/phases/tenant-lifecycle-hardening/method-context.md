@@ -1,6 +1,6 @@
 # Derived method context
 
-Method: VLBV; phase: tenant-lifecycle-hardening; revision: 333; status: RESOLVED_REFERENCES.
+Method: VLBV (signed-decision); phase: tenant-lifecycle-hardening; revision: 352; status: BLOCKED.
 
 This is a recovery index, not execution permission. Resolve current canonical decisions and contract before dependent action.
 
@@ -8,29 +8,29 @@ This is a recovery index, not execution permission. Resolve current canonical de
 {
   "schemaVersion": 1,
   "kind": "kbd.derived-method-context",
-  "generatedAt": "2026-11-14T15:11:48.063Z",
+  "generatedAt": "2026-12-04T08:35:21.598Z",
   "authority": "derived-read-only-index; canonical signed decisions, phase binding, contract and governing host policy remain authority",
   "projectId": "8bc7ec73-97a7-4fc0-b3d4-70246917c462",
   "runId": "multi-tenant-control-plane-20261109T230627Z",
   "phaseId": "tenant-lifecycle-hardening",
-  "sourceRevision": 333,
+  "sourceRevision": 352,
   "phaseDirectory": ".kbd-orchestrator/phases/tenant-lifecycle-hardening",
   "contract": {
     "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json",
     "observation": "observed",
-    "sha256": "68da48d2fed1fe9aa5eb22b36e9bd2da158c88ac5a2094a4a865c77094df3a8e",
-    "contractDigest": "b35d8c82dfd562fd687479affa5f4789acc324dceca00a2aa2d36e6f67dc37f3",
+    "sha256": "d87512778c91fcf7904a9f0529d2fa77f85cb9f200870e46875c3808ea5078a0",
+    "contractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a",
     "binding": {
       "contractPath": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json",
-      "contractDigest": "b35d8c82dfd562fd687479affa5f4789acc324dceca00a2aa2d36e6f67dc37f3",
+      "contractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a",
       "scenarioDigests": {
         "DB-1": "2966dc497853b97335a005c6625986d3906f5f2cc4dbadd32b2b2851e173f1e5",
         "DB-2": "ef6b10ed9f8bd20df28d82a10a43e7342d813cad5f09ce7e914c4025d9dc3c3a",
         "DB-3": "7f41b90ce1d3b60a437f71ed1c63835fafd157dee64d5d7034ec1e95996b90dc",
-        "LC-1": "2ce2e34f09b86c0870887a38054950e63d1a2091bebca6b8df3db9b95d9a64a6",
+        "LC-1": "b8eff15f683bcaff2452d640c379f87f17e4c32754a8d47b24258a49c7e3607e",
         "LC-2": "185ca2c318299cf133d72f969db0646eaa4f23fd077afc59459879027f617fa1",
         "LC-3": "7771ccf038e48de90995531c39fd5957acc9311c5a4bbbf035ec5f41f1c1b91a",
-        "LC-4": "eafaff7a546200207ba61908982111f4cd88053ead1c7d75c74993f8c65427c7",
+        "LC-4": "f7996f28c47b46dd5d67cf1d28cd87b0d98c858013f421f60813bd33adf1907c",
         "LC-5": "87e8d468e166c728b4e70c822d10ee53aca621c15b57296b1aae34b0b6ffbf1b",
         "LC-6": "d821d1b454f75af227b18ccf558ed5cf1d829964d90824fd627ca21e125030bc",
         "LC-7": "5f299a2cd0f18f15a636d1cee5784e1bc96a4c1ebb47e481eb5c443098c1e093",
@@ -43,28 +43,19 @@ This is a recovery index, not execution permission. Resolve current canonical de
         "SEC-13": "fe0366dddf1e02a9963564c557e51c9f388b85c58e43f4798a485fa603a68501",
         "SEC-14": "c34eaae799d6a6c834ddb9a8c8754352b97fbd311de34d74230505e067064950",
         "SEC-15": "f509445f2a094fcf71ba93602ddf8ebf7910355daa8325b8b09fae59ad70dbce",
-        "SEC-9": "3ed8c17238f4346e3bd2c413e4462cb3e9074985322bc155482f3178bce721d6"
+        "SEC-9": "7c11bd28205f905def7584b2702cd0070c5dcaf883b6371a1fcc83e5d2603dd4"
       },
       "planRevision": 1,
-      "adoptionDecisionId": "contract-adoption-tenant-lifecycle-hardening-b35d8c82",
-      "bindingRevision": 2,
+      "adoptionDecisionId": "contract-adoption-tenant-lifecycle-hardening-1e70ab65",
+      "bindingRevision": 4,
       "amendedScenarios": [
         "LC-1",
-        "LC-6",
-        "LC-8",
-        "LC-9",
-        "SEC-10",
-        "SEC-11",
-        "SEC-12",
-        "SEC-13",
-        "SEC-14",
-        "SEC-15",
-        "SEC-9"
+        "LC-4"
       ],
       "authority": {
-        "manifestRaw": "{\"action\":\"amend-contract\",\"approver\":\"travis@tribehealthsolutions.com\",\"contractPath\":\".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json\",\"kind\":\"kbd.scope-authority\",\"namespace\":\"prometheus-kbd-scope-amendment\",\"newContractDigest\":\"b35d8c82dfd562fd687479affa5f4789acc324dceca00a2aa2d36e6f67dc37f3\",\"nonce\":\"feda9eebcee3e5da172d385b3d36fad8\",\"phaseId\":\"tenant-lifecycle-hardening\",\"previousContractDigest\":\"2145fc423304b5d3a9c321c8cae88f1e8e120c1fe57baf367caa073c96995d4a\",\"projectId\":\"8bc7ec73-97a7-4fc0-b3d4-70246917c462\",\"reason\":\"Add threat-model and security-review scenarios LC-8, LC-9, SEC-10..SEC-15 and strengthen LC-1, LC-6, SEC-9 oracles (threat-model section 8, review-lifecycle.md, rereview-lifecycle.md)\",\"runId\":\"multi-tenant-control-plane-20261109T230627Z\",\"scenarioChanges\":{\"added\":[\"LC-8\",\"LC-9\",\"SEC-10\",\"SEC-11\",\"SEC-12\",\"SEC-13\",\"SEC-14\",\"SEC-15\"],\"modified\":[\"LC-1\",\"LC-6\",\"SEC-9\"],\"removed\":[]},\"schemaVersion\":\"1\",\"timestamp\":\"2026-11-14T13:30:47Z\"}",
-        "manifestSha256": "ec3b6228162db126932e8affc664cfedb501d4c7ba5bfaa21fb80ce4344009e3",
-        "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsgqOvzJMpDfEY0CKRyfxixLl97\nUxT+bg/r6Jl4BBHFcAAAAecHJvbWV0aGV1cy1rYmQtc2NvcGUtYW1lbmRtZW50AAAAAAAA\nAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQGUauIdTi6IpZ6j1UrZFIfGycDryiC\nJsNWm72/sNup6FZpYxiLASiBgVf6pfEBKwnKJLHT3/q6+S7L1q/8OMrAk=\n-----END SSH SIGNATURE-----\n",
+        "manifestRaw": "{\"action\":\"amend-contract\",\"approver\":\"travis@tribehealthsolutions.com\",\"contractPath\":\".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json\",\"kind\":\"kbd.scope-authority\",\"namespace\":\"prometheus-kbd-scope-amendment\",\"newContractDigest\":\"1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a\",\"nonce\":\"9698dc3767af3bb1abd055c452910e14\",\"phaseId\":\"tenant-lifecycle-hardening\",\"previousContractDigest\":\"bc4a1a5ac8b646f8445ac2a6a7f598b51146bdb3dea16631f0fedd39e9f99ebc\",\"projectId\":\"8bc7ec73-97a7-4fc0-b3d4-70246917c462\",\"reason\":\"LC-1 and LC-4 attribution at the boundary: the derper keeps one /verify connection, so priming reaches one replica; require every replica that denies after the transition to be primed and to deny with the attributed reason\",\"runId\":\"multi-tenant-control-plane-20261109T230627Z\",\"scenarioChanges\":{\"added\":[],\"modified\":[\"LC-1\",\"LC-4\"],\"removed\":[]},\"schemaVersion\":\"1\",\"timestamp\":\"2026-11-14T17:42:58Z\"}",
+        "manifestSha256": "e2daf95afcc03859d09a69214f331fda88a6c45cc2eeba57a964acda94447a18",
+        "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsgqOvzJMpDfEY0CKRyfxixLl97\nUxT+bg/r6Jl4BBHFcAAAAecHJvbWV0aGV1cy1rYmQtc2NvcGUtYW1lbmRtZW50AAAAAAAA\nAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQIIEN1M5yO4NpFHqFCI5wsre6Lv+ra\nX6J9LozQI+IWjnItKA1cEPJ4TbhbOFTshLTLd7Jx1gHIYxDNdHmJDtnAQ=\n-----END SSH SIGNATURE-----\n",
         "approver": "travis@tribehealthsolutions.com",
         "namespace": "prometheus-kbd-scope-amendment",
         "allowedSignersSha256": "4c32adefb70e281e6c78f3ecb562088ef82209c54a9a01b1ed630ba3ed78a573"
@@ -75,115 +66,117 @@ This is a recovery index, not execution permission. Resolve current canonical de
       "runId": "multi-tenant-control-plane-20261109T230627Z",
       "phaseId": "tenant-lifecycle-hardening",
       "planRevision": 1,
-      "contractDigest": "b35d8c82dfd562fd687479affa5f4789acc324dceca00a2aa2d36e6f67dc37f3"
+      "contractDigest": "1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a"
     }
   },
   "selectedMethod": "VLBV",
+  "methodSource": "signed-decision",
+  "deviation": null,
   "methodDecision": {
-    "id": "method-vlbv-tenant-lifecycle-hardening-2",
-    "summary": "KBD-METHOD {\"phaseId\":\"tenant-lifecycle-hardening\",\"contractDigest\":\"b35d8c82dfd562fd687479affa5f4789acc324dceca00a2aa2d36e6f67dc37f3\",\"method\":\"VLBV\",\"retiredMethods\":[],\"references\":[{\"path\":\".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json\",\"sha256\":\"68da48d2fed1fe9aa5eb22b36e9bd2da158c88ac5a2094a4a865c77094df3a8e\"},{\"path\":\"openspec/changes/extend-tenant-lifecycle-api/specs/tenant-model/spec.md\",\"sha256\":\"9fd549f0f8f6f108db0a5f030a25d8f6dcaf7f265d2f3301e460929333afffe4\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/shared-derp/spec.md\",\"sha256\":\"d93f1be977c3a198edffdadb40d984a640854bef97db190aef5f1ce2cc2e3b7e\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/tenant-database/spec.md\",\"sha256\":\"1f532bc2fc5383705a1cfa6573859922477ad382d61e800791ce4e48d72d91a9\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/tenant-instance/spec.md\",\"sha256\":\"caf93d840005c9c2f17e93ae56b804bbd85cf2ceb5b03a2ae1fe1d215be52c5a\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/tenant-routing/spec.md\",\"sha256\":\"9d737a03a83c2b94cf3c9211dda189b8b0c727b7215f55692679d820489ed8a8\"},{\"path\":\"openspec/changes/lifecycle-acceptance/specs/tenant-isolation-acceptance/spec.md\",\"sha256\":\"7fac293d535306bbb3497c10514c69c3a096329626dca1b22d662ec9deb16172\"},{\"path\":\"openspec/changes/lifecycle-operator-docs/specs/operator-docs/spec.md\",\"sha256\":\"963ed642c3d3b8dc19b9cde585436f576a228c905acbcc53d318313b1ac2089f\"},{\"path\":\"openspec/changes/per-tenant-headscale-version/specs/tenant-instance/spec.md\",\"sha256\":\"7d8ab15513169911eedb61e604078c285688fb6c267a3e5645d5262396447981\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/shared-derp/spec.md\",\"sha256\":\"3d81fbbf1a6583edf629517033d8ed19fa133fc5a15bf2483b011c6807e28cea\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/tenant-database/spec.md\",\"sha256\":\"c0a6059fcf2eb3e6fda67c513920fee218ff521698eda2c1c6914cadb5bac4c3\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/tenant-model/spec.md\",\"sha256\":\"d21a2db613b9fbf8c3d0ed980b3efa33d0f12776d8f09d927bcb5016a167e5a3\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/tenant-routing/spec.md\",\"sha256\":\"295a1b3f1d7903e4bbbc39d3778abe9d12adfde29c874f80969616536bd9f7ec\"},{\"path\":\"openspec/changes/tenant-suspend-resume/specs/tenant-instance/spec.md\",\"sha256\":\"a84691138960ea3754e826501dc6a30356e74ffea49072d23d8ab177f2e211de\"}],\"note\":\"Re-pinned after signed contract amendment 1 (LC-8, LC-9, SEC-10..SEC-15) and the L5 grace-clock spec amendment; method unchanged\"}",
+    "id": "method-vlbv-tenant-lifecycle-hardening-4",
+    "summary": "KBD-METHOD {\"phaseId\":\"tenant-lifecycle-hardening\",\"contractDigest\":\"1e70ab656e1d568feedd93f3c02d042e5db697e79f755f08711a0dcd9e0f487a\",\"method\":\"VLBV\",\"retiredMethods\":[],\"references\":[{\"path\":\".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json\",\"sha256\":\"d87512778c91fcf7904a9f0529d2fa77f85cb9f200870e46875c3808ea5078a0\"},{\"path\":\"openspec/changes/extend-tenant-lifecycle-api/specs/tenant-model/spec.md\",\"sha256\":\"9fd549f0f8f6f108db0a5f030a25d8f6dcaf7f265d2f3301e460929333afffe4\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/shared-derp/spec.md\",\"sha256\":\"d93f1be977c3a198edffdadb40d984a640854bef97db190aef5f1ce2cc2e3b7e\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/tenant-database/spec.md\",\"sha256\":\"1f532bc2fc5383705a1cfa6573859922477ad382d61e800791ce4e48d72d91a9\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/tenant-instance/spec.md\",\"sha256\":\"caf93d840005c9c2f17e93ae56b804bbd85cf2ceb5b03a2ae1fe1d215be52c5a\"},{\"path\":\"openspec/changes/harden-operator-correctness/specs/tenant-routing/spec.md\",\"sha256\":\"9d737a03a83c2b94cf3c9211dda189b8b0c727b7215f55692679d820489ed8a8\"},{\"path\":\"openspec/changes/lifecycle-acceptance/specs/tenant-isolation-acceptance/spec.md\",\"sha256\":\"600366170e88b1fdc02269c13256fad9437009cbc2f8150277be689c2cccef8d\"},{\"path\":\"openspec/changes/lifecycle-operator-docs/specs/operator-docs/spec.md\",\"sha256\":\"963ed642c3d3b8dc19b9cde585436f576a228c905acbcc53d318313b1ac2089f\"},{\"path\":\"openspec/changes/per-tenant-headscale-version/specs/tenant-instance/spec.md\",\"sha256\":\"7d8ab15513169911eedb61e604078c285688fb6c267a3e5645d5262396447981\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/shared-derp/spec.md\",\"sha256\":\"3d81fbbf1a6583edf629517033d8ed19fa133fc5a15bf2483b011c6807e28cea\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/tenant-database/spec.md\",\"sha256\":\"c0a6059fcf2eb3e6fda67c513920fee218ff521698eda2c1c6914cadb5bac4c3\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/tenant-model/spec.md\",\"sha256\":\"d21a2db613b9fbf8c3d0ed980b3efa33d0f12776d8f09d927bcb5016a167e5a3\"},{\"path\":\"openspec/changes/release-tenant-resources/specs/tenant-routing/spec.md\",\"sha256\":\"295a1b3f1d7903e4bbbc39d3778abe9d12adfde29c874f80969616536bd9f7ec\"},{\"path\":\"openspec/changes/tenant-suspend-resume/specs/tenant-instance/spec.md\",\"sha256\":\"a84691138960ea3754e826501dc6a30356e74ffea49072d23d8ab177f2e211de\"}],\"note\":\"Re-pinned after signed contract amendment 3 (LC-1, LC-4 attribution); method unchanged\"}",
     "planRevision": 1,
-    "supersedes": "method-vlbv-tenant-lifecycle-hardening-1"
+    "supersedes": "method-vlbv-tenant-lifecycle-hardening-3"
   },
   "retiredMethods": [],
   "references": [
     {
       "path": ".kbd-orchestrator/phases/tenant-lifecycle-hardening/adopted-contract.json",
       "observation": "observed",
-      "sha256": "68da48d2fed1fe9aa5eb22b36e9bd2da158c88ac5a2094a4a865c77094df3a8e",
-      "expectedSha256": "68da48d2fed1fe9aa5eb22b36e9bd2da158c88ac5a2094a4a865c77094df3a8e",
+      "sha256": "d87512778c91fcf7904a9f0529d2fa77f85cb9f200870e46875c3808ea5078a0",
+      "expectedSha256": "d87512778c91fcf7904a9f0529d2fa77f85cb9f200870e46875c3808ea5078a0",
       "matches": true
     },
     {
       "path": "openspec/changes/extend-tenant-lifecycle-api/specs/tenant-model/spec.md",
-      "observation": "observed",
-      "sha256": "9fd549f0f8f6f108db0a5f030a25d8f6dcaf7f265d2f3301e460929333afffe4",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "9fd549f0f8f6f108db0a5f030a25d8f6dcaf7f265d2f3301e460929333afffe4",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/harden-operator-correctness/specs/shared-derp/spec.md",
-      "observation": "observed",
-      "sha256": "d93f1be977c3a198edffdadb40d984a640854bef97db190aef5f1ce2cc2e3b7e",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "d93f1be977c3a198edffdadb40d984a640854bef97db190aef5f1ce2cc2e3b7e",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/harden-operator-correctness/specs/tenant-database/spec.md",
-      "observation": "observed",
-      "sha256": "1f532bc2fc5383705a1cfa6573859922477ad382d61e800791ce4e48d72d91a9",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "1f532bc2fc5383705a1cfa6573859922477ad382d61e800791ce4e48d72d91a9",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/harden-operator-correctness/specs/tenant-instance/spec.md",
-      "observation": "observed",
-      "sha256": "caf93d840005c9c2f17e93ae56b804bbd85cf2ceb5b03a2ae1fe1d215be52c5a",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "caf93d840005c9c2f17e93ae56b804bbd85cf2ceb5b03a2ae1fe1d215be52c5a",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/harden-operator-correctness/specs/tenant-routing/spec.md",
-      "observation": "observed",
-      "sha256": "9d737a03a83c2b94cf3c9211dda189b8b0c727b7215f55692679d820489ed8a8",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "9d737a03a83c2b94cf3c9211dda189b8b0c727b7215f55692679d820489ed8a8",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/lifecycle-acceptance/specs/tenant-isolation-acceptance/spec.md",
-      "observation": "observed",
-      "sha256": "7fac293d535306bbb3497c10514c69c3a096329626dca1b22d662ec9deb16172",
-      "expectedSha256": "7fac293d535306bbb3497c10514c69c3a096329626dca1b22d662ec9deb16172",
-      "matches": true
+      "observation": "missing",
+      "sha256": null,
+      "expectedSha256": "600366170e88b1fdc02269c13256fad9437009cbc2f8150277be689c2cccef8d",
+      "matches": false
     },
     {
       "path": "openspec/changes/lifecycle-operator-docs/specs/operator-docs/spec.md",
-      "observation": "observed",
-      "sha256": "963ed642c3d3b8dc19b9cde585436f576a228c905acbcc53d318313b1ac2089f",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "963ed642c3d3b8dc19b9cde585436f576a228c905acbcc53d318313b1ac2089f",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/per-tenant-headscale-version/specs/tenant-instance/spec.md",
-      "observation": "observed",
-      "sha256": "7d8ab15513169911eedb61e604078c285688fb6c267a3e5645d5262396447981",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "7d8ab15513169911eedb61e604078c285688fb6c267a3e5645d5262396447981",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/release-tenant-resources/specs/shared-derp/spec.md",
-      "observation": "observed",
-      "sha256": "3d81fbbf1a6583edf629517033d8ed19fa133fc5a15bf2483b011c6807e28cea",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "3d81fbbf1a6583edf629517033d8ed19fa133fc5a15bf2483b011c6807e28cea",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/release-tenant-resources/specs/tenant-database/spec.md",
-      "observation": "observed",
-      "sha256": "c0a6059fcf2eb3e6fda67c513920fee218ff521698eda2c1c6914cadb5bac4c3",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "c0a6059fcf2eb3e6fda67c513920fee218ff521698eda2c1c6914cadb5bac4c3",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/release-tenant-resources/specs/tenant-model/spec.md",
-      "observation": "observed",
-      "sha256": "d21a2db613b9fbf8c3d0ed980b3efa33d0f12776d8f09d927bcb5016a167e5a3",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "d21a2db613b9fbf8c3d0ed980b3efa33d0f12776d8f09d927bcb5016a167e5a3",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/release-tenant-resources/specs/tenant-routing/spec.md",
-      "observation": "observed",
-      "sha256": "295a1b3f1d7903e4bbbc39d3778abe9d12adfde29c874f80969616536bd9f7ec",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "295a1b3f1d7903e4bbbc39d3778abe9d12adfde29c874f80969616536bd9f7ec",
-      "matches": true
+      "matches": false
     },
     {
       "path": "openspec/changes/tenant-suspend-resume/specs/tenant-instance/spec.md",
-      "observation": "observed",
-      "sha256": "a84691138960ea3754e826501dc6a30356e74ffea49072d23d8ab177f2e211de",
+      "observation": "missing",
+      "sha256": null,
       "expectedSha256": "a84691138960ea3754e826501dc6a30356e74ffea49072d23d8ab177f2e211de",
-      "matches": true
+      "matches": false
     }
   ],
   "includedValue": [
@@ -207,7 +200,7 @@ This is a recovery index, not execution permission. Resolve current canonical de
     "operations": [
       "author agreed production without generated-code verification"
     ],
-    "implementationComplete": false,
+    "implementationComplete": true,
     "verificationAuthority": "separately authorized whole-value-phase boundary required; this index grants none",
     "executableTestAuthoring": "governed by host policy; where that policy is production-first, defer until the complete agreed production work"
   },
@@ -215,7 +208,7 @@ This is a recovery index, not execution permission. Resolve current canonical de
     {
       "path": "AGENTS.md",
       "observation": "observed",
-      "sha256": "38f13c731fe38dd9e596533acd6b00b566e0ac28f622d42456bbae33284b9aed"
+      "sha256": "0b56e4a8572fffe46d722b856ecb3c9c60beb426dc12fea38b94e526a6c44cf2"
     },
     {
       "path": "CLAUDE.md",
@@ -228,6 +221,16 @@ This is a recovery index, not execution permission. Resolve current canonical de
       "sha256": "d01ac92a2ee415605e0df5bb038aae085aa6ebbbe3a0490441ae113dc2c08796"
     }
   ],
+  "effectiveRules": {
+    "harness": null,
+    "profile": "not-found",
+    "files": [
+      "AGENTS.md",
+      "CLAUDE.md",
+      ".kbd-orchestrator/constraints.md"
+    ],
+    "shadowing": null
+  },
   "policyConflicts": [],
   "candidateAndEvidence": {
     "freshness": "Keyed on contract digest, plan revision, per-change spec digest, git tree hash of controlplane/, deploy/ and .github/workflows/controlplane.yml (operator image digest), both headscale build digests, tailscale-client and derper image digests, Envoy Gateway, cert-manager and k3d versions; any product change after the boundary re-runs the full packet into a new dated folder; docs-only changes re-run only the docs reading; history preserved",
@@ -247,18 +250,15 @@ This is a recovery index, not execution permission. Resolve current canonical de
       "tokenFallback": "toolCalls ceiling governs",
       "exhaustion": "checkpoint + BLOCKED; never silent PASS; docs/state may be saved without running product tests"
     },
-    "consumption": "UNKNOWN; recover original canonical/evidence receipts before execution"
+    "consumption": {
+      "noProgress": 0,
+      "repairAttempts": 1,
+      "timeMinutes": 966,
+      "toolCalls": 1900
+    }
   },
   "unresolved": {
     "boundaryObligations": {
-      "change:lifecycle-operator-docs": {
-        "key": "change:lifecycle-operator-docs",
-        "receiptId": "18ac8e1a51156c4d610358023e8f6b7e52a1066ab2683927520c338234b2359f",
-        "boundary": "change",
-        "subject": "lifecycle-operator-docs",
-        "sourceRevision": 315,
-        "exactSignal": "Starting change 7 out of 7: lifecycle-operator-docs"
-      },
       "phase:tenant-lifecycle-hardening": {
         "key": "phase:tenant-lifecycle-hardening",
         "receiptId": "8134b9da5b182f8838f3bb80f54af44d51ef6f69994195c7b82362eb767e20bb",
@@ -279,7 +279,7 @@ This is a recovery index, not execution permission. Resolve current canonical de
   ],
   "hostCapabilities": {
     "platform": "darwin",
-    "nodeVersion": "v24.11.1",
+    "nodeVersion": "v26.5.0",
     "observedInterfaces": [
       "canonical status",
       "typed phase disposition",
@@ -300,7 +300,21 @@ This is a recovery index, not execution permission. Resolve current canonical de
       "universal model obedience or arbitrary tool interception"
     ]
   },
-  "status": "RESOLVED_REFERENCES",
-  "blockers": []
+  "status": "BLOCKED",
+  "blockers": [
+    "selected method reference changed or missing: openspec/changes/extend-tenant-lifecycle-api/specs/tenant-model/spec.md",
+    "selected method reference changed or missing: openspec/changes/harden-operator-correctness/specs/shared-derp/spec.md",
+    "selected method reference changed or missing: openspec/changes/harden-operator-correctness/specs/tenant-database/spec.md",
+    "selected method reference changed or missing: openspec/changes/harden-operator-correctness/specs/tenant-instance/spec.md",
+    "selected method reference changed or missing: openspec/changes/harden-operator-correctness/specs/tenant-routing/spec.md",
+    "selected method reference changed or missing: openspec/changes/lifecycle-acceptance/specs/tenant-isolation-acceptance/spec.md",
+    "selected method reference changed or missing: openspec/changes/lifecycle-operator-docs/specs/operator-docs/spec.md",
+    "selected method reference changed or missing: openspec/changes/per-tenant-headscale-version/specs/tenant-instance/spec.md",
+    "selected method reference changed or missing: openspec/changes/release-tenant-resources/specs/shared-derp/spec.md",
+    "selected method reference changed or missing: openspec/changes/release-tenant-resources/specs/tenant-database/spec.md",
+    "selected method reference changed or missing: openspec/changes/release-tenant-resources/specs/tenant-model/spec.md",
+    "selected method reference changed or missing: openspec/changes/release-tenant-resources/specs/tenant-routing/spec.md",
+    "selected method reference changed or missing: openspec/changes/tenant-suspend-resume/specs/tenant-instance/spec.md"
+  ]
 }
 ```
