@@ -1,6 +1,45 @@
 # Update Log
 
+## 2026-12-05
+* **Ingest**: [Karpathy session d30bbf42a427](/karpathy-session-d30bbf42a4278cd7.md)
+
+## 2026-12-04
+* **Ingest**: [Karpathy session 9e115893f3ac](/karpathy-session-9e115893f3ac56f9.md)
+* **Ingest**: [Karpathy session 6fa438f39b6d](/karpathy-session-6fa438f39b6d7858.md)
+* **Ingest**: [Karpathy session 2fe80cdcacaf](/karpathy-session-2fe80cdcacaf47e1.md)
+
+## 2026-12-03
+* **Ingest**: [Karpathy session 5681ab23a89b](/karpathy-session-5681ab23a89bf721.md)
+* **Ingest**: [Karpathy session 0c09e1c14455](/karpathy-session-0c09e1c14455b59e.md)
+* **Ingest**: [Karpathy session fb9cd3033751](/karpathy-session-fb9cd3033751b523.md)
+
 ## 2026-12-01
+* **Ingest**: [Karpathy session f78530363bfc](/karpathy-session-f78530363bfcadc6.md)
+* **Ingest**: [Karpathy session 6eafd9afe831](/karpathy-session-6eafd9afe83136a2.md)
+* **Ingest**: [Karpathy session 852b844fbe45](/karpathy-session-852b844fbe45ff1e.md)
+* **Ingest**: [Karpathy session 993a0b9c6729](/karpathy-session-993a0b9c67291380.md)
+* **Ingest**: [Karpathy session 5da57097b20f](/karpathy-session-5da57097b20f6c15.md)
+* **Ingest**: [Karpathy session e34e05abdf44](/karpathy-session-e34e05abdf444850.md)
+* **Ingest**: [Karpathy session 821985e82e84](/karpathy-session-821985e82e844096.md)
+* **Ingest**: [Karpathy session 5407bd6aa8b4](/karpathy-session-5407bd6aa8b41b71.md)
+* **Ingest**: [Karpathy session da5345c8aa2a](/karpathy-session-da5345c8aa2a692a.md)
+* **Ingest**: [Karpathy session 334546c3738a](/karpathy-session-334546c3738a67ef.md)
+* **Ingest**: [Karpathy session 9ed694967e9b](/karpathy-session-9ed694967e9b6a54.md)
+* **Ingest**: [Karpathy session 6778e762e37b](/karpathy-session-6778e762e37b2ab1.md)
+* **Ingest**: [Karpathy session 50bca3924ea5](/karpathy-session-50bca3924ea5f986.md)
+* **Ingest**: [Karpathy session fbbb4b2f8081](/karpathy-session-fbbb4b2f808190f4.md)
+* **Ingest**: [Karpathy session 01c198ebd56b](/karpathy-session-01c198ebd56b6ca4.md)
+* **Ingest**: [Karpathy session a91272ec1406](/karpathy-session-a91272ec1406cbde.md)
+* **Ingest**: [Karpathy session 0833beedeb12](/karpathy-session-0833beedeb12c4d0.md)
+* **Ingest**: [Karpathy session e86de6d7b5ae](/karpathy-session-e86de6d7b5ae591f.md)
+* **Ingest**: [Karpathy session 29f5495c9726](/karpathy-session-29f5495c9726c6f9.md)
+* **Ingest**: [Karpathy session 050f831ece4a](/karpathy-session-050f831ece4a55ed.md)
+* **Ingest**: [Karpathy session 666fd861f5d3](/karpathy-session-666fd861f5d3e971.md)
+* **Ingest**: [Karpathy session 1a125e8cab37](/karpathy-session-1a125e8cab37cfb5.md)
+* **Ingest**: [Karpathy session 15cfc5a98510](/karpathy-session-15cfc5a985103970.md)
+* **Ingest**: [Karpathy session 98b26e5848c2](/karpathy-session-98b26e5848c24d26.md)
+* **Ingest**: [Karpathy session 9b4bb3d9c851](/karpathy-session-9b4bb3d9c8510286.md)
+* **Ingest**: [Karpathy session 40244e441793](/karpathy-session-40244e4417933019.md)
 * **Ingest**: [Karpathy session d88bb746bf3f](/karpathy-session-d88bb746bf3f11a8.md)
 * **Ingest**: [Karpathy session f468cc40fc5c](/karpathy-session-f468cc40fc5c068f.md)
 
