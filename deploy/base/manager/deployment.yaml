@@ -73,6 +73,8 @@ spec:
             # Tenants are served at https://<tenant>.<base-domain>, MagicDNS
             # <tenant>.ts.<base-domain>, shared DERP derp.<base-domain>.
             - --base-domain=know-me.tools
+            # The sign-in service of tenants whose spec.signIn names none.
+            - --default-sign-in-issuer=https://oauth.know-me.tools
             # Required, no default (operator decision 2026-11-11): the
             # digest-pinned headscale image of tenant instances. It comes
             # from the generated, immutable ConfigMap

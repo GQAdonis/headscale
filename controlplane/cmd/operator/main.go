@@ -48,6 +48,7 @@ import (
 	"github.com/juanfont/headscale/controlplane/internal/naming"
 	"github.com/juanfont/headscale/controlplane/internal/pgprovision"
 	"github.com/juanfont/headscale/controlplane/internal/podexec"
+	"github.com/juanfont/headscale/controlplane/internal/signin"
 	"github.com/juanfont/headscale/controlplane/internal/verify"
 	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
@@ -188,6 +189,7 @@ type instanceOptions struct {
 	allowedRepositories  string
 	apiKeyExpiration     string
 	preAuthKeyExpiration time.Duration
+	defaultSignInIssuer  string
 	logLevel             string
 	storageSize          string
 	storageClass         string
@@ -226,6 +228,8 @@ func bindInstanceFlags(fs *flag.FlagSet, o *instanceOptions) {
 		"Lifetime of minted admin API keys, in headscale's duration syntax (e.g. 90d, 720h).")
 	fs.DurationVar(&o.preAuthKeyExpiration, "preauth-key-expiration", controller.DefaultPreAuthKeyExpiration,
 		"Lifetime of the tenant's single-use pre-auth key.")
+	fs.StringVar(&o.defaultSignInIssuer, "default-sign-in-issuer", "",
+		"OpenID Connect service (https address) of tenants whose spec.signIn names none; empty means each must name one.")
 	fs.StringVar(&o.logLevel, "headscale-log-level", "info", "headscale log.level for tenant instances.")
 	fs.StringVar(&o.storageSize, "headscale-storage-size", workload.DefaultStorageSize.String(),
 		"Size of each tenant's PersistentVolumeClaim (holds the noise key).")
@@ -405,6 +409,12 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
 		return controller.InstanceConfig{}, errors.New("--preauth-key-expiration must be positive")
 	}
 
+	if o.defaultSignInIssuer != "" {
+		if err := signin.ValidateIssuer(o.defaultSignInIssuer); err != nil {
+			return controller.InstanceConfig{}, fmt.Errorf("--default-sign-in-issuer: %w", err)
+		}
+	}
+
 	size, err := resource.ParseQuantity(o.storageSize)
 	if err != nil {
 		return controller.InstanceConfig{}, fmt.Errorf("--headscale-storage-size: %w", err)
@@ -442,6 +452,7 @@ func (o instanceOptions) instanceConfig(operatorNamespace string) (controller.In
 		StorageClassName:         o.storageClass,
 		APIKeyExpiration:         o.apiKeyExpiration,
 		PreAuthKeyExpiration:     o.preAuthKeyExpiration,
+		DefaultSignInIssuer:      o.defaultSignInIssuer,
 	}, nil
 }
 
@@ -678,6 +689,7 @@ func start(opts options) error {
 		NewProvisioner:          controller.NewPostgresProvisioner,
 		MaxConcurrentReconciles: opts.maxConcurrentReconciles,
 		Instance:                instance,
+		SignIn:                  signin.NewChecker(),
 		Executor:                executor,
 		RouteGateway:            gateway,
 		GatewayControllerName:   opts.instance.gatewayControllerName,

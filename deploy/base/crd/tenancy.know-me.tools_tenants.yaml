@@ -84,6 +84,72 @@ spec:
                 - message: 'headscaleImage must be pinned by digest: <repo>[:tag]@sha256:<64
                     lowercase hex>'
                   rule: self.matches('^[^@\\s]+(:[^@\\s/]+)?@sha256:[a-f0-9]{64}$')
+              signIn:
+                description: |-
+                  SignIn lets people join devices with an account of an OpenID Connect
+                  service such as Ory. Absent means devices join only with a key or by
+                  an administrator's command, which keep working either way.
+                properties:
+                  allowedDomains:
+                    description: |-
+                      AllowedDomains admit everyone with a verified email address at one of
+                      these domains.
+                    items:
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$
+                      type: string
+                    maxItems: 50
+                    type: array
+                    x-kubernetes-list-type: set
+                  allowedEmails:
+                    description: |-
+                      AllowedEmails are the people who may join, by email address exactly as
+                      the service reports it. Only verified addresses count.
+                    items:
+                      maxLength: 254
+                      pattern: ^[^@\s]+@[^@\s]+$
+                      type: string
+                    maxItems: 500
+                    type: array
+                    x-kubernetes-list-type: set
+                  clientID:
+                    description: |-
+                      ClientID identifies this tenant at the service. Register one client
+                      per tenant.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                  clientSecretKey:
+                    default: client_secret
+                    description: |-
+                      ClientSecretKey is the key in Secret headscale-oidc, in the tenant
+                      namespace, that holds the client secret. The secret itself is never
+                      part of a Tenant. To change service, add the new secret under another
+                      key first, so the active one keeps working.
+                    maxLength: 253
+                    pattern: ^[A-Za-z0-9][-A-Za-z0-9_.]*$
+                    type: string
+                  issuer:
+                    description: |-
+                      Issuer is the https address of the service, exactly as the service
+                      reports it. Empty means the operator's --default-sign-in-issuer. A
+                      changed service is used only after the operator has checked it; until
+                      then the previous one stays active.
+                    maxLength: 512
+                    pattern: ^https://[^\s?#@]+$
+                    type: string
+                required:
+                - clientID
+                type: object
+                x-kubernetes-validations:
+                - message: 'signIn needs allowedEmails or allowedDomains: without
+                    one, everyone with an account could join'
+                  rule: (has(self.allowedEmails) && size(self.allowedEmails) > 0)
+                    || (has(self.allowedDomains) && size(self.allowedDomains) > 0)
+                - message: 'signIn takes allowedEmails or allowedDomains, not both:
+                    with both, a person would have to match both'
+                  rule: '!(has(self.allowedEmails) && size(self.allowedEmails) > 0
+                    && has(self.allowedDomains) && size(self.allowedDomains) > 0)'
               suspend:
                 default: false
                 description: |-
@@ -212,6 +278,47 @@ spec:
                   earlier).
                 format: date-time
                 type: string
+              signIn:
+                description: SignIn is the active sign-in setting. Absent means sign-in
+                  is off.
+                properties:
+                  allowedDomains:
+                    description: AllowedDomains are the email domains the instance
+                      admits.
+                    items:
+                      type: string
+                    type: array
+                  allowedEmails:
+                    description: AllowedEmails are the people the instance admits.
+                    items:
+                      type: string
+                    type: array
+                  clientID:
+                    description: ClientID is the active client.
+                    type: string
+                  clientSecretKey:
+                    description: ClientSecretKey is the key in Secret headscale-oidc
+                      in use.
+                    type: string
+                  issuer:
+                    description: Issuer is the active service.
+                    type: string
+                  restartedAt:
+                    description: |-
+                      RestartedAt is when the operator last restarted the instance because
+                      it had started without reaching the service.
+                    format: date-time
+                    type: string
+                  restarts:
+                    description: Restarts counts those restarts since sign-in last
+                      worked.
+                    format: int32
+                    type: integer
+                required:
+                - clientID
+                - clientSecretKey
+                - issuer
+                type: object
             type: object
         type: object
         x-kubernetes-validations:

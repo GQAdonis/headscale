@@ -33,6 +33,15 @@ const (
 	ServiceName    = "headscale"
 	ContainerName  = "headscale"
 
+	// SignInSecretName is the Secret an administrator creates with the
+	// tenant's sign-in client secret. The operator only reads it.
+	SignInSecretName = "headscale-oidc" //nolint:gosec // G101: a name, not a credential.
+	// SignInActiveSecretName is the operator's copy of the one secret in
+	// use, which the pod mounts. An administrator's edit or deletion of
+	// headscale-oidc can therefore not stop a pod from starting, and adding
+	// the next service's secret there restarts nothing.
+	SignInActiveSecretName = "headscale-signin" //nolint:gosec // G101: a name, not a credential.
+
 	PortNameHTTP    = "http"
 	PortNameMetrics = "metrics"
 )
@@ -55,6 +64,12 @@ const (
 	// AnnotationSpecHash records the hash of the desired spec the operator
 	// last applied, so a converged object is not rewritten.
 	AnnotationSpecHash = "tenancy.know-me.tools/spec-hash"
+	// AnnotationSignInSecretVersion on the pod template rolls the pod when
+	// the client secret in use changes.
+	AnnotationSignInSecretVersion = "tenancy.know-me.tools/signin-secret-version"
+	// AnnotationSignInRestartedAt on the pod template restarts an instance
+	// that started while its sign-in service was unreachable.
+	AnnotationSignInRestartedAt = "tenancy.know-me.tools/signin-restarted-at"
 )
 
 // Pod identity inside the image. The official image is distroless with
@@ -103,6 +118,17 @@ type Params struct {
 	// other object, the PVC included, is unchanged, so resuming brings back
 	// the same noise key and database.
 	Suspended bool
+	// SignInSecret mounts the sign-in client secret; nil means sign-in is
+	// off.
+	SignInSecret *SignInSecret
+}
+
+// SignInSecret refers to the client secret in Secret SignInActiveSecretName.
+type SignInSecret struct {
+	// Version is that Secret's resourceVersion.
+	Version string
+	// RestartedAt changes when the operator asks for a restart.
+	RestartedAt string
 }
 
 // CommonLabels are on every object built here.

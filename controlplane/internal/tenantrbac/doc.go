@@ -16,9 +16,12 @@
 // operator writes. HTTPRoute headscale may also be deleted: a deleted
 // Tenant's route is removed when it is quiesced (release-tenant-resources
 // decision 9). The Deployment is scaled to 0 with the existing patch.
+// Secret headscale-oidc (the sign-in client secret) belongs to the
+// administrator: the operator may only read it.
 //
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-admin;headscale-db;tenant-preauth
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;update;patch,resourceNames=headscale-admin;headscale-db;headscale-signin;tenant-preauth
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get,resourceNames=headscale-oidc
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=create
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;update;patch,resourceNames=headscale-config
 // +kubebuilder:rbac:groups="",resources=services,verbs=create

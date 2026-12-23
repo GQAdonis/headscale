@@ -2,6 +2,8 @@ package workload
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +11,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"sigs.k8s.io/yaml"
 
 	tenancyv1alpha1 "github.com/juanfont/headscale/controlplane/api/v1alpha1"
 	"github.com/juanfont/headscale/controlplane/internal/hsconfig"
@@ -195,7 +198,7 @@ func TestNetworkPolicies(t *testing.T) {
 	cfg := DefaultNetworkConfig("controlplane-system")
 	require.NoError(t, cfg.Validate())
 
-	policies := NetworkPolicies("tenant-alpha", "alpha", cfg)
+	policies := NetworkPolicies("tenant-alpha", "alpha", cfg, false)
 	byName := map[string]*networkingv1.NetworkPolicy{}
 
 	for _, p := range policies {
@@ -241,6 +244,40 @@ func TestNetworkPolicies(t *testing.T) {
 	require.Equal(t, int32(5432), egress.Egress[0].Ports[0].Port.IntVal)
 	require.Equal(t, "kube-system", egress.Egress[1].To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"])
 	require.Len(t, egress.Egress[1].Ports, 2, "DNS over UDP and TCP")
+}
+
+// Sign-in adds public https only, and the operator's shipped policy, which
+// checks the same services, excludes the same ranges.
+func TestSignInEgress(t *testing.T) {
+	policies := NetworkPolicies("tenant-alpha", "alpha", DefaultNetworkConfig("controlplane-system"), true)
+	rules := policies[len(policies)-1].Spec.Egress
+	require.Len(t, rules, 3)
+
+	rule := rules[2]
+	require.Len(t, rule.Ports, 1)
+	require.Equal(t, int32(443), rule.Ports[0].Port.IntVal)
+	require.Contains(t, rule.To[0].IPBlock.Except, "10.0.0.0/8")
+	require.Contains(t, rule.To[0].IPBlock.Except, "169.254.0.0/16")
+
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "base", "manager", "networkpolicy.yaml"))
+	require.NoError(t, err)
+
+	var shipped *networkingv1.NetworkPolicy
+
+	for _, doc := range strings.Split(string(raw), "\n---\n") {
+		p := &networkingv1.NetworkPolicy{}
+		require.NoError(t, yaml.Unmarshal([]byte(doc), p))
+
+		if p.Name == "controlplane-operator-egress" {
+			shipped = p
+		}
+	}
+
+	require.NotNil(t, shipped)
+
+	last := shipped.Spec.Egress[len(shipped.Spec.Egress)-1]
+	require.Equal(t, rule.To, last.To)
+	require.Equal(t, int32(443), last.Ports[0].Port.IntVal)
 }
 
 func TestNetworkConfigValidate(t *testing.T) {

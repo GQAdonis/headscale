@@ -23,6 +23,7 @@ spec:
             - --tenant-db-connection-limit=8
             - --service-account=controlplane-operator
             - --base-domain=prometheusags.ai
+            - --default-sign-in-issuer=https://oauth.know-me.tools
             - --headscale-image=$(HEADSCALE_IMAGE)
             # The cluster's shared Gateway and the listener added by
             # shared-gateway/listener.yaml.

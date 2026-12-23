@@ -42,6 +42,9 @@ type tenant struct {
 	// databaseDown makes /health answer 500 and every authenticated call
 	// 401, as headscale does when it cannot reach its database.
 	databaseDown bool
+	// signInLoaded makes /oidc/callback exist, as it does when headscale
+	// reached its sign-in service while starting.
+	signInLoaded bool
 	// failExpire makes POST /api/v1/apikey/expire answer 500.
 	failExpire bool
 	// hangExpire, when non-nil, makes POST /api/v1/apikey/expire block,
@@ -146,6 +149,15 @@ func (s *Server) SetDatabaseDown(namespace string, down bool) {
 	defer s.mu.Unlock()
 
 	s.tenantLocked(namespace).databaseDown = down
+}
+
+// SetSignInLoaded makes the instance run with or without its sign-in
+// service.
+func (s *Server) SetSignInLoaded(namespace string, loaded bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.tenantLocked(namespace).signInLoaded = loaded
 }
 
 // SetFailExpire makes API key expiry fail (true) or succeed again.
@@ -335,6 +347,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 
 		writeJSON(w, http.StatusOK, "application/health+json", map[string]string{"status": "pass"})
+
+		return
+	}
+
+	// Unauthenticated: 400 without a sign-in in progress, 404 when headscale
+	// runs without a sign-in service.
+	if r.Method == http.MethodGet && path == "oidc/callback" {
+		if t.signInLoaded {
+			problem(w, http.StatusBadRequest)
+		} else {
+			problem(w, http.StatusNotFound)
+		}
 
 		return
 	}

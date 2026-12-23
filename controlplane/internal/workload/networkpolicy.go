@@ -22,7 +22,8 @@ const (
 	PolicyAllowHTTP = "headscale-allow-http"
 	// PolicyAllowMetrics admits the monitoring namespace on port 9090.
 	PolicyAllowMetrics = "headscale-allow-metrics"
-	// PolicyAllowEgress lets headscale reach Postgres and cluster DNS.
+	// PolicyAllowEgress lets headscale reach Postgres and cluster DNS, and
+	// public addresses on 443 while sign-in is on.
 	PolicyAllowEgress = "headscale-allow-egress"
 
 	// AnnotationPeers documents, on a policy, which flags select its peers.
@@ -34,6 +35,7 @@ const (
 	tenantNamespacePrefix = "tenant-"
 	postgresPort          = 5432
 	dnsPort               = 53
+	httpsPort             = 443
 )
 
 // ErrNetworkConfig reports an invalid NetworkConfig.
@@ -210,10 +212,29 @@ func portRef(port int) *intstr.IntOrString {
 	return &v
 }
 
+// publicHTTPSRule allows 443 to public addresses only: a NetworkPolicy
+// cannot name a host, so private, link-local (cloud metadata) and other
+// special ranges are excluded instead. The operator's own policy in
+// deploy/base/manager/networkpolicy.yaml has the same list, pinned by a
+// test.
+func publicHTTPSRule() networkingv1.NetworkPolicyEgressRule {
+	return networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{
+			{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: []string{
+				"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "168.63.129.16/32", "169.254.0.0/16",
+				"172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+			}}},
+			{IPBlock: &networkingv1.IPBlock{CIDR: "2000::/3", Except: []string{"2001::/32", "2002::/16"}}},
+		},
+		Ports: []networkingv1.NetworkPolicyPort{tcpPort(httpsPort)},
+	}
+}
+
 // NetworkPolicies returns the allow policies for one tenant. They only add
 // to the namespace's default-deny policy; other tenant namespaces are never
-// admitted, so a pod in tenant-bravo cannot reach alpha's instance.
-func NetworkPolicies(namespace, tenant string, cfg NetworkConfig) []*networkingv1.NetworkPolicy {
+// admitted, so a pod in tenant-bravo cannot reach alpha's instance. signIn
+// adds outbound https to public addresses for the sign-in service.
+func NetworkPolicies(namespace, tenant string, cfg NetworkConfig, signIn bool) []*networkingv1.NetworkPolicy {
 	podSelector := metav1.LabelSelector{MatchLabels: SelectorLabels(tenant)}
 	meta := func(name string) metav1.ObjectMeta {
 		return metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: CommonLabels(tenant)}
@@ -275,6 +296,10 @@ func NetworkPolicies(namespace, tenant string, cfg NetworkConfig) []*networkingv
 				},
 			},
 		},
+	}
+
+	if signIn {
+		egressPolicy.Spec.Egress = append(egressPolicy.Spec.Egress, publicHTTPSRule())
 	}
 
 	return []*networkingv1.NetworkPolicy{httpPolicy, metricsPolicy, egressPolicy}

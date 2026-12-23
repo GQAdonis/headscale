@@ -16,10 +16,13 @@ const (
 	volumeData   = "data"
 	volumeRun    = "run"
 	volumeTmp    = "tmp"
+	volumeSignIn = "signin"
 
 	healthPath = "/health"
 
 	configFileMode int32 = 0o444
+	// secretFileMode lets only the pod's group (fsGroup) read the file.
+	secretFileMode int32 = 0o440
 )
 
 // HeadscaleBinary is the command run in the container and by the exec
@@ -54,7 +57,7 @@ func Deployment(p Params) *appsv1.Deployment {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels,
-					Annotations: map[string]string{AnnotationConfigHash: p.Rendered.Hash()},
+					Annotations: podAnnotations(p),
 				},
 				Spec: podSpec(p),
 			},
@@ -72,7 +75,41 @@ func replicas(p Params) int32 {
 	return 1
 }
 
+// podAnnotations roll the pod when something it reads only at start changes.
+func podAnnotations(p Params) map[string]string {
+	out := map[string]string{AnnotationConfigHash: p.Rendered.Hash()}
+
+	if s := p.SignInSecret; s != nil {
+		out[AnnotationSignInSecretVersion] = s.Version
+
+		if s.RestartedAt != "" {
+			out[AnnotationSignInRestartedAt] = s.RestartedAt
+		}
+	}
+
+	return out
+}
+
 func podSpec(p Params) corev1.PodSpec {
+	spec := basePodSpec(p)
+	if p.SignInSecret == nil {
+		return spec
+	}
+
+	spec.Volumes = append(spec.Volumes, corev1.Volume{
+		Name: volumeSignIn,
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName:  SignInActiveSecretName,
+			DefaultMode: ptr.To(secretFileMode),
+		}},
+	})
+	spec.Containers[0].VolumeMounts = append(spec.Containers[0].VolumeMounts,
+		corev1.VolumeMount{Name: volumeSignIn, MountPath: hsconfig.SignInSecretDir, ReadOnly: true})
+
+	return spec
+}
+
+func basePodSpec(p Params) corev1.PodSpec {
 	return corev1.PodSpec{
 		// headscale never talks to the Kubernetes API.
 		AutomountServiceAccountToken: ptr.To(false),

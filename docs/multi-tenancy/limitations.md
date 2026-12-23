@@ -56,8 +56,8 @@ L9 of the threat model).
 
 ### Product surface
 
-- **No self-service API.** Only cluster administrators create Tenants. `Tenant.spec` has two optional fields,
-  `suspend` and `headscaleImage`, so there is no other per-tenant configuration through Kubernetes. Within a tenant, headscale's own API (with the tenant's admin key) manages
+- **No self-service API.** Only cluster administrators create Tenants. `Tenant.spec` has three optional fields,
+  `suspend`, `headscaleImage` and `signIn`, so there is no other per-tenant configuration through Kubernetes. Within a tenant, headscale's own API (with the tenant's admin key) manages
   users, nodes and policy.
 - **No automatic image or key lifecycle beyond what [Tenants](tenants.md#keys-and-secrets) describes.** Admin keys are
   replaced when the instance rejects them; they are not rotated on a schedule. Images change only when an administrator
