@@ -186,6 +186,62 @@ The same API manages nodes (`GET /api/v1/node`), users, policy and the rest of h
     the boundary run `20261113T080854Z` (2026-11-13) minted each tenant's second client key this way and joined the client
     with it. The run `20261114T204003Z` (2026-11-14) ran the same harness again and SC-1 to SC-11 passed (REG-1).
 
+## Let people sign in with an account
+
+By default a device joins with a key or an administrator's command. With `spec.signIn`, people on a list can also join by
+signing in with an account of an OpenID Connect service, such as Ory. Ory is the service we support; others that follow the
+standard should work. Keys and commands keep working either way, so a wrong setting cannot lock you out.
+
+1. At the service, register a client for this tenant only. Allow the authorization code flow with a client secret, the
+   scopes `openid profile email` and the return address `https://<tenant>.<base-domain>/oidc/callback`.
+2. Store the client secret in the tenant's namespace. This asks for it without showing it or keeping it in your shell
+   history:
+
+    ```bash
+    read -rs -p 'Client secret: ' S; echo
+    printf %s "$S" | kubectl -n tenant-acme create secret generic headscale-oidc --from-file=client_secret=/dev/stdin
+    unset S
+    ```
+
+3. Turn sign-in on, naming who may join:
+
+    ```bash
+    kubectl patch tenant acme --type=merge -p '{"spec":{"signIn":{"clientID":"<client id>","allowedEmails":["sam@example.com"]}}}'
+    kubectl get tenant acme -o jsonpath='{.status.conditions[?(@.type=="SignInReady")]}'
+    ```
+
+    The instance restarts once. `SignInReady` is `True` when it runs with the service. That does not prove the client ID and
+    secret are right, so sign in once yourself.
+
+| Field             | Meaning                                                                                                   |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `issuer`          | The service's `https` address, spelled exactly as the service spells it. Empty: `--default-sign-in-issuer`. |
+| `clientID`        | The client registered for this tenant.                                                                    |
+| `clientSecretKey` | The key in Secret `headscale-oidc` that holds the client secret. Default `client_secret`.                 |
+| `allowedEmails`   | The people who may join, spelled as the service reports them, capital letters included.                   |
+| `allowedDomains`  | Or: everyone with an email address at these domains.                                                      |
+
+Fill in one of the two lists. Neither is refused, because headscale would then admit everyone with an account. Both are
+refused, because headscale would then require a match in both. Only email addresses the service has verified count.
+
+**Removing a person** from the list stops new sign-ins. It does not remove devices they already joined: delete those with
+`headscale nodes delete`.
+
+**Changing the service.** Add the new secret to `headscale-oidc` under a second key, then set `issuer`, `clientID` and
+`clientSecretKey` together. The operator checks the new service first and keeps the previous one
+until the check passes, without the people you removed; `status.signIn` shows what is in use. People get new identities at the new service, so update policy
+rules that name them.
+
+**When the service is down,** joined devices stay connected and only new sign-ins fail. An instance that started during the
+outage is restarted when the service answers again. Like every restart, this makes the tenant not `Ready` for a moment. If the
+restarts do not help, for example because the tenant's pod cannot reach the service, the waits between them grow from ten
+minutes to a day.
+
+**Turning it off:** `kubectl patch tenant acme --type=merge -p '{"spec":{"signIn":null}}'`.
+
+While sign-in is on, the tenant's pod may open connections to public addresses on port 443. Kubernetes network policies
+cannot limit this to one host name.
+
 ## Delete a tenant
 
 Deleting a Tenant is a two-phase operation: the tenant is stopped at once and its data is kept for a grace period, then
@@ -464,6 +520,7 @@ The conditions added by the lifecycle, beyond the seven stages and `Ready`:
 | `InstanceReady` | `False` / `Suspended`      | The Deployment is scaled to 0 because the tenant is suspended.                          |
 | `InstanceReady` | `False` / `Upgrading`      | A new headscale image is rolling out.                                                   |
 | `InstanceReady` | `False` / `ConfigInvalid`  | Includes a `spec.headscaleImage` that is outside `--allowed-image-repositories`.        |
+| `SignInReady`   | see [Troubleshooting](troubleshooting.md#signinready) | Present only with `spec.signIn`. Never affects `Ready`. |
 | `AdminKeyReady`, `PreAuthKeyReady` | `Unknown` / `Suspended` | Not checked while the tenant is suspended (a `True` value is kept). |
 
 `DeletionNotSupported` is no longer reported. `Deleting` does not exist on a Tenant that has not been deleted.

@@ -108,6 +108,21 @@ It is not checked until the tenant resumes.
 | `AdminKeyBootstrapFailed` | `headscale apikeys create` could not be run in the tenant pod, or its output was not an API key. If the exec failed, check that the operator holds the per-tenant RoleBinding (`kubectl -n tenant-<name> get rolebinding controlplane-operator`) and that the API server allows `pods/exec`. If the output was not a key, the image's CLI differs from what the operator expects: use an image built from this tree. A freshly minted key rejected by the instance also reports this. |
 | `AdminKeyExpirePending`   | A replaced admin key could not be expired on the instance yet. Its identifier is kept in the annotation `tenancy.know-me.tools/admin-key-pending-expire` on Secret `headscale-admin` and expiry is retried. Usually the instance was briefly unreachable; it clears on retry. |
 
+### SignInReady
+
+Present only while `spec.signIn` is set ([Tenants](tenants.md#let-people-sign-in-with-an-account)). It never makes a tenant not
+`Ready`, apart from the short restart that loads a change, and joined devices are not affected. `status.signIn` shows the setting in use.
+
+| Reason                     | Cause and fix                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `SignInNotConfigured`      | No `issuer` in `spec.signIn` and no `--default-sign-in-issuer`. Set one.                                |
+| `SignInSecretMissing`      | Secret `headscale-oidc` in the tenant namespace lacks the key named in the message. Create it; it is noticed within a minute. |
+| `SignInServiceUnavailable` | The service did not answer. Retried every minute.                                                      |
+| `SignInServiceRefused`     | The service answered but cannot be used, or its address is not public. The message says why.           |
+| `SignInStarting`           | The instance is restarting, or started without reaching the service and will be restarted. If it stays, check that the tenant's pod can reach the service on port 443. |
+| `InstanceUnreachable`      | The instance did not say whether sign-in is on. Retried.                                               |
+| `APIError`                 | Secret `headscale-oidc` could not be read. Check ClusterRole `controlplane-tenant-workload`.           |
+
 ### PreAuthKeyReady
 
 | Reason                | Cause and fix                                                                                               |
