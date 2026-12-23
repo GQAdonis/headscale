@@ -224,6 +224,9 @@ standard should work. Keys and commands keep working either way, so a wrong sett
 Fill in one of the two lists. Neither is refused, because headscale would then admit everyone with an account. Both are
 refused, because headscale would then require a match in both. Only email addresses the service has verified count.
 
+**Before you let in anyone else, [limit who reaches what](#limit-who-reaches-what).** Until you do, every device in the tenant
+reaches every other.
+
 **Removing a person** from the list stops new sign-ins. It does not remove devices they already joined: delete those with
 `headscale nodes delete`.
 
@@ -241,6 +244,45 @@ minutes to a day.
 
 While sign-in is on, the tenant's pod may open connections to public addresses on port 443. Kubernetes network policies
 cannot limit this to one host name.
+
+## Limit who reaches what
+
+Without `spec.access`, every device in a tenant reaches every other. With it, even empty, each person reaches only their own
+devices, plus what you list:
+
+```bash
+kubectl patch tenant acme --type=merge -p '{"spec":{"access":{
+  "administrators": ["sam@example.com"],
+  "shares": [{"people": ["alex@example.com"], "devicesOf": ["sam@example.com"]}]
+}}}'
+kubectl get tenant acme -o jsonpath='{.status.conditions[?(@.type=="AccessRulesReady")]}'
+```
+
+| Field                    | Meaning                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------ |
+| `administrators`         | People who reach every device.                                                                   |
+| `shares[].people`        | People who get access to the devices named in the same share, on every port.                     |
+| `shares[].devicesOf`     | The people whose devices are shared.                                                             |
+| `shares[].tenantDevices` | `true` shares the devices joined with a key or an administrator's command.                       |
+
+- **Devices joined with a key or a command belong to the tenant, not to a person.** They reach each other. The person who set
+  one up does not reach it from their own devices unless they are an administrator or a share says so.
+- Access goes one way: a share lets `people` open connections, not the other side.
+- Name people by email address, spelled as the sign-in service reports it. A rule starts to work within about a minute after
+  the person first signs in; their own devices work at once.
+- Setting `access` for the first time, or removing it, restarts the instance once. Changing the rules does not.
+- **The rules count only once `AccessRulesReady` is `True`.** Until then the instance uses the rules it had before, or none if it
+  had none. That includes a tenant that is resumed after you changed its rules.
+- If somebody's email address moves to a different account, delete the old account's devices from the tenant. They keep the
+  old access until that account signs in again.
+- Devices with a tag belong to nobody: only administrators reach them.
+- Only administrators reach subnet routes and can use exit nodes while `access` is set.
+- The operator owns the policy while `access` is set. A policy stored through the API is replaced within about a minute.
+
+The operator writes people into the policy by their permanent identity at the sign-in service. A username somebody chose for
+themselves gives no access, even if it is an administrator's email address.
+
+To let every device reach every other again: `kubectl patch tenant acme --type=merge -p '{"spec":{"access":null}}'`.
 
 ## Delete a tenant
 
@@ -521,6 +563,7 @@ The conditions added by the lifecycle, beyond the seven stages and `Ready`:
 | `InstanceReady` | `False` / `Upgrading`      | A new headscale image is rolling out.                                                   |
 | `InstanceReady` | `False` / `ConfigInvalid`  | Includes a `spec.headscaleImage` that is outside `--allowed-image-repositories`.        |
 | `SignInReady`   | see [Troubleshooting](troubleshooting.md#signinready) | Present only with `spec.signIn`. Never affects `Ready`. |
+| `AccessRulesReady` | see [Troubleshooting](troubleshooting.md#accessrulesready) | Present with `spec.access` or `spec.signIn`. Never affects `Ready`. |
 | `AdminKeyReady`, `PreAuthKeyReady` | `Unknown` / `Suspended` | Not checked while the tenant is suspended (a `True` value is kept). |
 
 `DeletionNotSupported` is no longer reported. `Deleting` does not exist on a Tenant that has not been deleted.
