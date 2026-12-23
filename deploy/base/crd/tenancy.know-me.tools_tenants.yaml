@@ -72,6 +72,64 @@ spec:
               identifier (namespace, database, hostname, MagicDNS domain) is computed
               from it. Every spec field is optional, so an empty spec is valid.
             properties:
+              access:
+                description: |-
+                  Access limits which devices reach each other. Absent means every
+                  device in the tenant reaches every other. Present, even empty, means
+                  each person reaches only their own devices, plus what is listed here.
+                properties:
+                  administrators:
+                    description: Administrators reach every device in the tenant.
+                    items:
+                      maxLength: 254
+                      pattern: ^[^@\s]+@[^@\s]+$
+                      type: string
+                    maxItems: 50
+                    type: array
+                    x-kubernetes-list-type: set
+                  shares:
+                    description: Shares let people reach devices that are not theirs.
+                    items:
+                      description: |-
+                        AccessShare lets every person in People reach the named devices, on every
+                        port. It does not work in the other direction.
+                      properties:
+                        devicesOf:
+                          description: DevicesOf are the people whose devices are
+                            shared.
+                          items:
+                            maxLength: 254
+                            pattern: ^[^@\s]+@[^@\s]+$
+                            type: string
+                          maxItems: 50
+                          type: array
+                          x-kubernetes-list-type: set
+                        people:
+                          description: People who get access.
+                          items:
+                            maxLength: 254
+                            pattern: ^[^@\s]+@[^@\s]+$
+                            type: string
+                          maxItems: 50
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        tenantDevices:
+                          description: |-
+                            TenantDevices shares the devices joined with a key or an
+                            administrator's command.
+                          type: boolean
+                      required:
+                      - people
+                      type: object
+                      x-kubernetes-validations:
+                      - message: a share needs devicesOf or tenantDevices
+                        rule: (has(self.devicesOf) && size(self.devicesOf) > 0) ||
+                          (has(self.tenantDevices) && self.tenantDevices)
+                    maxItems: 50
+                    type: array
+                    x-kubernetes-list-type: atomic
+                type: object
               headscaleImage:
                 description: |-
                   HeadscaleImage overrides the operator's --headscale-image for this

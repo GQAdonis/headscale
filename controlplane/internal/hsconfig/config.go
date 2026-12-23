@@ -65,6 +65,7 @@ const (
 	databaseTypePostgres = "postgres"
 	socketPermission     = "0770"
 	policyModeFile       = "file"
+	policyModeDatabase   = "database"
 	logFormatText        = "text"
 	defaultLogLevel      = "info"
 )
@@ -113,6 +114,10 @@ type Params struct {
 	DBConnectionLimit int
 	// SignIn lets people join with an account; nil renders no oidc section.
 	SignIn *SignIn
+	// AccessRules makes headscale take its policy from the operator through
+	// the API, so changing a rule restarts nothing. False means no policy:
+	// every device reaches every other.
+	AccessRules bool
 }
 
 // SignIn is the OpenID Connect service of a tenant and who may join. The
@@ -392,9 +397,7 @@ func newServerConfig(p Params, nameservers []string, logLevel string) serverConf
 		DisableCheckUpdates: true,
 		Database:            newDatabaseConfig(p.DBConnectionLimit),
 		Log:                 logConfig{Level: logLevel, Format: logFormatText},
-		// An empty file policy allows all traffic inside the tenant's own
-		// tailnet; tenants are isolated by instance, not by ACL.
-		Policy: policyConfig{Mode: policyModeFile, Path: ""},
+		Policy:              newPolicyConfig(p.AccessRules),
 		DNS: dnsConfig{
 			MagicDNS:         true,
 			BaseDomain:       p.MagicDNSBaseDomain,
@@ -406,6 +409,17 @@ func newServerConfig(p Params, nameservers []string, logLevel string) serverConf
 		Logtail:              enabledConfig{Enabled: false},
 		OIDC:                 newOIDCConfig(p.SignIn),
 	}
+}
+
+// newPolicyConfig: an empty file policy allows all traffic inside the
+// tenant's own tailnet, and so does an empty database until the operator has
+// stored the first rules. Tenants are isolated by instance, not by policy.
+func newPolicyConfig(accessRules bool) policyConfig {
+	if accessRules {
+		return policyConfig{Mode: policyModeDatabase, Path: ""}
+	}
+
+	return policyConfig{Mode: policyModeFile, Path: ""}
 }
 
 func marshal(v any) ([]byte, error) {
