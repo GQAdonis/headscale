@@ -94,7 +94,7 @@ func TestCheckMessagesAreStable(t *testing.T) {
 	reset := serve(t, func(w http.ResponseWriter, _ *http.Request) {
 		conn, _, err := http.NewResponseController(w).Hijack()
 		if err == nil {
-			conn.Close()
+			_ = conn.Close()
 		}
 	})
 

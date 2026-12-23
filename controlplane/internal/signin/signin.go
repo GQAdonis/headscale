@@ -277,7 +277,7 @@ func (c *Checker) getJSON(ctx context.Context, address string, into any) error {
 
 		return fmt.Errorf("%w: %s did not answer", ErrUnavailable, quoted(req.URL.Host))
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	switch {
 	case resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests:

@@ -71,6 +71,8 @@ const (
 
 // SignInSecretDir is where the tenant pod mounts the sign-in client secret,
 // and SignInSecretPath the file headscale reads it from.
+//
+//nolint:gosec // G101: paths, not credentials.
 const (
 	SignInSecretDir  = "/etc/headscale-signin"
 	SignInSecretFile = "client_secret"

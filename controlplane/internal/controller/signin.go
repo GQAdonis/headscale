@@ -414,7 +414,7 @@ func (r *TenantReconciler) signInLoaded(ctx context.Context, namespace string) (
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
