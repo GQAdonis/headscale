@@ -42,6 +42,11 @@ const (
 	// (spec.suspend). While it is True, Ready is False with reason
 	// Suspended.
 	ConditionSuspended = "Suspended"
+	// ConditionSignInReady reports whether people can join with their own
+	// account (spec.signIn). It is present only while spec.signIn is set and
+	// never affects Ready: the shared relay denies a tenant that is not
+	// Ready, and a sign-in problem must not disconnect joined devices.
+	ConditionSignInReady = "SignInReady"
 )
 
 // Condition reasons. Reasons are CamelCase machine-readable values.
@@ -61,6 +66,25 @@ const (
 	// immutable and the operator does not replace it; an administrator must
 	// delete the binding (security review 6.4, B1).
 	ReasonRBACConflict = "RBACConflict"
+)
+
+// Reasons reported on SignInReady. Messages never contain the client secret.
+const (
+	// ReasonSignInNotConfigured means spec.signIn names no issuer and the
+	// operator has no --default-sign-in-issuer.
+	ReasonSignInNotConfigured = "SignInNotConfigured"
+	// ReasonSignInSecretMissing means Secret headscale-oidc or the key
+	// spec.signIn.clientSecretKey names does not exist or is empty.
+	ReasonSignInSecretMissing = "SignInSecretMissing"
+	// ReasonSignInServiceUnavailable means the sign-in service did not
+	// answer. It is retried.
+	ReasonSignInServiceUnavailable = "SignInServiceUnavailable"
+	// ReasonSignInServiceRefused means the sign-in service answered but
+	// cannot be used, or its address is not allowed.
+	ReasonSignInServiceRefused = "SignInServiceRefused"
+	// ReasonSignInStarting means the settings are accepted and the instance
+	// has not loaded them yet.
+	ReasonSignInStarting = "SignInStarting"
 )
 
 // Lifecycle reasons: deletion (on Deleting), suspension (on Ready and
@@ -214,6 +238,89 @@ type TenantSpec struct {
 	// +kubebuilder:validation:XValidation:rule=`self.matches('^[^@\\s]+(:[^@\\s/]+)?@sha256:[a-f0-9]{64}$')`,message="headscaleImage must be pinned by digest: <repo>[:tag]@sha256:<64 lowercase hex>"
 	// +optional
 	HeadscaleImage string `json:"headscaleImage,omitempty"`
+
+	// SignIn lets people join devices with an account of an OpenID Connect
+	// service such as Ory. Absent means devices join only with a key or by
+	// an administrator's command, which keep working either way.
+	// +optional
+	SignIn *SignInSpec `json:"signIn,omitempty"`
+}
+
+// SignInSpec selects the sign-in service of a tenant and who may join.
+//
+// Exactly one list must be filled. headscale treats empty lists as
+// "everyone", and it requires a person to match both lists when both are
+// set, which is not what naming people and a domain suggests.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.allowedEmails) && size(self.allowedEmails) > 0) || (has(self.allowedDomains) && size(self.allowedDomains) > 0)",message="signIn needs allowedEmails or allowedDomains: without one, everyone with an account could join"
+// +kubebuilder:validation:XValidation:rule="!(has(self.allowedEmails) && size(self.allowedEmails) > 0 && has(self.allowedDomains) && size(self.allowedDomains) > 0)",message="signIn takes allowedEmails or allowedDomains, not both: with both, a person would have to match both"
+type SignInSpec struct {
+	// Issuer is the https address of the service, exactly as the service
+	// reports it. Empty means the operator's --default-sign-in-issuer. A
+	// changed service is used only after the operator has checked it; until
+	// then the previous one stays active.
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^https://[^\s?#@]+$`
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
+
+	// ClientID identifies this tenant at the service. Register one client
+	// per tenant.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ClientID string `json:"clientID"`
+
+	// ClientSecretKey is the key in Secret headscale-oidc, in the tenant
+	// namespace, that holds the client secret. The secret itself is never
+	// part of a Tenant. To change service, add the new secret under another
+	// key first, so the active one keeps working.
+	// +kubebuilder:default=client_secret
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][-A-Za-z0-9_.]*$`
+	// +optional
+	ClientSecretKey string `json:"clientSecretKey,omitempty"`
+
+	// AllowedEmails are the people who may join, by email address exactly as
+	// the service reports it. Only verified addresses count.
+	// +kubebuilder:validation:MaxItems=500
+	// +kubebuilder:validation:items:MaxLength=254
+	// +kubebuilder:validation:items:Pattern=`^[^@\s]+@[^@\s]+$`
+	// +listType=set
+	// +optional
+	AllowedEmails []string `json:"allowedEmails,omitempty"`
+
+	// AllowedDomains admit everyone with a verified email address at one of
+	// these domains.
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$`
+	// +listType=set
+	// +optional
+	AllowedDomains []string `json:"allowedDomains,omitempty"`
+}
+
+// SignInStatus is the sign-in setting the tenant's instance runs with. It
+// differs from spec.signIn while a new service has not passed its check.
+type SignInStatus struct {
+	// Issuer is the active service.
+	Issuer string `json:"issuer"`
+	// ClientID is the active client.
+	ClientID string `json:"clientID"`
+	// ClientSecretKey is the key in Secret headscale-oidc in use.
+	ClientSecretKey string `json:"clientSecretKey"`
+	// AllowedEmails are the people the instance admits.
+	// +optional
+	AllowedEmails []string `json:"allowedEmails,omitempty"`
+	// AllowedDomains are the email domains the instance admits.
+	// +optional
+	AllowedDomains []string `json:"allowedDomains,omitempty"`
+	// RestartedAt is when the operator last restarted the instance because
+	// it had started without reaching the service.
+	// +optional
+	RestartedAt *metav1.Time `json:"restartedAt,omitempty"`
+	// Restarts counts those restarts since sign-in last worked.
+	// +optional
+	Restarts int32 `json:"restarts,omitempty"`
 }
 
 // TenantStatus is the observed state of a Tenant.
@@ -279,6 +386,10 @@ type TenantStatus struct {
 	// out. It changes only after a rollout completes.
 	// +optional
 	HeadscaleImage string `json:"headscaleImage,omitempty"`
+
+	// SignIn is the active sign-in setting. Absent means sign-in is off.
+	// +optional
+	SignIn *SignInStatus `json:"signIn,omitempty"`
 }
 
 // Tenant is one isolated headscale tailnet served by its own headscale

@@ -83,6 +83,9 @@ type InstanceConfig struct {
 	APIKeyExpiration string
 	// PreAuthKeyExpiration is the lifetime of minted pre-auth keys.
 	PreAuthKeyExpiration time.Duration
+	// DefaultSignInIssuer is the sign-in service of a Tenant whose
+	// spec.signIn names none; empty means such a Tenant must name one.
+	DefaultSignInIssuer string
 }
 
 func (r *TenantReconciler) baseDomain() string {
@@ -160,6 +163,7 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
 		LogLevel:           r.Instance.LogLevel,
 		DERP:               r.derpRegion(),
 		DBConnectionLimit:  r.dbConnectionLimit(),
+		SignIn:             signInConfig(status.SignIn),
 	})
 	if err != nil {
 		return hsconfig.Rendered{}, fmt.Errorf("render headscale config: %w", err)
@@ -175,7 +179,20 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
 // InstanceReady=False/Suspended, which runStages does not count as a
 // failure (suspend.go). The image is spec.headscaleImage or the operator
 // default; status.headscaleImage follows it only once rolled out (image.go).
+// Sign-in is settled first and reported on its own condition; it never
+// changes this stage's result (signin.go).
 func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1alpha1.Tenant) stageResult {
+	signIn := r.resolveSignIn(ctx, tenant)
+	res := r.convergeInstance(ctx, tenant, signIn.secret)
+	r.reportSignIn(ctx, tenant, signIn, res)
+
+	return res
+}
+
+// convergeInstance does the work of ensureInstance for the sign-in setting in
+// status.signIn; signInSecret is its client secret, or nil to keep the stored
+// copy.
+func (r *TenantReconciler) convergeInstance(ctx context.Context, tenant *tenancyv1alpha1.Tenant, signInSecret []byte) stageResult {
 	image, err := r.desiredImage(tenant)
 	if err != nil {
 		return configInvalid(err)
@@ -192,6 +209,11 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 		return configInvalid(err)
 	}
 
+	signInMount, err := r.signInMount(ctx, ids.Namespace, tenant, signInSecret)
+	if err != nil {
+		return apiError("apply Secret "+workload.SignInActiveSecretName+" in "+ids.Namespace, err)
+	}
+
 	params := workload.Params{
 		Tenant:             tenant.Name,
 		Namespace:          ids.Namespace,
@@ -201,6 +223,7 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 		StorageClassName:   r.Instance.StorageClassName,
 		DatabaseSecretName: DatabaseSecretName,
 		Suspended:          isSuspended(tenant),
+		SignInSecret:       signInMount,
 	}
 
 	steps := []struct {
@@ -209,7 +232,7 @@ func (r *TenantReconciler) ensureInstance(ctx context.Context, tenant *tenancyv1
 	}{
 		{"ConfigMap " + workload.ConfigMapName, func() error { return r.ensureConfigMap(ctx, workload.ConfigMap(params)) }},
 		{"PersistentVolumeClaim " + workload.PVCName, func() error { return r.ensurePVC(ctx, workload.PersistentVolumeClaim(params)) }},
-		{"allow NetworkPolicies", func() error { return r.ensureAllowPolicies(ctx, ids.Namespace, tenant.Name) }},
+		{"allow NetworkPolicies", func() error { return r.ensureAllowPolicies(ctx, ids.Namespace, tenant) }},
 		{"Service " + workload.ServiceName, func() error { return r.ensureService(ctx, workload.Service(params)) }},
 	}
 
@@ -433,10 +456,10 @@ func (r *TenantReconciler) ensureDeployment(ctx context.Context, desired *appsv1
 
 // ensureAllowPolicies converges the tenant's allow NetworkPolicies and
 // restores them if they drift, like the default-deny policy.
-func (r *TenantReconciler) ensureAllowPolicies(ctx context.Context, namespace, tenant string) error {
+func (r *TenantReconciler) ensureAllowPolicies(ctx context.Context, namespace string, tenant *tenancyv1alpha1.Tenant) error {
 	var errs []error
 
-	for _, desired := range workload.NetworkPolicies(namespace, tenant, r.Instance.Network) {
+	for _, desired := range workload.NetworkPolicies(namespace, tenant.Name, r.Instance.Network, tenant.Status.SignIn != nil) {
 		existing := &networkingv1.NetworkPolicy{}
 
 		err := r.upsert(ctx, desired, existing,

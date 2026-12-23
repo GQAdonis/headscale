@@ -109,6 +109,8 @@ type TenantReconciler struct {
 	// headscaleapi.NewHTTPClient(). Either way responses are capped and
 	// redirects refused.
 	HTTPClient *http.Client
+	// SignIn checks sign-in services; nil means signin.NewChecker().
+	SignIn SignInChecker
 	// Clock returns the current time; nil means time.Now.
 	Clock func() time.Time
 
@@ -301,6 +303,10 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	if stageErr == nil && result.RequeueAfter == 0 {
+		result.RequeueAfter = signInRequeue(tenant)
+	}
+
 	return result, stageErr
 }
 
@@ -323,6 +329,12 @@ func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha
 		if failed != nil {
 			r.setCondition(tenant, s.condition, metav1.ConditionUnknown, tenancyv1alpha1.ReasonPending,
 				"waiting for "+failed.condition)
+
+			// Sign-in is settled by the instance stage, which did not run.
+			if s.condition == tenancyv1alpha1.ConditionInstanceReady && tenant.Spec.SignIn != nil {
+				r.setCondition(tenant, tenancyv1alpha1.ConditionSignInReady, metav1.ConditionUnknown, tenancyv1alpha1.ReasonPending,
+					"waiting for "+failed.condition)
+			}
 
 			continue
 		}

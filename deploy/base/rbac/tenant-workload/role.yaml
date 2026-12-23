@@ -46,6 +46,7 @@ rules:
   resourceNames:
   - headscale-admin
   - headscale-db
+  - headscale-signin
   - tenant-preauth
   resources:
   - secrets
@@ -53,6 +54,14 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - ""
+  resourceNames:
+  - headscale-oidc
+  resources:
+  - secrets
+  verbs:
+  - get
 - apiGroups:
   - ""
   resourceNames:

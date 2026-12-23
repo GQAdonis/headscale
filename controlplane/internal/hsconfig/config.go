@@ -69,6 +69,14 @@ const (
 	defaultLogLevel      = "info"
 )
 
+// SignInSecretDir is where the tenant pod mounts the sign-in client secret,
+// and SignInSecretPath the file headscale reads it from.
+const (
+	SignInSecretDir  = "/etc/headscale-signin"
+	SignInSecretFile = "client_secret"
+	SignInSecretPath = SignInSecretDir + "/" + SignInSecretFile
+)
+
 // DefaultNameservers are the global resolvers pushed to tenant clients when
 // Params.Nameservers is empty (headscale requires at least one while
 // dns.override_local_dns is true).
@@ -101,6 +109,38 @@ type Params struct {
 	// instance always leaves one connection for an operator or migration
 	// session. 0 means DefaultDBConnectionLimit.
 	DBConnectionLimit int
+	// SignIn lets people join with an account; nil renders no oidc section.
+	SignIn *SignIn
+}
+
+// SignIn is the OpenID Connect service of a tenant and who may join. The
+// client secret is not a parameter: headscale reads it from SignInSecretPath.
+type SignIn struct {
+	Issuer   string
+	ClientID string
+	// Exactly one of AllowedEmails and AllowedDomains must be filled:
+	// headscale admits everyone when both are empty and requires a match in
+	// both when both are set.
+	AllowedEmails  []string
+	AllowedDomains []string
+}
+
+// validate repeats the CRD's rules, because an empty list here would open
+// the tenant to every account of the service.
+func (s *SignIn) validate() error {
+	if s == nil {
+		return nil
+	}
+
+	if s.Issuer == "" || s.ClientID == "" {
+		return fmt.Errorf("%w: sign-in needs an issuer and a client ID", ErrInvalidParams)
+	}
+
+	if (len(s.AllowedEmails) == 0) == (len(s.AllowedDomains) == 0) {
+		return fmt.Errorf("%w: sign-in needs either allowed emails or allowed domains", ErrInvalidParams)
+	}
+
+	return nil
 }
 
 // Database pool bounds derived from Params.DBConnectionLimit.
@@ -156,6 +196,10 @@ func Render(p Params) (Rendered, error) {
 	}
 
 	if err := CheckPrefixes(p.IPv4Prefix, p.IPv6Prefix); err != nil {
+		return Rendered{}, err
+	}
+
+	if err := p.SignIn.validate(); err != nil {
 		return Rendered{}, err
 	}
 
@@ -229,6 +273,44 @@ type serverConfig struct {
 	UnixSocket           string         `yaml:"unix_socket"`
 	UnixSocketPermission string         `yaml:"unix_socket_permission"`
 	Logtail              enabledConfig  `yaml:"logtail"`
+	OIDC                 *oidcConfig    `yaml:"oidc,omitempty"`
+}
+
+type oidcConfig struct {
+	// OnlyStartIfAvailable stays false: an outage of the sign-in service
+	// must not keep the tenant from starting. The operator restarts an
+	// instance that started without it.
+	OnlyStartIfAvailable  bool       `yaml:"only_start_if_oidc_is_available"`
+	Issuer                string     `yaml:"issuer"`
+	ClientID              string     `yaml:"client_id"`
+	ClientSecret          string     `yaml:"client_secret"`
+	Scope                 []string   `yaml:"scope"`
+	EmailVerifiedRequired bool       `yaml:"email_verified_required"`
+	AllowedUsers          []string   `yaml:"allowed_users,omitempty"`
+	AllowedDomains        []string   `yaml:"allowed_domains,omitempty"`
+	PKCE                  pkceConfig `yaml:"pkce"`
+}
+
+type pkceConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Method  string `yaml:"method"`
+}
+
+func newOIDCConfig(s *SignIn) *oidcConfig {
+	if s == nil {
+		return nil
+	}
+
+	return &oidcConfig{
+		Issuer:                s.Issuer,
+		ClientID:              s.ClientID,
+		ClientSecret:          "file:" + SignInSecretPath,
+		Scope:                 []string{"openid", "profile", "email"},
+		EmailVerifiedRequired: true,
+		AllowedUsers:          append([]string(nil), s.AllowedEmails...),
+		AllowedDomains:        append([]string(nil), s.AllowedDomains...),
+		PKCE:                  pkceConfig{Enabled: true, Method: "S256"},
+	}
 }
 
 type noiseConfig struct {
@@ -320,6 +402,7 @@ func newServerConfig(p Params, nameservers []string, logLevel string) serverConf
 		UnixSocket:           SocketPath,
 		UnixSocketPermission: socketPermission,
 		Logtail:              enabledConfig{Enabled: false},
+		OIDC:                 newOIDCConfig(p.SignIn),
 	}
 }
 

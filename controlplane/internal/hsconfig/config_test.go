@@ -52,6 +52,39 @@ func TestRenderAlphaGolden(t *testing.T) {
 	requireGolden(t, "alpha-derp.golden.yaml", r.DERPMap)
 }
 
+func signInParams() Params {
+	p := alphaParams()
+	p.SignIn = &SignIn{Issuer: "https://oauth.example.com", ClientID: "alpha", AllowedEmails: []string{"sam@example.com"}}
+
+	return p
+}
+
+// Spec "Sign-in with an account": the secret is a file reference, only
+// verified addresses count and PKCE is on.
+func TestRenderSignInGolden(t *testing.T) {
+	r, err := Render(signInParams())
+	require.NoError(t, err)
+
+	requireGolden(t, "alpha-signin-config.golden.yaml", r.Config)
+}
+
+// headscale would admit everyone with empty lists and need a match in both
+// with two, so neither is ever rendered.
+func TestRenderRefusesOpenSignIn(t *testing.T) {
+	for _, change := range []func(*SignIn){
+		func(s *SignIn) { s.AllowedEmails = nil },
+		func(s *SignIn) { s.AllowedDomains = []string{"example.com"} },
+		func(s *SignIn) { s.Issuer = "" },
+		func(s *SignIn) { s.ClientID = "" },
+	} {
+		p := signInParams()
+		change(p.SignIn)
+
+		_, err := Render(p)
+		require.ErrorIs(t, err, ErrInvalidParams)
+	}
+}
+
 // The same scenario asserted on parsed values, independent of formatting.
 func TestRenderAlphaSemantics(t *testing.T) {
 	r, err := Render(alphaParams())

@@ -15,6 +15,7 @@ import (
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/juanfont/headscale/controlplane/internal/testenv"
+	"github.com/juanfont/headscale/controlplane/internal/workload"
 )
 
 // These tests read the RBAC that `make manifests` generates from the
@@ -132,13 +133,25 @@ func TestTenantWorkloadRoleIsNameScoped(t *testing.T) {
 	require.True(t, ok, "ClusterRole %s not generated", TenantWorkloadClusterRole)
 
 	named := map[string][]string{
-		"secrets":                {AdminKeySecretName, DatabaseSecretName, PreAuthKeySecretName},
+		"secrets":                {AdminKeySecretName, DatabaseSecretName, PreAuthKeySecretName, workload.SignInActiveSecretName},
 		"configmaps":             {"headscale-config"},
 		"services":               {"headscale"},
 		"persistentvolumeclaims": {"headscale-data"},
 	}
 
+	readsSignIn := false
+
 	for _, rule := range cr.Rules {
+		// The sign-in secret is the administrator's: read-only.
+		if slices.Equal(rule.ResourceNames, []string{workload.SignInSecretName}) {
+			require.Equal(t, []string{"secrets"}, rule.Resources)
+			require.Equal(t, []string{"get"}, rule.Verbs)
+
+			readsSignIn = true
+
+			continue
+		}
+
 		for _, resource := range rule.Resources {
 			want, isNamed := named[resource]
 			if !isNamed || slices.Equal(rule.Verbs, []string{"create"}) {
@@ -155,6 +168,8 @@ func TestTenantWorkloadRoleIsNameScoped(t *testing.T) {
 			require.Equal(t, []string{"create"}, rule.Verbs)
 		}
 	}
+
+	require.True(t, readsSignIn, "no rule reads Secret %s", workload.SignInSecretName)
 }
 
 // Review 6.4 M7: in its own namespace the operator reads only the Postgres
