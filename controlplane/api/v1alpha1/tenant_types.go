@@ -47,6 +47,10 @@ const (
 	// never affects Ready: the shared relay denies a tenant that is not
 	// Ready, and a sign-in problem must not disconnect joined devices.
 	ConditionSignInReady = "SignInReady"
+	// ConditionAccessRulesReady reports whether the instance enforces
+	// spec.access. It is present while spec.access or spec.signIn is set
+	// and, like SignInReady, never affects Ready.
+	ConditionAccessRulesReady = "AccessRulesReady"
 )
 
 // Condition reasons. Reasons are CamelCase machine-readable values.
@@ -85,6 +89,19 @@ const (
 	// ReasonSignInStarting means the settings are accepted and the instance
 	// has not loaded them yet.
 	ReasonSignInStarting = "SignInStarting"
+)
+
+// Reasons reported on AccessRulesReady.
+const (
+	// ReasonAccessUnrestricted means people can join by signing in while
+	// spec.access is absent, so every device reaches every other.
+	ReasonAccessUnrestricted = "AccessUnrestricted"
+	// ReasonAccessRulesRefused means the instance did not accept the rules;
+	// the previous ones stay in force. It is retried.
+	ReasonAccessRulesRefused = "AccessRulesRefused"
+	// ReasonTenantUserAmbiguous means another account uses the tenant's
+	// name, so shares of the tenant's own devices are not in force.
+	ReasonTenantUserAmbiguous = "TenantUserAmbiguous"
 )
 
 // Lifecycle reasons: deletion (on Deleting), suspension (on Ready and
@@ -244,6 +261,59 @@ type TenantSpec struct {
 	// an administrator's command, which keep working either way.
 	// +optional
 	SignIn *SignInSpec `json:"signIn,omitempty"`
+
+	// Access limits which devices reach each other. Absent means every
+	// device in the tenant reaches every other. Present, even empty, means
+	// each person reaches only their own devices, plus what is listed here.
+	// +optional
+	Access *AccessSpec `json:"access,omitempty"`
+}
+
+// AccessSpec lists who reaches more than their own devices. People are named
+// by verified email address, spelled as the sign-in service reports it, and
+// count once they have joined by signing in. Devices joined with a key or an
+// administrator's command belong to the tenant itself, not to a person.
+type AccessSpec struct {
+	// Administrators reach every device in the tenant.
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MaxLength=254
+	// +kubebuilder:validation:items:Pattern=`^[^@\s]+@[^@\s]+$`
+	// +listType=set
+	// +optional
+	Administrators []string `json:"administrators,omitempty"`
+
+	// Shares let people reach devices that are not theirs.
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=atomic
+	// +optional
+	Shares []AccessShare `json:"shares,omitempty"`
+}
+
+// AccessShare lets every person in People reach the named devices, on every
+// port. It does not work in the other direction.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.devicesOf) && size(self.devicesOf) > 0) || (has(self.tenantDevices) && self.tenantDevices)",message="a share needs devicesOf or tenantDevices"
+type AccessShare struct {
+	// People who get access.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MaxLength=254
+	// +kubebuilder:validation:items:Pattern=`^[^@\s]+@[^@\s]+$`
+	// +listType=set
+	People []string `json:"people"`
+
+	// DevicesOf are the people whose devices are shared.
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MaxLength=254
+	// +kubebuilder:validation:items:Pattern=`^[^@\s]+@[^@\s]+$`
+	// +listType=set
+	// +optional
+	DevicesOf []string `json:"devicesOf,omitempty"`
+
+	// TenantDevices shares the devices joined with a key or an
+	// administrator's command.
+	// +optional
+	TenantDevices bool `json:"tenantDevices,omitempty"`
 }
 
 // SignInSpec selects the sign-in service of a tenant and who may join.

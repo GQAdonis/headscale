@@ -585,11 +585,11 @@ func TestUnsafeConfigIsRefused(t *testing.T) {
 	ids := naming.Derive("alpha")
 	ids.MagicDNSBaseDomain = "know-me.tools" // server_url would be under base_domain
 
-	_, err := r.renderTenantConfig("alpha", ids, status)
+	_, err := r.renderTenantConfig("alpha", ids, status, false)
 	require.ErrorIs(t, err, hsconfig.ErrServerURLSuffix)
 
 	ids.MagicDNSBaseDomain = ids.Hostname
-	_, err = r.renderTenantConfig("alpha", ids, status)
+	_, err = r.renderTenantConfig("alpha", ids, status, false)
 	require.ErrorIs(t, err, hsconfig.ErrServerURLSame)
 }
 

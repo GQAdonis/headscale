@@ -142,7 +142,7 @@ func configInvalid(err error) stageResult {
 
 // renderTenantConfig renders the tenant's headscale config from its
 // identifiers and the prefixes recorded in status by AddressesAllocated.
-func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifiers, status *tenancyv1alpha1.TenantStatus) (hsconfig.Rendered, error) {
+func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifiers, status *tenancyv1alpha1.TenantStatus, accessRules bool) (hsconfig.Rendered, error) {
 	v4, err := netip.ParsePrefix(status.IPv4Prefix)
 	if err != nil {
 		return hsconfig.Rendered{}, fmt.Errorf("status.ipv4Prefix %q: %w", status.IPv4Prefix, err)
@@ -164,6 +164,7 @@ func (r *TenantReconciler) renderTenantConfig(tenant string, ids naming.Identifi
 		DERP:               r.derpRegion(),
 		DBConnectionLimit:  r.dbConnectionLimit(),
 		SignIn:             signInConfig(status.SignIn),
+		AccessRules:        accessRules,
 	})
 	if err != nil {
 		return hsconfig.Rendered{}, fmt.Errorf("render headscale config: %w", err)
@@ -204,7 +205,7 @@ func (r *TenantReconciler) convergeInstance(ctx context.Context, tenant *tenancy
 
 	ids := r.identifiers(tenant.Name)
 
-	rendered, err := r.renderTenantConfig(tenant.Name, ids, &tenant.Status)
+	rendered, err := r.renderTenantConfig(tenant.Name, ids, &tenant.Status, tenant.Spec.Access != nil)
 	if err != nil {
 		return configInvalid(err)
 	}

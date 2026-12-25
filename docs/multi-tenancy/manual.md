@@ -234,11 +234,11 @@ ping 100.64.0.2                                     # tailnet IPv4 address
 
 MagicDNS names resolve to the IPv4 address, so connecting by name uses IPv4. Nothing needs to be configured for that.
 
-!!! warning "Every device in a tenant can reach every other device in it"
+!!! warning "Every device in a tenant can reach every other device in it, unless you set `spec.access`"
 
-    A tenant's headscale is rendered with `policy.mode: file` and no policy file, which headscale treats as allow-all.
-    Because the mode is `file`, the policy cannot be set through the API either; `PUT /api/v1/policy` is refused. Until
-    per-tenant policy is added, separate groups that must not reach each other by putting them in **different tenants**.
+    Without `spec.access` a tenant has no policy, which headscale treats as allow-all, and `PUT /api/v1/policy` is refused.
+    See [Limit who reaches what](tenants.md#limit-who-reaches-what). Groups that must be fully separate belong in
+    **different tenants**.
 
 !!! note "DNS on joined devices"
 

@@ -304,7 +304,7 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	if stageErr == nil && result.RequeueAfter == 0 {
-		result.RequeueAfter = signInRequeue(tenant)
+		result.RequeueAfter = recheckAfter(tenant)
 	}
 
 	return result, stageErr
@@ -358,6 +358,8 @@ func (r *TenantReconciler) runStages(ctx context.Context, tenant *tenancyv1alpha
 			failed = &s
 		}
 	}
+
+	r.reportAccess(ctx, tenant, failed)
 
 	if suspended && !scaledDown {
 		// An earlier stage failed before the instance stage rendered 0

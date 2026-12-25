@@ -45,6 +45,10 @@ type tenant struct {
 	// signInLoaded makes /oidc/callback exist, as it does when headscale
 	// reached its sign-in service while starting.
 	signInLoaded bool
+	// policy is the stored policy; "" means none. failPolicy makes the
+	// instance refuse to store one.
+	policy     string
+	failPolicy bool
 	// failExpire makes POST /api/v1/apikey/expire answer 500.
 	failExpire bool
 	// hangExpire, when non-nil, makes POST /api/v1/apikey/expire block,
@@ -57,9 +61,11 @@ type tenant struct {
 }
 
 type user struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Email      string    `json:"email"`
+	ProviderID string    `json:"providerId"`
+	CreatedAt  time.Time `json:"createdAt"`
 }
 
 type preAuthKey struct {
@@ -87,6 +93,8 @@ type Calls struct {
 	Ready int
 	// ExpiredAPIKeys counts successful POST /api/v1/apikey/expire calls.
 	ExpiredAPIKeys int
+	// SetPolicy counts accepted PUT /api/v1/policy calls.
+	SetPolicy int
 }
 
 // New starts a Server; it is closed by the caller (t.Cleanup(s.Close)).
@@ -158,6 +166,43 @@ func (s *Server) SetSignInLoaded(namespace string, loaded bool) {
 	defer s.mu.Unlock()
 
 	s.tenantLocked(namespace).signInLoaded = loaded
+}
+
+// Policy returns a tenant's stored policy.
+func (s *Server) Policy(namespace string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.tenantLocked(namespace).policy
+}
+
+// SetPolicy replaces a tenant's stored policy, as somebody with its admin
+// key could.
+func (s *Server) SetPolicy(namespace, policy string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.tenantLocked(namespace).policy = policy
+}
+
+// SetFailPolicy makes the instance refuse policies (true) or accept them.
+func (s *Server) SetFailPolicy(namespace string, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.tenantLocked(namespace).failPolicy = fail
+}
+
+// SignInUser adds a user as a first sign-in does.
+func (s *Server) SignInUser(namespace, name, email, providerID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t := s.tenantLocked(namespace)
+	t.nextID++
+	t.users = append(t.users, user{
+		ID: strconv.Itoa(t.nextID), Name: name, Email: email, ProviderID: providerID, CreatedAt: s.now().UTC(),
+	})
 }
 
 // SetFailExpire makes API key expiry fail (true) or succeed again.
@@ -396,11 +441,38 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.createPreAuthKey(w, r, t)
 	case "POST /api/v1/apikey/expire":
 		s.expireAPIKey(w, r, t)
+	case "GET /api/v1/policy":
+		if t.policy == "" {
+			problem(w, http.StatusInternalServerError)
+
+			return
+		}
+
+		writeJSON(w, http.StatusOK, "application/json", map[string]string{"policy": t.policy})
+	case "PUT /api/v1/policy":
+		s.setPolicy(w, r, t)
 	default:
 		if !s.serveAdmin(w, r, t, path) {
 			problem(w, http.StatusNotFound)
 		}
 	}
+}
+
+func (s *Server) setPolicy(w http.ResponseWriter, r *http.Request, t *tenant) {
+	var body struct {
+		Policy string `json:"policy"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Policy == "" || t.failPolicy {
+		problem(w, http.StatusBadRequest)
+
+		return
+	}
+
+	t.policy = body.Policy
+	t.calls.SetPolicy++
+
+	writeJSON(w, http.StatusOK, "application/json", map[string]string{"policy": t.policy})
 }
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, t *tenant) {
@@ -429,7 +501,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request, t *tenant) {
 	}
 
 	for _, u := range t.users {
-		if u.Name == body.Name {
+		if u.Name == body.Name && u.ProviderID == "" {
 			problem(w, http.StatusConflict)
 
 			return

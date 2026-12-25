@@ -28,10 +28,11 @@ import (
 // DefaultTimeout bounds every request when New is given no HTTP client.
 const DefaultTimeout = 10 * time.Second
 
-// MaxResponseBytes caps every tenant response body (1 MiB). The largest
-// legitimate answer the operator reads, a pre-auth key listing, is far
-// smaller.
-const MaxResponseBytes = 1 << 20
+// MaxResponseBytes caps every tenant response body (8 MiB). The largest
+// legitimate answer the operator reads is the user listing, which carries
+// names and picture addresses people chose at their sign-in service. It is
+// generous because access rules cannot be updated while it is exceeded.
+const MaxResponseBytes = 8 << 20
 
 // healthPath is headscale's unauthenticated health endpoint. It answers 200
 // only when the instance can reach its database
@@ -247,30 +248,95 @@ func (c *Client) ExpireAPIKey(ctx context.Context, prefix string) error {
 type User struct {
 	ID   string
 	Name string
+	// Email and ProviderID are set for people who signed in with an account.
+	Email      string
+	ProviderID string
+}
+
+func userFromAPI(u clientv1.User) User {
+	return User{ID: u.Id, Name: u.Name, Email: u.Email, ProviderID: u.ProviderId}
+}
+
+// ListUsers returns every user of the instance.
+func (c *Client) ListUsers(ctx context.Context) ([]User, error) {
+	return c.listUsers(ctx, &clientv1.ListUsersParams{})
+}
+
+func (c *Client) listUsers(ctx context.Context, params *clientv1.ListUsersParams) ([]User, error) {
+	const op = "list users"
+
+	list, err := c.api.ListUsersWithResponse(ctx, params)
+	if err != nil {
+		return nil, transportError(op, err)
+	}
+
+	if list.StatusCode() != http.StatusOK {
+		return nil, statusError(op, list.StatusCode())
+	}
+
+	if list.JSON200 == nil {
+		return nil, fmt.Errorf("%s: %w", op, ErrMalformedResponse)
+	}
+
+	users := make([]User, 0, len(list.JSON200.Users))
+	for _, u := range list.JSON200.Users {
+		users = append(users, userFromAPI(u))
+	}
+
+	return users, nil
+}
+
+// Policy returns the policy in force. An instance that has none answers with
+// an error status, which is returned as ErrUnexpectedStatus.
+func (c *Client) Policy(ctx context.Context) (string, error) {
+	const op = "get policy"
+
+	resp, err := c.api.GetPolicyWithResponse(ctx)
+	if err != nil {
+		return "", transportError(op, err)
+	}
+
+	if resp.StatusCode() != http.StatusOK {
+		return "", statusError(op, resp.StatusCode())
+	}
+
+	if resp.JSON200 == nil {
+		return "", fmt.Errorf("%s: %w", op, ErrMalformedResponse)
+	}
+
+	return resp.JSON200.Policy, nil
+}
+
+// SetPolicy stores and applies a policy. The instance needs policy.mode
+// database, and keeps its previous policy if it refuses this one.
+func (c *Client) SetPolicy(ctx context.Context, policy string) error {
+	const op = "set policy"
+
+	resp, err := c.api.SetPolicyWithResponse(ctx, clientv1.SetPolicyJSONRequestBody{Policy: &policy})
+	if err != nil {
+		return transportError(op, err)
+	}
+
+	if resp.StatusCode() != http.StatusOK {
+		return statusError(op, resp.StatusCode())
+	}
+
+	return nil
 }
 
 // EnsureUser returns the user called name, creating it if absent. created
 // reports whether this call created it. Listing first keeps restarts from
 // creating duplicates.
 func (c *Client) EnsureUser(ctx context.Context, name string) (User, bool, error) {
-	const op = "list users"
-
-	list, err := c.api.ListUsersWithResponse(ctx, &clientv1.ListUsersParams{Name: &name})
+	users, err := c.listUsers(ctx, &clientv1.ListUsersParams{Name: &name})
 	if err != nil {
-		return User{}, false, transportError(op, err)
+		return User{}, false, err
 	}
 
-	if list.StatusCode() != http.StatusOK {
-		return User{}, false, statusError(op, list.StatusCode())
-	}
-
-	if list.JSON200 == nil {
-		return User{}, false, fmt.Errorf("%s: %w", op, ErrMalformedResponse)
-	}
-
-	for _, u := range list.JSON200.Users {
-		if u.Name == name {
-			return User{ID: u.Id, Name: u.Name}, false, nil
+	// A person who signed in under the tenant's name is not its user.
+	for _, u := range users {
+		if u.Name == name && u.ProviderID == "" {
+			return u, false, nil
 		}
 	}
 
@@ -287,7 +353,7 @@ func (c *Client) EnsureUser(ctx context.Context, name string) (User, bool, error
 		return User{}, false, fmt.Errorf("create user: %w", ErrMalformedResponse)
 	}
 
-	return User{ID: created.JSON200.User.Id, Name: created.JSON200.User.Name}, true, nil
+	return userFromAPI(created.JSON200.User), true, nil
 }
 
 // PreAuthKey is the part of a pre-auth key the control plane uses. Key is

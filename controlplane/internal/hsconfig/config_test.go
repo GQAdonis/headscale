@@ -68,6 +68,20 @@ func TestRenderSignInGolden(t *testing.T) {
 	requireGolden(t, "alpha-signin-config.golden.yaml", r.Config)
 }
 
+// Without rules the policy mode stays as it was, so tenants that set none
+// are not restarted by them.
+func TestRenderPolicyMode(t *testing.T) {
+	p := alphaParams()
+	off, err := Render(p)
+	require.NoError(t, err)
+	require.Contains(t, string(off.Config), "policy:\n  mode: file\n")
+
+	p.AccessRules = true
+	on, err := Render(p)
+	require.NoError(t, err)
+	require.Contains(t, string(on.Config), "policy:\n  mode: database\n")
+}
+
 // headscale would admit everyone with empty lists and need a match in both
 // with two, so neither is ever rendered.
 func TestRenderRefusesOpenSignIn(t *testing.T) {

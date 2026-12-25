@@ -123,6 +123,21 @@ Present only while `spec.signIn` is set ([Tenants](tenants.md#let-people-sign-in
 | `InstanceUnreachable`      | The instance did not say whether sign-in is on. Retried.                                               |
 | `APIError`                 | Secret `headscale-oidc` could not be read. Check ClusterRole `controlplane-tenant-workload`.           |
 
+### AccessRulesReady
+
+Present while `spec.access` or `spec.signIn` is set ([Tenants](tenants.md#limit-who-reaches-what)). It never makes a tenant not
+`Ready`. Problems are retried every minute. Until it is `True`, the instance uses the rules it had before; if it had none, every
+device reaches every other, and the message says so.
+
+| Reason                | Cause and fix                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `AccessUnrestricted`  | People can sign in, and `spec.access` is not set: every device reaches every other. Set `spec.access`.      |
+| `AccessRulesRefused`  | The instance did not accept the rules. Check the operator log and the tenant pod log. A policy may be at most 1 MiB.                       |
+| `TenantUserAmbiguous` | Somebody signed in with the tenant's name as their username. Shares with `tenantDevices` are off until that user is renamed or removed; all other rules work. |
+| `InstanceUnreachable` | The instance did not answer.                                                                                |
+| `Pending`             | Waiting for the stage named in the message, or for the admin key.                                           |
+| `Suspended`           | The rules are applied when the tenant resumes.                                                              |
+
 ### PreAuthKeyReady
 
 | Reason                | Cause and fix                                                                                               |
